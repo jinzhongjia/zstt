@@ -78,7 +78,10 @@ Notes:
   benchmark) is slower than the multithreaded CPU kernels; GPU auto
   still beats single-thread CPU. GPU readback now uses HOST_CACHED
   buffers (the previous coherent buffers read back at ~220 MB/s on
-  Mesa/Intel and cost 1.46 s per long encode).
+  Mesa/Intel and cost 1.46 s per long encode). A register-blocked
+  (2-row, K-tile 32) shader variant measured 113 GFLOPS in the spike on
+  this iGPU but is not adopted: untested on other GPUs, and discrete
+  GPUs are the primary target of the current shader.
 - Cohere-transcribe-2.0-nano, same clip, 6 threads: CPU 1.78 s, GPU
   auto 2.77 s. Qwen3-ASR-0.6B: CPU 16.2 s, GPU 17.2 s — the LLM prefill
   steps one position at a time (streaming all weights per position), so
