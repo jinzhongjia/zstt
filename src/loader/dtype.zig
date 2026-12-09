@@ -156,7 +156,7 @@ pub fn f16ToF32(h: u16) f32 {
         if (frac == 0) {
             bits = sign;
         } else {
-            var e: i32 = -1;
+            var e: i32 = 1;
             var f: u32 = frac;
             while ((f & 0x0400) == 0) {
                 f <<= 1;
@@ -278,4 +278,15 @@ test "half roundtrip" {
     dequantQ8_0(blk[0..], out[0..]);
     try std.testing.expectEqual(@as(f32, -2.0), out[0]);
     try std.testing.expectEqual(@as(f32, 4.0), out[1]);
+}
+
+test "half subnormal roundtrip" {
+    try std.testing.expectApproxEqAbs(@as(f32, 5.9604645e-8), f16ToF32(0x0001), 1e-10);
+    try std.testing.expectApproxEqAbs(@as(f32, 6.0976e-5), f16ToF32(0x03FF), 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f32, 6.104e-5), f16ToF32(0x0400), 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f32, -1.29e-5), f16ToF32(f32ToF16(-1.29e-5)), 1e-7);
+    inline for ([_]f32{ 1e-6, 3e-6, 1.3e-5, 5e-5, 6e-5, 6.2e-5, 1e-4 }) |v| {
+        const back = f16ToF32(f32ToF16(v));
+        try std.testing.expectApproxEqRel(v, back, 0.02);
+    }
 }
