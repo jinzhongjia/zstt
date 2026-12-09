@@ -43,9 +43,12 @@ matrices are read in their source dtype by the kernels.
 One `kernels.zig` compiled by `build.zig` as scalar and SIMD object files;
 the module contains scalar and vector implementations. `dispatch` picks by
 runtime CPU features (CPUID+XGETBV on x86_64, feature bitsets on aarch64,
-simd128 compile-time on wasm), cached after first detection. Row-parallel
-thread pool: each output element is computed by exactly one task with a
-fixed reduction order, so results are thread-count invariant.
+simd128 compile-time on wasm), cached after first detection. Parallel rows
+are claimed from a shared atomic counter in blocks (the calling thread
+participates, so hybrid CPUs self-balance): each output element is
+computed by exactly one task with a fixed reduction order, so results are
+thread-count invariant. F32/BF16 GEMMs use a 4x2 register-blocked kernel
+with 8 accumulators; softmax/GELU/SiLU use a vector polynomial exp.
 
 `matMulPar` (batched GEMM used by encoder projections and attention scores)
 optionally offloads large f32 GEMMs to Vulkan (`-Denable-vulkan`, default
