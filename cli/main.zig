@@ -67,6 +67,7 @@ const Opts = struct {
     debug: bool = false,
     no_normalize: bool = false,
     cohere: bool = false,
+    full_padding: bool = false,
     positional: std.ArrayList([]const u8) = .empty,
 };
 
@@ -91,6 +92,8 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
             i += 1; o.n_mels = std.fmt.parseInt(u32, args[i], 10) catch 80;
         } else if (std.mem.eql(u8, a, "--expect-frames") and i + 1 < args.len) {
             i += 1; o.expect_frames = std.fmt.parseInt(u32, args[i], 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--full-padding")) {
+            o.full_padding = true;
         } else if (std.mem.eql(u8, a, "--cohere")) {
             o.cohere = true;
         } else if (std.mem.eql(u8, a, "--no-normalize")) {
@@ -135,6 +138,7 @@ fn transcribeFile(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, wav_p
         .threads = opts.threads,
         .max_new_tokens = opts.max_tokens,
         .debug_dump = opts.debug,
+        .trim_padding = !opts.full_padding,
     });
     const wav_bytes = try readWholeFile(io, gpa, wav_path);
     defer gpa.free(wav_bytes);

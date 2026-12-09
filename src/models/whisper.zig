@@ -168,11 +168,11 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
         for (0..self.cfg.n_mels) |m| in_ch[m * t_in + t] = mel.data[t * mel.n_mels + m];
     }
     const c1 = try alloc.alloc(f32, d * t_in);
-    dispatch.conv1d(c1, in_ch, self.conv1_w, self.cfg.n_mels, d, t_in, 3, 1, 1, self.conv1_b, t_in);
+    try dispatch.conv1dGEMM(alloc, c1, in_ch, self.conv1_w, self.cfg.n_mels, d, t_in, 3, 1, 1, self.conv1_b, t_in, threads);
     dispatch.geluInPlace(c1);
     const t2 = (t_in + 2 - 3) / 2 + 1;
     const c2 = try alloc.alloc(f32, d * t2);
-    dispatch.conv1d(c2, c1, self.conv2_w, d, d, t_in, 3, 2, 1, self.conv2_b, t2);
+    try dispatch.conv1dGEMM(alloc, c2, c1, self.conv2_w, d, d, t_in, 3, 2, 1, self.conv2_b, t2, threads);
     dispatch.geluInPlace(c2);
     // [d][T] → [T][d]
     var x = try alloc.alloc(f32, t2 * d);
@@ -197,33 +197,59 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
     const dh = d / self.cfg.encoder_heads;
     _ = dh;
     const scores = try alloc.alloc(f32, t2);
+    _ = scores;
     const hbuf = try alloc.alloc(f32, t2 * d);
     const qbuf = try alloc.alloc(f32, t2 * d);
     const kbuf = try alloc.alloc(f32, t2 * d);
     const vbuf = try alloc.alloc(f32, t2 * d);
     const abuf = try alloc.alloc(f32, t2 * d);
-    const tmp = try alloc.alloc(f32, d);
     const tmp_all = try alloc.alloc(f32, t2 * d);
+    const qpack = try alloc.alloc(f32, t2 * d);
+    const kpack = try alloc.alloc(f32, t2 * d);
+    const vpack = try alloc.alloc(f32, t2 * d);
+    const scores_h = try alloc.alloc(f32, t2 * t2);
+    const out_h = try alloc.alloc(f32, t2 * (d / @max(self.cfg.encoder_heads, 1)));
+    const vt = try alloc.alloc(f32, t2 * (d / @max(self.cfg.encoder_heads, 1)));
     const ff = self.dFF();
     const fbuf = try alloc.alloc(f32, t2 * ff);
     if (debug_dump) dumpStats("enc.conv+pos", x);
     for (self.enc_layers, 0..) |*layer, li| {
         // self-attn（Pre-LN），投影批处理为整体 matmul
-        for (0..t2) |t| {
-            dispatch.layerNorm(tmp, x[t * d ..][0..d], layer.ln1_w, layer.ln1_b, 1e-5);
-            @memcpy(hbuf[t * d ..][0..d], tmp);
-        }
+        dispatch.layerNormRows(hbuf, x, layer.ln1_w, layer.ln1_b, 1e-5, d, threads);
         dispatch.matMulPar(hbuf, d, d, layer.self_attn.q_w, layer.self_attn.q_b, qbuf, threads);
         dispatch.matMulPar(hbuf, d, d, layer.self_attn.k_w, layer.self_attn.k_b, kbuf, threads);
         dispatch.matMulPar(hbuf, d, d, layer.self_attn.v_w, layer.self_attn.v_b, vbuf, threads);
-        common.attention(abuf, qbuf, kbuf, vbuf, t2, t2, d, self.cfg.encoder_heads, false, 0, scores);
+        // 注意力经逐头 GEMM：scores = Qh·Kh^T（Q 预缩放），out = scores·Vh^T
+        {
+            const dh2: usize = d / self.cfg.encoder_heads;
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dh2)));
+            for (0..self.cfg.encoder_heads) |h| {
+                for (0..t2) |t| {
+                    for (0..dh2) |j| {
+                        qpack[(h * t2 + t) * dh2 + j] = qbuf[t * d + h * dh2 + j] * scale;
+                        kpack[(h * t2 + t) * dh2 + j] = kbuf[t * d + h * dh2 + j];
+                        vpack[(h * t2 + t) * dh2 + j] = vbuf[t * d + h * dh2 + j];
+                    }
+                }
+                const kh = kpack[h * t2 * dh2 ..][0..t2 * dh2];
+                const kview = dt.TensorView{ .bytes = std.mem.sliceAsBytes(kh), .dtype = .f32, .shape = .{ t2, dh2, 0, 0 }, .ndim = 2 };
+                dispatch.matMulPar(qpack[h * t2 * dh2 ..][0..t2 * dh2], dh2, t2, kview, null, scores_h, threads);
+                dispatch.softmaxRowsPar(scores_h, t2, threads);
+                // V 转置为 [dh][t2] 供 GEMM（out = scores · V^T）
+                for (0..t2) |t| {
+                    for (0..dh2) |j| vt[j * t2 + t] = vpack[(h * t2 + t) * dh2 + j];
+                }
+                const vview = dt.TensorView{ .bytes = std.mem.sliceAsBytes(vt), .dtype = .f32, .shape = .{ dh2, t2, 0, 0 }, .ndim = 2 };
+                dispatch.matMulPar(scores_h, t2, dh2, vview, null, out_h, threads);
+                for (0..t2) |t| {
+                    for (0..dh2) |j| abuf[t * d + h * dh2 + j] = out_h[t * dh2 + j];
+                }
+            }
+        }
         dispatch.matMulPar(abuf, d, d, layer.self_attn.o_w, layer.self_attn.o_b, tmp_all, threads);
         dispatch.addInPlace(x, tmp_all);
         // MLP（Pre-LN：final_layer_norm 在 MLP 前，HF 命名）
-        for (0..t2) |t| {
-            dispatch.layerNorm(tmp, x[t * d ..][0..d], layer.ln2_w, layer.ln2_b, 1e-5);
-            @memcpy(hbuf[t * d ..][0..d], tmp);
-        }
+        dispatch.layerNormRows(hbuf, x, layer.ln2_w, layer.ln2_b, 1e-5, d, threads);
         dispatch.matMulPar(hbuf, d, ff, layer.fc1_w, layer.fc1_b, fbuf, threads);
         dispatch.geluInPlace(fbuf);
         dispatch.matMulPar(fbuf, ff, d, layer.fc2_w, layer.fc2_b, tmp_all, threads);
@@ -234,9 +260,10 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
             dumpStats(tag, x);
         }
     }
-    for (0..t2) |t| {
-        dispatch.layerNorm(tmp, x[t * d ..][0..d], self.enc_ln_w, self.enc_ln_b, 1e-5);
-        @memcpy(x[t * d ..][0..d], tmp);
+    {
+        const ln_out = try alloc.alloc(f32, t2 * d);
+        dispatch.layerNormRows(ln_out, x, self.enc_ln_w, self.enc_ln_b, 1e-5, d, threads);
+        @memcpy(x, ln_out);
     }
     if (debug_dump) dumpStats("enc.final", x);
     return .{ .data = x, .len = t2 };
@@ -406,8 +433,20 @@ pub fn transcribe(
     var history: std.ArrayList(u32) = .empty;
     errdefer history.deinit(alloc);
     try history.appendSlice(alloc, prompt);
+    const nowNs = struct {
+        fn f(io: std.Io) i128 {
+            return std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
+        }
+    }.f;
+    var t_prev: i128 = 0;
+    if (params.debug_dump and params.io != null) t_prev = nowNs(params.io.?);
     // prefill prompt（最后一次前向的 logits 已对应下一 token）
     for (prompt) |pid| try decStep(self, alloc, &stt, enc, pid, logits, params.threads);
+    if (params.debug_dump and params.io != null) {
+        const tn = nowNs(params.io.?);
+        std.debug.print("[timing] prefill {d:.2}ms\n", .{@as(f64, @floatFromInt(tn - t_prev)) / 1e6});
+        t_prev = tn;
+    }
     var out_ids: std.ArrayList(u32) = .empty;
     errdefer out_ids.deinit(alloc);
     var step: u32 = 0;
@@ -438,6 +477,11 @@ pub fn transcribe(
         try out_ids.append(alloc, next);
         try history.append(alloc, next);
         try decStep(self, alloc, &stt, enc, next, logits, params.threads);
+        if (params.debug_dump and params.io != null and step < 6) {
+            const tn = nowNs(params.io.?);
+            std.debug.print("[timing] step{d} {d:.2}ms\n", .{ step, @as(f64, @floatFromInt(tn - t_prev)) / 1e6 });
+            t_prev = tn;
+        }
     }
     return out_ids.toOwnedSlice(alloc) catch return error.OutOfMemory;
 }

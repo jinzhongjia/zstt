@@ -20,15 +20,23 @@ pub fn selectedName() []const u8 {
     return if (useSimd()) "simd" else "scalar";
 }
 
+var simd_state = std.atomic.Value(u8).init(0); // 0=未定 1=否 2=是
+
 pub fn useSimd() bool {
-    if (!kern.use_vector) return false;
-    const f = cpu.detect();
-    return switch (builtin.cpu.arch) {
-        .x86_64 => f.avx2_fma,
-        .aarch64 => true, // neon 为 aarch64 基线；dotprod 仅在编译特性含 dotprod 时由编译器决定
-        .wasm32 => f.simd128,
-        else => false,
-    };
+    const s = simd_state.load(.acquire);
+    if (s != 0) return s == 2;
+    var r = false;
+    if (kern.use_vector) {
+        const f = cpu.detect();
+        r = switch (builtin.cpu.arch) {
+            .x86_64 => f.avx2_fma,
+            .aarch64 => true, // neon 为 aarch64 基线；dotprod 仅在编译特性含 dotprod 时由编译器决定
+            .wasm32 => f.simd128,
+            else => false,
+        };
+    }
+    _ = simd_state.cmpxchgStrong(0, if (r) 2 else 1, .acq_rel, .monotonic);
+    return simd_state.load(.acquire) == 2;
 }
 
 pub fn hasAvxVnni() bool {
@@ -145,8 +153,109 @@ pub fn ropeQK(q: []f32, k: []f32, heads: usize, head_dim: usize, cos: []const f3
 pub fn attentionSingleHead(out: []f32, q: []const f32, kk: []const f32, vv: []const f32, tq: usize, tk: usize, d: usize, causal: bool, scores_buf: []f32) void {
     kern.attentionSingleHead(out, q, kk, vv, tq, tk, d, causal, scores_buf);
 }
+const Conv1dCtx = struct {
+    out: []f32,
+    inp: []const f32,
+    w: []const f32,
+    cin: usize,
+    kernel: usize,
+    stride: usize,
+    pad: usize,
+    bias: ?[]const f32,
+    t_in: usize,
+    t_out: usize,
+};
+
+fn conv1dOcFn(ctx: *Conv1dCtx, oc: usize) void {
+    kern.conv1dOc(
+        ctx.out[oc * ctx.t_out ..][0..ctx.t_out],
+        ctx.inp,
+        ctx.w[oc * ctx.cin * ctx.kernel ..][0..ctx.cin * ctx.kernel],
+        if (ctx.bias) |b| b[oc] else 0,
+        ctx.cin, ctx.t_in, ctx.kernel, ctx.stride, ctx.pad, ctx.t_out,
+    );
+}
+
 pub fn conv1d(out: []f32, inp: []const f32, w: []const f32, cin: usize, cout: usize, t_in: usize, kernel: usize, stride: usize, pad: usize, bias: ?[]const f32, t_out: usize) void {
-    kern.conv1d(out, inp, w, cin, cout, t_in, kernel, stride, pad, bias, t_out);
+    conv1dThreads(out, inp, w, cin, cout, t_in, kernel, stride, pad, bias, t_out, 0);
+}
+
+pub fn conv1dThreads(out: []f32, inp: []const f32, w: []const f32, cin: usize, cout: usize, t_in: usize, kernel: usize, stride: usize, pad: usize, bias: ?[]const f32, t_out: usize, threads: usize) void {
+    const work = @as(u128, cout) * @as(u128, t_out) * @as(u128, cin) * @as(u128, kernel);
+    if (work < (1 << 21)) {
+        kern.conv1d(out, inp, w, cin, cout, t_in, kernel, stride, pad, bias, t_out);
+        return;
+    }
+    var ctx = Conv1dCtx{ .out = out, .inp = inp, .w = w, .cin = cin, .kernel = kernel, .stride = stride, .pad = pad, .bias = bias, .t_in = t_in, .t_out = t_out };
+    pool.parRows(Conv1dCtx, &ctx, cout, threads, conv1dOcFn);
+}
+
+const SoftmaxRowsCtx = struct {
+    data: []f32,
+    cols: usize,
+};
+
+fn softmaxRowFn(ctx: *SoftmaxRowsCtx, r: usize) void {
+    kern.softmaxInPlace(ctx.data[r * ctx.cols ..][0..ctx.cols]);
+}
+
+/// 按行并行 softmax（每行独立，结果与线程数无关）。
+pub fn softmaxRowsPar(data: []f32, cols: usize, threads: usize) void {
+    const rows = @divTrunc(data.len, cols);
+    var ctx = SoftmaxRowsCtx{ .data = data, .cols = cols };
+    if (rows * cols < (1 << 17)) {
+        for (0..rows) |r| softmaxRowFn(&ctx, r);
+        return;
+    }
+    pool.parRows(SoftmaxRowsCtx, &ctx, rows, threads, softmaxRowFn);
+}
+
+/// Conv1d 经 im2col + GEMM：out[Cout][T]，权重 [Cout][Cin*K] 行主序 f32 切片。
+pub fn conv1dGEMM(alloc: std.mem.Allocator, out: []f32, inp: []const f32, w: []const f32, cin: usize, cout: usize, t_in: usize, kernel: usize, stride: usize, pad: usize, bias: ?[]const f32, t_out: usize, threads: usize) !void {
+    const kk = cin * kernel;
+    const col = try alloc.alloc(f32, t_out * kk);
+    for (0..t_out) |t| {
+        const base = @as(i64, @intCast(t * stride)) - @as(i64, @intCast(pad));
+        for (0..cin) |ic| {
+            for (0..kernel) |ki| {
+                const src = base + @as(i64, @intCast(ki));
+                var v: f32 = 0;
+                if (src >= 0 and src < @as(i64, @intCast(t_in))) v = inp[ic * t_in + @as(usize, @intCast(src))];
+                col[t * kk + ic * kernel + ki] = v;
+            }
+        }
+    }
+    const wview = dt.TensorView{ .bytes = std.mem.sliceAsBytes(w), .dtype = .f32, .shape = .{ cout, kk, 0, 0 }, .ndim = 2 };
+    // GEMM 结果布局 [T][Cout]，转置写入 [Cout][T]
+    const gemm_out = try alloc.alloc(f32, t_out * cout);
+    matMulPar(col, kk, cout, wview, bias, gemm_out, threads);
+    for (0..cout) |oc| {
+        for (0..t_out) |t| out[oc * t_out + t] = gemm_out[t * cout + oc];
+    }
+}
+
+const LnRowsCtx = struct {
+    out: []f32,
+    inp: []const f32,
+    weight: []const f32,
+    bias: ?[]const f32,
+    eps: f32,
+    dim: usize,
+};
+
+fn lnRowFn(ctx: *LnRowsCtx, r: usize) void {
+    kern.layerNorm(ctx.out[r * ctx.dim ..][0..ctx.dim], ctx.inp[r * ctx.dim ..][0..ctx.dim], ctx.weight, ctx.bias, ctx.eps);
+}
+
+/// 多行 LayerNorm 按行并行（每行独立计算，结果与线程数无关）。
+pub fn layerNormRows(out: []f32, inp: []const f32, weight: []const f32, bias: ?[]const f32, eps: f32, dim: usize, threads: usize) void {
+    const rows = @divTrunc(inp.len, dim);
+    var ctx = LnRowsCtx{ .out = out, .inp = inp, .weight = weight, .bias = bias, .eps = eps, .dim = dim };
+    if (rows * dim < (1 << 17)) {
+        for (0..rows) |r| lnRowFn(&ctx, r);
+        return;
+    }
+    pool.parRows(LnRowsCtx, &ctx, rows, threads, lnRowFn);
 }
 pub fn depthwiseConv1d(out: []f32, inp: []const f32, w: []const f32, channels: usize, t_in: usize, kernel: usize, stride: usize, pad: usize, bias: ?[]const f32, t_out: usize) void {
     kern.depthwiseConv1d(out, inp, w, channels, t_in, kernel, stride, pad, bias, t_out);

@@ -401,6 +401,22 @@ pub fn conv1d(
     }
 }
 
+/// 单输出通道 Conv1D（并行切分用）：out[t] = bias + Σ_cin Σ_k w[cin,k]·in[cin][t·stride+k−pad]。
+pub fn conv1dOc(out: []f32, inp: []const f32, w_oc: []const f32, bias_v: f32, cin: usize, t_in: usize, kernel: usize, stride: usize, pad: usize, t_out: usize) void {
+    for (0..t_out) |t| {
+        var acc: f32 = bias_v;
+        const base = @as(i64, @intCast(t * stride)) - @as(i64, @intCast(pad));
+        for (0..cin) |ic| {
+            for (0..kernel) |ki| {
+                const src = base + @as(i64, @intCast(ki));
+                if (src < 0 or src >= @as(i64, @intCast(t_in))) continue;
+                acc += inp[ic * t_in + @as(usize, @intCast(src))] * w_oc[ic * kernel + ki];
+            }
+        }
+        out[t] = acc;
+    }
+}
+
 /// Depthwise Conv1D（单通道组）：out[c][t] = Σ_k w[c][k]·in[c][t·stride+k−pad]。
 pub fn depthwiseConv1d(
     out: []f32,

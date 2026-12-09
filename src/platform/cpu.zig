@@ -72,7 +72,30 @@ fn detectX86() Features {
     return f;
 }
 
-pub fn detect() Features {
+var detect_lock = std.atomic.Value(bool).init(false);
+var detect_bits = std.atomic.Value(u64).init(0);
+var detect_ready = std.atomic.Value(bool).init(false);
+
+fn encodeFeatures(f: Features) u64 {
+    var bits: u64 = 0;
+    if (f.avx2_fma) bits |= 1;
+    if (f.avxvnni) bits |= 2;
+    if (f.neon_dotprod) bits |= 4;
+    if (f.neon_fp16) bits |= 8;
+    if (f.simd128) bits |= 16;
+    return bits;
+}
+fn decodeFeatures(bits: u64) Features {
+    return .{
+        .avx2_fma = bits & 1 != 0,
+        .avxvnni = bits & 2 != 0,
+        .neon_dotprod = bits & 4 != 0,
+        .neon_fp16 = bits & 8 != 0,
+        .simd128 = bits & 16 != 0,
+    };
+}
+
+fn detectUncached() Features {
     switch (builtin.cpu.arch) {
         .x86_64 => return detectX86(),
         .aarch64 => {
@@ -88,4 +111,19 @@ pub fn detect() Features {
         },
         else => return Features{},
     }
+}
+
+/// 每进程只检测一次并缓存（热路径高频调用；无锁快路径读原子位图）。
+pub fn detect() Features {
+    if (detect_ready.load(.acquire)) return decodeFeatures(detect_bits.load(.monotonic));
+    while (detect_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
+        if (detect_ready.load(.acquire)) return decodeFeatures(detect_bits.load(.monotonic));
+        std.atomic.spinLoopHint();
+    }
+    defer detect_lock.store(false, .release);
+    if (detect_ready.load(.acquire)) return decodeFeatures(detect_bits.load(.monotonic));
+    const f = detectUncached();
+    detect_bits.store(encodeFeatures(f), .monotonic);
+    detect_ready.store(true, .release);
+    return f;
 }

@@ -15,6 +15,7 @@ pub const DecodeParams = struct {
     no_repeat_ngram: u32 = 3,
     threads: u32 = 0,
     debug_dump: bool = false,
+    io: ?std.Io = null,
 };
 
 /// 按 suppress_tokens / begin_suppress_tokens（首 token）压制 logits。
@@ -101,6 +102,71 @@ pub fn attention(
             }
         }
     }
+}
+
+const AttnParCtx = struct {
+    out: []f32,
+    q: []const f32,
+    kk: []const f32,
+    vv: []const f32,
+    tq: usize,
+    tk: usize,
+    d: usize,
+    heads: usize,
+    causal: bool,
+    q_offset: usize,
+    scores_all: []f32,
+    chunk: usize,
+};
+
+fn attnParRow(ctx: *AttnParCtx, t: usize) void {
+    const dh = ctx.d / ctx.heads;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dh)));
+    const slot = if (ctx.chunk == 0) 0 else t / ctx.chunk;
+    const allowed = if (ctx.causal) @min(ctx.q_offset + t + 1, ctx.tk) else ctx.tk;
+    const sc = ctx.scores_all[slot * ctx.tk ..][0..allowed];
+    for (0..ctx.heads) |h| {
+        for (0..allowed) |s| {
+            sc[s] = dispatch.dotF32(ctx.q[t * ctx.d + h * dh ..][0..dh], ctx.kk[s * ctx.d + h * dh ..][0..dh]) * scale;
+        }
+        dispatch.softmaxInPlace(sc);
+        const out_seg = ctx.out[(t * ctx.d + h * dh) ..][0..dh];
+        @memset(out_seg, 0);
+        for (0..allowed) |s| {
+            const w = sc[s];
+            const vs = ctx.vv[s * ctx.d + h * dh ..][0..dh];
+            for (0..dh) |j| out_seg[j] += w * vs[j];
+        }
+    }
+}
+
+/// 并行版多头注意力（按 query 行切分；每行固定顺序规约，与线程数无关）。
+/// scores_all 长度须 ≥ want*tk，want 必须与 pool.parRows 在相同 threads 参数下的
+/// 实际 worker 数一致（threads=0 时两者同走 cpuCount），槽位按 row/chunk 映射。
+pub fn attentionPar(
+    out: []f32,
+    q: []const f32,
+    kk: []const f32,
+    vv: []const f32,
+    tq: usize,
+    tk: usize,
+    d: usize,
+    heads: usize,
+    causal: bool,
+    q_offset: usize,
+    threads: u32,
+    scores_all: []f32,
+) void {
+    var want: usize = threads;
+    if (want == 0) want = @import("../kernels/pool.zig").cpuCount();
+    if (want > tq) want = @max(tq, 1);
+    const chunk = (tq + want - 1) / @max(want, 1);
+    var ctx = AttnParCtx{
+        .out = out, .q = q, .kk = kk, .vv = vv, .tq = tq, .tk = tk, .d = d,
+        .heads = heads, .causal = causal, .q_offset = q_offset,
+        .scores_all = scores_all, .chunk = chunk,
+    };
+    @import("../kernels/pool.zig").parRows(AttnParCtx, &ctx, tq, threads, attnParRow);
 }
 
 /// 贪心 argmax（含 repetition penalty，logit>0 除以罚、≤0 乘以罚，与 HF 语义一致）。

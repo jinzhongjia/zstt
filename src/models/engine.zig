@@ -23,6 +23,7 @@ pub const Options = struct {
     max_new_tokens: i32 = 0, // ≤0 用模型默认
     repetition_penalty: f32 = 1.0,
     debug_dump: bool = false,
+    trim_padding: bool = true, // Whisper: 只编码实际帧（与 sherpa-onnx 同策略）；false = HF 补齐 3000 帧
 };
 
 pub const COptions = extern struct {
@@ -32,6 +33,7 @@ pub const COptions = extern struct {
 };
 
 pub const Engine = struct {
+    io: std.Io,
     alloc: std.mem.Allocator,
     table: st.TensorTable,
     config: cfgmod.ModelConfig,
@@ -149,6 +151,7 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
         const cfg = try inferConfigFromGguf(alloc, &table, &parsed);
         const tok = try tokenizerFromGguf(alloc, &parsed);
         var eng = Engine{
+            .io = io,
             .alloc = alloc,
             .table = table,
             .config = cfg,
@@ -177,6 +180,7 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
     try loadDirWeights(io, alloc, path, &table, &mapped);
     const tok = try loadTokenizerForDir(io, alloc, path);
     var eng = Engine{
+        .io = io,
         .alloc = alloc,
         .table = table,
         .config = cfg,
@@ -196,6 +200,7 @@ pub fn loadFromMemory(alloc: std.mem.Allocator, config_bytes: []const u8, weight
     try st.loadSafetensorsFile(alloc, weights_bytes, &table);
     const tok = try tokenizer_mod.loadTokenizerJson(alloc, tokenizer_bytes);
     var eng = Engine{
+        .io = cIo(),
         .alloc = alloc,
         .table = table,
         .config = cfg,
@@ -309,7 +314,7 @@ fn melParamsFor(self: *Engine) melmod.Params {
     switch (self.config.family) {
         .whisper => {
             p.n_mels = self.config.whisper.n_mels;
-            p.target_frames = 3000;
+            p.target_frames = if (self.options.trim_padding) 0 else 3000;
             p.pad_mode = .reflect_start;
         },
         .cohere_asr_v2 => {
@@ -345,6 +350,7 @@ fn decodeParamsFor(self: *Engine) common.DecodeParams {
         .repetition_penalty = self.options.repetition_penalty,
         .threads = self.options.threads,
         .debug_dump = self.options.debug_dump,
+        .io = self.io,
     };
 }
 

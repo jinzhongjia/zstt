@@ -45,6 +45,15 @@ pub fn parRows(comptime Ctx: type, ctx: *Ctx, n: usize, threads: usize, comptime
     var handles: std.ArrayList(std.Thread) = .empty;
     defer handles.deinit(std.heap.page_allocator);
     const chunk = (n + want - 1) / want;
+    // 预留容量：防止 append 重分配使已启动线程持有的 Worker 指针失效。
+    workers.ensureTotalCapacity(std.heap.page_allocator, want) catch {
+        for (0..n) |i| row_fn(ctx, i);
+        return;
+    };
+    handles.ensureTotalCapacity(std.heap.page_allocator, want) catch {
+        for (0..n) |i| row_fn(ctx, i);
+        return;
+    };
     var done_up_to: usize = 0;
     var spawned_all = true;
     {
