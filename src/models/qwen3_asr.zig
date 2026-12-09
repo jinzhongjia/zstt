@@ -224,7 +224,7 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
             const h_out = (cur_h + 2 - 3) / 2 + 1;
             const w_out = (cur_w + 2 - 3) / 2 + 1;
             const nxt = try alloc.alloc(f32, cout * h_out * w_out);
-            dispatch.conv2dS2P1(nxt, cur, self.conv_w[stage], cur_cin, cout, cur_h, cur_w, if (self.conv_b[stage].len > 0) self.conv_b[stage] else null);
+            dispatch.conv2dS2P1Par(nxt, cur, self.conv_w[stage], cur_cin, cout, cur_h, cur_w, if (self.conv_b[stage].len > 0) self.conv_b[stage] else null, threads);
             dispatch.geluInPlace(nxt);
             cur = nxt;
             cur_cin = cout;
@@ -246,7 +246,7 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
         chunk_start += chunk;
     }
     const ntok_total = @divTrunc(all_tokens.items.len, d_audio);
-    var x = try all_tokens.toOwnedSlice(alloc);
+    const x = try all_tokens.toOwnedSlice(alloc);
     const heads: usize = if (self.cfg.audio_heads != 0) self.cfg.audio_heads else 1;
     const dh = d_audio / heads;
     _ = dh;
@@ -256,17 +256,15 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
     const kbuf = try alloc.alloc(f32, ntok_total * d_audio);
     const vbuf = try alloc.alloc(f32, ntok_total * d_audio);
     const abuf = try alloc.alloc(f32, ntok_total * d_audio);
-    const tmp = try alloc.alloc(f32, d_audio);
+    const tmp_all = try alloc.alloc(f32, ntok_total * d_audio);
     const ff = if (self.enc_layers.len > 0) self.enc_layers[0].fc1_w.dim(0) else d_audio * 4;
-    const fbuf = try alloc.alloc(f32, ff);
+    const fbuf = try alloc.alloc(f32, ntok_total * ff);
     const win: usize = self.cfg.window_tokens;
     for (self.enc_layers) |*layer| {
-        for (0..ntok_total) |t| {
-            dispatch.layerNorm(hbuf[t * d_audio ..][0..d_audio], x[t * d_audio ..][0..d_audio], layer.ln1_w, layer.ln1_b, 1e-5);
-            common.linearCached(layer.q_w, layer.q_b, hbuf[t * d_audio ..][0..d_audio], qbuf[t * d_audio ..][0..d_audio], threads);
-            common.linearCached(layer.k_w, layer.k_b, hbuf[t * d_audio ..][0..d_audio], kbuf[t * d_audio ..][0..d_audio], threads);
-            common.linearCached(layer.v_w, layer.v_b, hbuf[t * d_audio ..][0..d_audio], vbuf[t * d_audio ..][0..d_audio], threads);
-        }
+        dispatch.layerNormRows(hbuf, x, layer.ln1_w, layer.ln1_b, 1e-5, d_audio, threads);
+        dispatch.matMulPar(hbuf, d_audio, d_audio, layer.q_w, layer.q_b, qbuf, threads);
+        dispatch.matMulPar(hbuf, d_audio, d_audio, layer.k_w, layer.k_b, kbuf, threads);
+        dispatch.matMulPar(hbuf, d_audio, d_audio, layer.v_w, layer.v_b, vbuf, threads);
         var ws: usize = 0;
         while (ws < ntok_total) {
             const we = @min(ws + win, ntok_total);
@@ -274,28 +272,22 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
             common.attention(abuf[ws * d_audio ..], qbuf[ws * d_audio ..][0..wlen * d_audio], kbuf[ws * d_audio ..][0..wlen * d_audio], vbuf[ws * d_audio ..][0..wlen * d_audio], wlen, wlen, d_audio, heads, false, 0, scores);
             ws = we;
         }
-        for (0..ntok_total) |t| {
-            common.linearCached(layer.o_w, layer.o_b, abuf[t * d_audio ..][0..d_audio], tmp, threads);
-            dispatch.addInPlace(x[t * d_audio ..][0..d_audio], tmp);
-        }
-        for (0..ntok_total) |t| {
-            dispatch.layerNorm(hbuf[t * d_audio ..][0..d_audio], x[t * d_audio ..][0..d_audio], layer.ln2_w, layer.ln2_b, 1e-5);
-            common.linearCached(layer.fc1_w, layer.fc1_b, hbuf[t * d_audio ..][0..d_audio], fbuf, threads);
-            dispatch.geluInPlace(fbuf);
-            common.linearCached(layer.fc2_w, layer.fc2_b, fbuf, tmp, threads);
-            dispatch.addInPlace(x[t * d_audio ..][0..d_audio], tmp);
-        }
+        dispatch.matMulPar(abuf, d_audio, d_audio, layer.o_w, layer.o_b, tmp_all, threads);
+        dispatch.addInPlace(x, tmp_all);
+        dispatch.layerNormRows(hbuf, x, layer.ln2_w, layer.ln2_b, 1e-5, d_audio, threads);
+        dispatch.matMulPar(hbuf, d_audio, ff, layer.fc1_w, layer.fc1_b, fbuf, threads);
+        dispatch.geluInPlace(fbuf);
+        dispatch.matMulPar(fbuf, ff, d_audio, layer.fc2_w, layer.fc2_b, tmp_all, threads);
+        dispatch.addInPlace(x, tmp_all);
     }
     const out_d: usize = self.cfg.hidden_size;
     const out = try alloc.alloc(f32, ntok_total * out_d);
-    const mid = try alloc.alloc(f32, self.proj1_w.dim(0));
-    for (0..ntok_total) |t| {
-        const row = try alloc.alloc(f32, d_audio);
-        dispatch.layerNorm(row, x[t * d_audio ..][0..d_audio], self.ln_post_w, self.ln_post_b, 1e-5);
-        common.linearCached(self.proj1_w, self.proj1_b, row, mid, threads);
-        dispatch.geluInPlace(mid);
-        common.linearCached(self.proj2_w, self.proj2_b, mid, out[t * out_d ..][0..out_d], threads);
-    }
+    dispatch.layerNormRows(hbuf, x, self.ln_post_w, self.ln_post_b, 1e-5, d_audio, threads);
+    const pdim = self.proj1_w.dim(0);
+    const mid_all = try alloc.alloc(f32, ntok_total * pdim);
+    dispatch.matMulPar(hbuf, d_audio, pdim, self.proj1_w, self.proj1_b, mid_all, threads);
+    dispatch.geluInPlace(mid_all);
+    dispatch.matMulPar(mid_all, pdim, out_d, self.proj2_w, self.proj2_b, out, threads);
     return .{ .data = out, .len = ntok_total };
 }
 

@@ -287,6 +287,30 @@ fn dumpStats(tag: []const u8, x: []const f32) void {
     common.dbgPrint("[cohere] {s} n={d} mean={d:.6} absmax={d:.6} first4={d:.4},{d:.4},{d:.4},{d:.4}\n", .{ tag, x.len, sum / @as(f32, @floatFromInt(x.len)), mx, x[0], x[@min(1, x.len - 1)], x[@min(2, x.len - 1)], x[@min(3, x.len - 1)] });
 }
 
+fn swigluFFNBatch(
+    alloc: std.mem.Allocator,
+    gate_w: dt.TensorView,
+    gate_b: ?[]const f32,
+    up_w: dt.TensorView,
+    up_b: ?[]const f32,
+    down_w: dt.TensorView,
+    down_b: ?[]const f32,
+    x: []const f32,
+    out: []f32,
+    tokens: usize,
+    d: usize,
+    threads: u32,
+) LoadError!void {
+    const ff = gate_w.dim(0);
+    const g = try alloc.alloc(f32, tokens * ff);
+    const u = try alloc.alloc(f32, tokens * ff);
+    const act = try alloc.alloc(f32, tokens * ff);
+    dispatch.matMulPar(x, d, ff, gate_w, gate_b, g, threads);
+    dispatch.matMulPar(x, d, ff, up_w, up_b, u, threads);
+    dispatch.swiglu(act, g, u);
+    dispatch.matMulPar(act, ff, d, down_w, down_b, out, threads);
+}
+
 fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, threads: u32, debug_dump: bool) LoadError!EncOut {
     const cfg = self.cfg;
     const d: usize = cfg.d_model;
@@ -332,14 +356,14 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
     }
     const flat_dim = cur_c * cur_w;
     const t_len = cur_h;
-    var x = try alloc.alloc(f32, t_len * d);
-    const flat = try alloc.alloc(f32, flat_dim);
+    const x = try alloc.alloc(f32, t_len * d);
+    const flat_all = try alloc.alloc(f32, t_len * flat_dim);
     for (0..t_len) |t| {
         for (0..cur_c) |c| {
-            for (0..cur_w) |f| flat[c * cur_w + f] = cur[(c * cur_h + t) * cur_w + f];
+            for (0..cur_w) |f| flat_all[t * flat_dim + c * cur_w + f] = cur[(c * cur_h + t) * cur_w + f];
         }
-        dispatch.matVec(self.sub_out_w, flat, self.sub_out_b, x[t * d ..][0..d], threads);
     }
+    dispatch.matMulPar(flat_all, flat_dim, d, self.sub_out_w, self.sub_out_b, x, threads);
     if (debug_dump) dumpStats("enc.subsample", x);
     const t = t_len;
     const heads: usize = cfg.encoder_heads;
@@ -351,23 +375,15 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
     const abuf = try alloc.alloc(f32, t * d);
     const tmp = try alloc.alloc(f32, t * d);
     const scores = try alloc.alloc(f32, t);
-    const hrow = try alloc.alloc(f32, d);
-    const frow = try alloc.alloc(f32, d);
     const cos_sin = try alloc.alloc(f32, dh);
     for (self.enc_layers, 0..) |*layer, li| {
-        for (0..t) |i| {
-            dispatch.rmsNorm(hrow, x[i * d ..][0..d], layer.ln_ff1_w, eps);
-            try swigluFFN(alloc, layer.ff1_gate_w, layer.ff1_gate_b, layer.ff1_up_w, layer.ff1_up_b, layer.ff1_down_w, layer.ff1_down_b, hrow, frow, threads);
-            dispatch.addScaled(x[i * d ..][0..d], frow, 0.5);
-        }
-        for (0..t) |i| {
-            dispatch.rmsNorm(hbuf[i * d ..][0..d], x[i * d ..][0..d], layer.ln_att_w, eps);
-        }
-        for (0..t) |i| {
-            dispatch.matVec(layer.q_w, hbuf[i * d ..][0..d], null, qbuf[i * d ..][0..d], threads);
-            dispatch.matVec(layer.k_w, hbuf[i * d ..][0..d], null, kbuf[i * d ..][0..d], threads);
-            dispatch.matVec(layer.v_w, hbuf[i * d ..][0..d], null, vbuf[i * d ..][0..d], threads);
-        }
+        dispatch.rmsNormRows(hbuf, x, layer.ln_ff1_w, eps, d, threads);
+        try swigluFFNBatch(alloc, layer.ff1_gate_w, layer.ff1_gate_b, layer.ff1_up_w, layer.ff1_up_b, layer.ff1_down_w, layer.ff1_down_b, hbuf, tmp, t, d, threads);
+        dispatch.addScaled(x, tmp[0 .. t * d], 0.5);
+        dispatch.rmsNormRows(hbuf, x, layer.ln_att_w, eps, d, threads);
+        dispatch.matMulPar(hbuf, d, d, layer.q_w, null, qbuf, threads);
+        dispatch.matMulPar(hbuf, d, d, layer.k_w, null, kbuf, threads);
+        dispatch.matMulPar(hbuf, d, d, layer.v_w, null, vbuf, threads);
         try perHeadNorm(alloc, qbuf, t, heads, dh, layer.q_norm_w, eps);
         try perHeadNorm(alloc, kbuf, t, heads, dh, layer.k_norm_w, eps);
         for (0..t) |i| {
@@ -378,17 +394,11 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
             }
         }
         common.attention(abuf, qbuf, kbuf, vbuf, t, t, d, heads, false, 0, scores);
-        for (0..t) |i| {
-            dispatch.matVec(layer.o_w, abuf[i * d ..][0..d], layer.o_b, tmp[i * d ..][0..d], threads);
-        }
+        dispatch.matMulPar(abuf, d, d, layer.o_w, layer.o_b, tmp, threads);
         dispatch.addInPlace(x, tmp[0 .. t * d]);
-        for (0..t) |i| {
-            dispatch.rmsNorm(hbuf[i * d ..][0..d], x[i * d ..][0..d], layer.ln_conv_w, eps);
-        }
+        dispatch.rmsNormRows(hbuf, x, layer.ln_conv_w, eps, d, threads);
         const pw1_out = try alloc.alloc(f32, t * 2 * d);
-        for (0..t) |i| {
-            dispatch.matVec(layer.pw1_w, hbuf[i * d ..][0..d], layer.pw1_b, pw1_out[i * 2 * d ..][0..2 * d], threads);
-        }
+        dispatch.matMulPar(hbuf, d, 2 * d, layer.pw1_w, layer.pw1_b, pw1_out, threads);
         const dw_in = try alloc.alloc(f32, d * t);
         for (0..t) |i| {
             for (0..d) |c| {
@@ -403,15 +413,11 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
         for (0..t) |i| {
             for (0..d) |c| hbuf[i * d + c] = dw_out[c * t + i];
         }
-        for (0..t) |i| {
-            dispatch.matVec(layer.pw2_w, hbuf[i * d ..][0..d], layer.pw2_b, tmp[i * d ..][0..d], threads);
-        }
+        dispatch.matMulPar(hbuf, d, d, layer.pw2_w, layer.pw2_b, tmp, threads);
         dispatch.addInPlace(x, tmp[0 .. t * d]);
-        for (0..t) |i| {
-            dispatch.rmsNorm(hrow, x[i * d ..][0..d], layer.ln_ff2_w, eps);
-            try swigluFFN(alloc, layer.ff2_gate_w, layer.ff2_gate_b, layer.ff2_up_w, layer.ff2_up_b, layer.ff2_down_w, layer.ff2_down_b, hrow, frow, threads);
-            dispatch.addScaled(x[i * d ..][0..d], frow, 0.5);
-        }
+        dispatch.rmsNormRows(hbuf, x, layer.ln_ff2_w, eps, d, threads);
+        try swigluFFNBatch(alloc, layer.ff2_gate_w, layer.ff2_gate_b, layer.ff2_up_w, layer.ff2_up_b, layer.ff2_down_w, layer.ff2_down_b, hbuf, tmp, t, d, threads);
+        dispatch.addScaled(x, tmp[0 .. t * d], 0.5);
         if (debug_dump and (li == 0 or li == 1 or li == self.enc_layers.len - 1)) {
             var tag_buf: [32]u8 = undefined;
             const tag = std.fmt.bufPrint(&tag_buf, "enc.layer{d}", .{li}) catch "enc.layer?";
@@ -419,10 +425,8 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
         }
     }
     if (self.enc_final_w.len == d) {
-        for (0..t) |i| {
-            dispatch.rmsNorm(hrow, x[i * d ..][0..d], self.enc_final_w, eps);
-            @memcpy(x[i * d ..][0..d], hrow);
-        }
+        dispatch.rmsNormRows(tmp, x, self.enc_final_w, eps, d, threads);
+        @memcpy(x, tmp[0 .. t * d]);
     }
     if (debug_dump) dumpStats("enc.final", x);
     return .{ .data = x, .len = t };

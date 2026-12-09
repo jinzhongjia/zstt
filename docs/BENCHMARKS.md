@@ -35,6 +35,16 @@ Integrated as an optional dispatch path (large GEMMs only, CPU fallback, `--no-g
 
 GPU only wins when GEMM work is large enough to amortize device init, buffer uploads, and weight transposes. Windows/Linux use the same code path (dynamic loader; discrete GPU preferred over integrated); Windows GPU execution is compile-verified only, not yet run on Windows hardware.
 
+## Cohere / Qwen timings (en sample, 4 threads, wall time)
+
+| Model | CPU (`--no-gpu`) | GPU auto |
+|---|---|---|
+| cohere-transcribe-2.0-nano | 1.64 s | 1.27 s |
+| Qwen3-ASR-0.6B | 6.07 s | 5.74 s |
+
+Encoder projections are batched GEMMs in both models (GPU-eligible when large);
+autoregressive decoder steps stay on CPU.
+
 ## Real-weight validation
 
 - whisper-tiny: English transcript exact (auto and `--lang en`); encoder/decoder match independent NumPy references layer by layer. Frontend matches torchaudio slaney at 2.4e-05 max.

@@ -128,10 +128,36 @@ fn dotRowPlainImpl(comptime vec: bool, w: dt.TensorView, row: usize, x: []const 
             break :blk acc;
         },
         .f16, .bf16 => blk: {
-            const es: usize = 2;
-            const off = row * k * es;
-            var acc: f32 = 0;
-            for (0..k) |j| {
+            const off = row * k * 2;
+            if (!vec) {
+                var acc: f32 = 0;
+                for (0..k) |j| {
+                    const u = std.mem.readInt(u16, w.bytes[off + j * 2 ..][0..2], .little);
+                    const wv = if (w.dtype == .f16) dt.f16ToF32(u) else dt.bf16ToF32(u);
+                    acc += x[j] * wv;
+                }
+                break :blk acc;
+            }
+            const V8 = @Vector(8, f32);
+            var vacc: V8 = @splat(0);
+            var j: usize = 0;
+            while (j + 8 <= k) : (j += 8) {
+                var raw_arr: [8]u16 = undefined;
+                for (0..8) |t| raw_arr[t] = std.mem.readInt(u16, w.bytes[off + (j + t) * 2 ..][0..2], .little);
+                const raw_vec: @Vector(8, u16) = raw_arr;
+                const wv: V8 = if (w.dtype == .bf16) convblk: {
+                    const widened: @Vector(8, u32) = @intCast(raw_vec);
+                    const shifted: @Vector(8, u32) = widened *% @as(@Vector(8, u32), @splat(65536));
+                    break :convblk @bitCast(shifted);
+                } else convblk2: {
+                    const f16vec: @Vector(8, f16) = @bitCast(raw_vec);
+                    break :convblk2 @floatCast(f16vec);
+                };
+                const xv: V8 = x[j..][0..8].*;
+                vacc += wv * xv;
+            }
+            var acc: f32 = @reduce(.Add, vacc);
+            while (j < k) : (j += 1) {
                 const u = std.mem.readInt(u16, w.bytes[off + j * 2 ..][0..2], .little);
                 const wv = if (w.dtype == .f16) dt.f16ToF32(u) else dt.bf16ToF32(u);
                 acc += x[j] * wv;
@@ -488,6 +514,31 @@ pub fn pointwiseConv2d(out: []f32, inp: []const f32, w: []const f32, bias: ?[]co
             var acc: f32 = bc;
             for (0..cin) |ic| acc += inp[ic * hw + p] * w[oc * cin + ic];
             out[oc * hw + p] = acc;
+        }
+    }
+}
+
+/// Single output-channel Conv2D 3x3 stride2 pad1 (parallel split unit).
+pub fn conv2dOcS2P1(out_oc: []f32, inp: []const f32, w_oc: []const f32, bias_v: f32, cin: usize, h_in: usize, w_in: usize) void {
+    const h_out = (h_in + 2 - 3) / 2 + 1;
+    const w_out = (w_in + 2 - 3) / 2 + 1;
+    for (0..h_out) |oy| {
+        for (0..w_out) |ox| {
+            var acc: f32 = bias_v;
+            for (0..cin) |ic| {
+                for (0..3) |ky| {
+                    const iy_signed: i64 = @as(i64, @intCast(oy * 2 + ky)) - 1;
+                    if (iy_signed < 0 or iy_signed >= @as(i64, @intCast(h_in))) continue;
+                    const iy: usize = @intCast(iy_signed);
+                    for (0..3) |kx| {
+                        const ix_signed: i64 = @as(i64, @intCast(ox * 2 + kx)) - 1;
+                        if (ix_signed < 0 or ix_signed >= @as(i64, @intCast(w_in))) continue;
+                        const ix: usize = @intCast(ix_signed);
+                        acc += inp[(ic * h_in + iy) * w_in + ix] * w_oc[(ic * 3 + ky) * 3 + kx];
+                    }
+                }
+            }
+            out_oc[oy * w_out + ox] = acc;
         }
     }
 }

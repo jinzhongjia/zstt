@@ -237,6 +237,62 @@ pub fn conv1dGEMM(alloc: std.mem.Allocator, out: []f32, inp: []const f32, w: []c
     }
 }
 
+const RmsRowsCtx = struct {
+    out: []f32,
+    inp: []const f32,
+    weight: []const f32,
+    eps: f32,
+    dim: usize,
+};
+
+fn rmsRowFn(ctx: *RmsRowsCtx, r: usize) void {
+    kern.rmsNorm(ctx.out[r * ctx.dim ..][0..ctx.dim], ctx.inp[r * ctx.dim ..][0..ctx.dim], ctx.weight, ctx.eps);
+}
+
+pub fn rmsNormRows(out: []f32, inp: []const f32, weight: []const f32, eps: f32, dim: usize, threads: usize) void {
+    const rows = @divTrunc(inp.len, dim);
+    var ctx = RmsRowsCtx{ .out = out, .inp = inp, .weight = weight, .eps = eps, .dim = dim };
+    if (rows * dim < (1 << 17)) {
+        for (0..rows) |r| rmsRowFn(&ctx, r);
+        return;
+    }
+    pool.parRows(RmsRowsCtx, &ctx, rows, threads, rmsRowFn);
+}
+
+const Conv2dCtx = struct {
+    out: []f32,
+    inp: []const f32,
+    w: []const f32,
+    cin: usize,
+    h_in: usize,
+    w_in: usize,
+    h_out: usize,
+    w_out: usize,
+    bias: ?[]const f32,
+};
+
+fn conv2dOcFn(ctx: *Conv2dCtx, oc: usize) void {
+    kern.conv2dOcS2P1(
+        ctx.out[oc * ctx.h_out * ctx.w_out ..][0..ctx.h_out * ctx.w_out],
+        ctx.inp,
+        ctx.w[oc * ctx.cin * 9 ..][0..ctx.cin * 9],
+        if (ctx.bias) |b| b[oc] else 0,
+        ctx.cin, ctx.h_in, ctx.w_in,
+    );
+}
+
+pub fn conv2dS2P1Par(out: []f32, inp: []const f32, w: []const f32, cin: usize, cout: usize, h_in: usize, w_in: usize, bias: ?[]const f32, threads: usize) void {
+    const h_out = (h_in + 2 - 3) / 2 + 1;
+    const w_out = (w_in + 2 - 3) / 2 + 1;
+    const work = @as(u128, cout) * @as(u128, h_out * w_out) * @as(u128, cin) * 9;
+    if (work < (1 << 21)) {
+        kern.conv2dS2P1(out, inp, w, cin, cout, h_in, w_in, bias);
+        return;
+    }
+    var ctx = Conv2dCtx{ .out = out, .inp = inp, .w = w, .cin = cin, .h_in = h_in, .w_in = w_in, .h_out = h_out, .w_out = w_out, .bias = bias };
+    pool.parRows(Conv2dCtx, &ctx, cout, threads, conv2dOcFn);
+}
+
 const LnRowsCtx = struct {
     out: []f32,
     inp: []const f32,
