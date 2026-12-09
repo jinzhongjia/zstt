@@ -195,6 +195,85 @@ test "malformed weights never panic" {
     }
 }
 
+fn toyAdd(list: *std.ArrayList(zstt.safetensors.TestEntry), alloc: std.mem.Allocator, name: []const u8, shape: []const usize, n: usize, seedp: *u32, scale: f32) !void {
+    const data = try alloc.alloc(f32, n);
+    for (data) |*v| v.* = lcg(seedp) * scale;
+    try list.append(alloc, .{ .name = name, .shape = try alloc.dupe(usize, shape), .data = data });
+}
+fn toyLin(list: *std.ArrayList(zstt.safetensors.TestEntry), alloc: std.mem.Allocator, name: []const u8, rows: usize, cols: usize, seedp: *u32) !void {
+    try toyAdd(list, alloc, name, &.{ rows, cols }, rows * cols, seedp, 0.05);
+}
+fn toyVec(list: *std.ArrayList(zstt.safetensors.TestEntry), alloc: std.mem.Allocator, name: []const u8, n: usize, seedp: *u32, ones: bool) !void {
+    const data = try alloc.alloc(f32, n);
+    for (data) |*v| v.* = if (ones) 1.0 + lcg(seedp) * 0.01 else lcg(seedp) * 0.01;
+    try list.append(alloc, .{ .name = name, .shape = try alloc.dupe(usize, &.{n}), .data = data });
+}
+fn toyTokenizer(alloc: std.mem.Allocator, n_special: usize) ![]u8 {
+    var tok: std.Io.Writer.Allocating = .init(alloc);
+    defer tok.deinit();
+    const tw = &tok.writer;
+    try tw.writeAll("{\"model\":{\"vocab\":{");
+    for (0..256) |bi| {
+        if (bi > 0) try tw.writeAll(",");
+        var buf: [4]u8 = undefined;
+        const cp = byteTokenCp(@intCast(bi));
+        const nbytes = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+        const piece = buf[0..nbytes];
+        try tw.writeByte('"');
+        for (piece) |c| {
+            if (c == '"' or c == '\\') try tw.writeByte('\\');
+            try tw.writeByte(c);
+        }
+        try tw.print("\":{d}", .{bi});
+    }
+    try tw.writeAll("},\"merges\":[]},\"added_tokens\":[");
+    for (0..n_special) |si| {
+        if (si > 0) try tw.writeAll(",");
+        try tw.print("{{\"content\":\"<|sp{d}|>\",\"id\":{d},\"special\":true}}", .{ si, 256 + si });
+    }
+    try tw.writeAll("]}");
+    return alloc.dupe(u8, tok.written());
+}
+
+fn buildToySenseVoice(alloc: std.mem.Allocator) !ToyBundle {
+    var entries: std.ArrayList(zstt.safetensors.TestEntry) = .empty;
+    defer entries.deinit(alloc);
+    var seed: u32 = 99;
+    const layer = struct {
+        fn f(list: *std.ArrayList(zstt.safetensors.TestEntry), al: std.mem.Allocator, p: []const u8, in_d: usize, seedp: *u32) !void {
+            try toyVec(list, al, try std.fmt.allocPrint(al, "{s}norm1.weight", .{p}), in_d, seedp, true);
+            try toyVec(list, al, try std.fmt.allocPrint(al, "{s}norm1.bias", .{p}), in_d, seedp, false);
+            try toyLin(list, al, try std.fmt.allocPrint(al, "{s}self_attn.linear_q_k_v.weight", .{p}), 48, in_d, seedp);
+            try toyVec(list, al, try std.fmt.allocPrint(al, "{s}self_attn.linear_q_k_v.bias", .{p}), 48, seedp, false);
+            try toyLin(list, al, try std.fmt.allocPrint(al, "{s}self_attn.linear_out.weight", .{p}), 16, 16, seedp);
+            try toyVec(list, al, try std.fmt.allocPrint(al, "{s}self_attn.linear_out.bias", .{p}), 16, seedp, false);
+            try toyAdd(list, al, try std.fmt.allocPrint(al, "{s}self_attn.fsmn_block.weight", .{p}), &.{ 16, 1, 3 }, 48, seedp, 0.05);
+            try toyVec(list, al, try std.fmt.allocPrint(al, "{s}norm2.weight", .{p}), 16, seedp, true);
+            try toyVec(list, al, try std.fmt.allocPrint(al, "{s}norm2.bias", .{p}), 16, seedp, false);
+            try toyLin(list, al, try std.fmt.allocPrint(al, "{s}feed_forward.w_1.weight", .{p}), 32, 16, seedp);
+            try toyVec(list, al, try std.fmt.allocPrint(al, "{s}feed_forward.w_1.bias", .{p}), 32, seedp, false);
+            try toyLin(list, al, try std.fmt.allocPrint(al, "{s}feed_forward.w_2.weight", .{p}), 16, 32, seedp);
+            try toyVec(list, al, try std.fmt.allocPrint(al, "{s}feed_forward.w_2.bias", .{p}), 16, seedp, false);
+        }
+    }.f;
+    try layer(&entries, alloc, "encoder.encoders0.0.", 24, &seed);
+    try layer(&entries, alloc, "encoder.encoders.0.", 16, &seed);
+    try layer(&entries, alloc, "encoder.tp_encoders.0.", 16, &seed);
+    try toyVec(&entries, alloc, "encoder.after_norm.weight", 16, &seed, true);
+    try toyVec(&entries, alloc, "encoder.after_norm.bias", 16, &seed, false);
+    try toyVec(&entries, alloc, "encoder.tp_norm.weight", 16, &seed, true);
+    try toyVec(&entries, alloc, "encoder.tp_norm.bias", 16, &seed, false);
+    try toyLin(&entries, alloc, "embed.weight", 16, 24, &seed);
+    try toyLin(&entries, alloc, "ctc.ctc_lo.weight", 261, 16, &seed);
+    try toyVec(&entries, alloc, "ctc.ctc_lo.bias", 261, &seed, false);
+    return .{
+        .config = \\{"model_type":"sensevoice","input_size":24,"output_size":16,"attention_heads":2,"linear_units":32,"num_blocks":2,"tp_blocks":1,"kernel_size":3,"n_mels":8,"lfr_m":3,"lfr_n":2,"vocab_size":261,"blank_id":0,"win_length":400,"textnorm_query":15}
+        ,
+        .weights = try zstt.safetensors.writeSafetensorsForTest(alloc, entries.items),
+        .tokenizer = try toyTokenizer(alloc, 5),
+    };
+}
+
 test "c abi from memory" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

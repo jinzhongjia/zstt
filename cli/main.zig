@@ -38,7 +38,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn printHelp(out: *std.Io.Writer) !void {
     try out.writeAll(
-        \\zstt - pure-Zig offline speech-to-text (Whisper / Cohere Transcribe 2.0 / Qwen3-ASR)
+        \\zstt - pure-Zig offline speech-to-text (Whisper / Cohere Transcribe 2.0 / Qwen3-ASR / SenseVoice)
         \\
         \\Usage:
         \\  zstt transcribe --model <HF-dir|.gguf> --audio <wav> [--lang auto|xx] [--threads N] [--max-tokens N]
@@ -65,6 +65,7 @@ const Opts = struct {
     debug: bool = false,
     no_normalize: bool = false,
     cohere: bool = false,
+    sensevoice: bool = false,
     full_padding: bool = false,
     trim_padding: bool = false,
     no_gpu: bool = false,
@@ -100,6 +101,8 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
             o.trim_padding = true;
         } else if (std.mem.eql(u8, a, "--cohere")) {
             o.cohere = true;
+        } else if (std.mem.eql(u8, a, "--sensevoice")) {
+            o.sensevoice = true;
         } else if (std.mem.eql(u8, a, "--no-normalize")) {
             o.no_normalize = true;
         } else if (std.mem.eql(u8, a, "--debug")) {
@@ -188,7 +191,7 @@ fn cmdQuantize(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []
     defer arena.deinit();
     zstt.engine.quantizePath(io, arena.allocator(), model_path, out_path, !opts.f32_only) catch |e| switch (e) {
         error.UnsupportedFormat => {
-            try out.writeAll("error: GGUF export currently supports Whisper models only\n");
+            try out.writeAll("error: unsupported model family for GGUF export\n");
             try out.flush();
             std.process.exit(1);
         },
@@ -220,7 +223,24 @@ fn cmdMelDump(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
         for (pcm.samples[0..@min(8, pcm.samples.len)]) |v| std.debug.print("{d:.4} ", .{v});
         std.debug.print("\n", .{});
     }
-    const mel = try zstt.mel.computeLogMel(alloc, pcm.samples, if (opts.cohere) .{
+    const mel = try zstt.mel.computeLogMel(alloc, pcm.samples, if (opts.sensevoice) .{
+        .n_mels = 80,
+        .n_fft = 512,
+        .win_length = 400,
+        .window_periodic = false,
+        .window_hamming = true,
+        .kaldi_mel = true,
+        .fmin = 20,
+        .fmax = 8000,
+        .preemphasis = 0.97,
+        .remove_dc_frame = true,
+        .snip_edges = true,
+        .input_scale = 32768.0,
+        .log_kind = .ln_clamp,
+        .normalize = false,
+        .pad_mode = .zero,
+        .target_frames = opts.expect_frames,
+    } else if (opts.cohere) .{
         .n_mels = 128,
         .n_fft = 512,
         .win_length = 400,

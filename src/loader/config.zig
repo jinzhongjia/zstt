@@ -4,7 +4,7 @@ const dt = @import("dtype.zig");
 
 pub const LoadError = dt.LoadError;
 
-pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, unknown };
+pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, sensevoice, unknown };
 
 pub const FrontendCfg = struct {
     sample_rate: u32 = 16000,
@@ -69,12 +69,30 @@ pub const QwenCfg = struct {
     rms_eps: f64 = 1e-6,
 };
 
+pub const SenseCfg = struct {
+    input_size: u32 = 560,
+    output_size: u32 = 512,
+    attention_heads: u32 = 4,
+    linear_units: u32 = 2048,
+    num_blocks: u32 = 50,
+    tp_blocks: u32 = 20,
+    kernel_size: u32 = 11,
+    n_mels: u32 = 80,
+    lfr_m: u32 = 7,
+    lfr_n: u32 = 6,
+    vocab_size: u32 = 0,
+    blank_id: u32 = 0,
+    win_length: u32 = 400,
+    textnorm_query: u32 = 15,
+};
+
 pub const ModelConfig = struct {
     family: Family,
     frontend: FrontendCfg,
     whisper: WhisperCfg = undefined,
     cohere: CohereCfg = .{},
     qwen: QwenCfg = .{},
+    sensevoice: SenseCfg = .{},
     eos_ids: []const u32 = &.{},
     suppress_ids: []const u32 = &.{},
     begin_suppress_ids: []const u32 = &.{},
@@ -117,6 +135,7 @@ pub fn detectFamily(root: json.Value) Family {
         if (std.mem.eql(u8, s, "whisper")) return .whisper;
         if (std.mem.indexOf(u8, s, "cohere") != null) return .cohere_asr_v2;
         if (std.mem.indexOf(u8, s, "qwen3_asr") != null or std.mem.indexOf(u8, s, "Qwen3ASR") != null) return .qwen3_asr;
+        if (std.mem.eql(u8, s, "sensevoice")) return .sensevoice;
     }
     if (root.get("architectures")) |arch| {
         if (arch.* == .array) {
@@ -244,6 +263,25 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             cfg.qwen.chunk_frames = try uintAny(ac, &.{"n_window"}, 50) * 2;
             cfg.frontend.n_mels = try uintAny(ac, &.{"num_mel_bins"}, 128);
         },
+        .sensevoice => {
+            const sc = subObj(root, "sensevoice_config") orelse root;
+            cfg.sensevoice = .{
+                .input_size = try uintAny(sc, &.{"input_size"}, 560),
+                .output_size = try uintAny(sc, &.{ "output_size", "d_model" }, 512),
+                .attention_heads = try uintAny(sc, &.{ "attention_heads", "num_attention_heads" }, 4),
+                .linear_units = try uintAny(sc, &.{ "linear_units", "intermediate_size" }, 2048),
+                .num_blocks = try uintAny(sc, &.{"num_blocks"}, 50),
+                .tp_blocks = try uintAny(sc, &.{"tp_blocks"}, 20),
+                .kernel_size = try uintAny(sc, &.{"kernel_size"}, 11),
+                .n_mels = try uintAny(sc, &.{"n_mels", "num_mel_bins"}, 80),
+                .lfr_m = try uintAny(sc, &.{"lfr_m"}, 7),
+                .lfr_n = try uintAny(sc, &.{"lfr_n"}, 6),
+                .vocab_size = try uintAny(sc, &.{"vocab_size"}, 0),
+                .blank_id = try uintAny(sc, &.{"blank_id"}, 0),
+            };
+            if (cfg.sensevoice.output_size == 0 or cfg.sensevoice.num_blocks == 0) return error.InvalidConfig;
+            cfg.frontend.n_mels = cfg.sensevoice.n_mels;
+        },
         .unknown => unreachable,
     }
     if (intField(root, "no_repeat_ngram_size")) |v| if (v >= 0) {
@@ -321,6 +359,59 @@ pub fn parseGenerationLists(alloc: std.mem.Allocator, src: []const u8) LoadError
     return out;
 }
 
+/// Minimal parser for the subset of FunASR `config.yaml` used by
+/// SenseVoiceSmall checkpoints (`encoder_conf` / `frontend_conf` / `model_conf`
+/// scalar `key: value` lines). Unknown keys are ignored.
+pub fn parseSenseVoiceYaml(alloc: std.mem.Allocator, src: []const u8) LoadError!ModelConfig {
+    _ = alloc;
+    var cfg = ModelConfig{ .family = .sensevoice, .frontend = .{} };
+    var sc = SenseCfg{};
+    var section: []const u8 = "";
+    var fs: u32 = 16000;
+    var frame_ms: u32 = 25;
+    var shift_ms: u32 = 10;
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const key = std.mem.trim(u8, line[0..colon], " ");
+        const val = std.mem.trim(u8, line[colon + 1 ..], " ");
+        const indented = raw.len > 0 and (raw[0] == ' ' or raw[0] == '\t');
+        if (!indented and val.len == 0) {
+            section = key;
+            continue;
+        }
+        const num = std.fmt.parseInt(i64, val, 10) catch continue;
+        if (num < 0 or num > 1_000_000) continue;
+        const u: u32 = @intCast(num);
+        if (std.mem.eql(u8, section, "encoder_conf")) {
+            if (std.mem.eql(u8, key, "output_size")) sc.output_size = u;
+            if (std.mem.eql(u8, key, "attention_heads")) sc.attention_heads = u;
+            if (std.mem.eql(u8, key, "linear_units")) sc.linear_units = u;
+            if (std.mem.eql(u8, key, "num_blocks")) sc.num_blocks = u;
+            if (std.mem.eql(u8, key, "tp_blocks")) sc.tp_blocks = u;
+            if (std.mem.eql(u8, key, "kernel_size")) sc.kernel_size = u;
+        } else if (std.mem.eql(u8, section, "frontend_conf")) {
+            if (std.mem.eql(u8, key, "fs")) fs = u;
+            if (std.mem.eql(u8, key, "n_mels")) sc.n_mels = u;
+            if (std.mem.eql(u8, key, "frame_length")) frame_ms = u;
+            if (std.mem.eql(u8, key, "frame_shift")) shift_ms = u;
+            if (std.mem.eql(u8, key, "lfr_m")) sc.lfr_m = u;
+            if (std.mem.eql(u8, key, "lfr_n")) sc.lfr_n = u;
+        }
+    }
+    sc.input_size = sc.n_mels * sc.lfr_m;
+    sc.win_length = frame_ms * fs / 1000;
+    cfg.sensevoice = sc;
+    cfg.frontend.sample_rate = fs;
+    cfg.frontend.n_fft = 512;
+    cfg.frontend.hop = shift_ms * fs / 1000;
+    cfg.frontend.n_mels = sc.n_mels;
+    if (sc.output_size == 0 or sc.num_blocks == 0) return error.InvalidConfig;
+    return cfg;
+}
+
 test "detect families" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -355,4 +446,36 @@ test "no_repeat_ngram parsing" {
         \\{"model_type":"qwen3_asr","thinker_config":{"audio_config":{"d_model":896,"num_hidden_layers":18,"num_attention_heads":14},"text_config":{"hidden_size":1024,"num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"vocab_size":151936,"no_repeat_ngram_size":5}}}
     );
     try std.testing.expectEqual(@as(u32, 5), q.no_repeat_ngram);
+}
+
+test "sensevoice config parsing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sv = try parseConfig(a,
+        \\{"model_type":"sensevoice","input_size":560,"output_size":512,"attention_heads":4,"linear_units":2048,"num_blocks":50,"tp_blocks":20,"kernel_size":11,"n_mels":80,"lfr_m":7,"lfr_n":6,"vocab_size":25055}
+    );
+    try std.testing.expectEqual(Family.sensevoice, sv.family);
+    try std.testing.expectEqual(@as(u32, 560), sv.sensevoice.input_size);
+    const y = try parseSenseVoiceYaml(a,
+        \\encoder: SenseVoiceEncoderSmall
+        \\encoder_conf:
+        \\    output_size: 512
+        \\    attention_heads: 4
+        \\    linear_units: 2048
+        \\    num_blocks: 50
+        \\    tp_blocks: 20
+        \\    kernel_size: 11
+        \\frontend_conf:
+        \\    fs: 16000
+        \\    n_mels: 80
+        \\    frame_length: 25
+        \\    frame_shift: 10
+        \\    lfr_m: 7
+        \\    lfr_n: 6
+    );
+    try std.testing.expectEqual(Family.sensevoice, y.family);
+    try std.testing.expectEqual(@as(u32, 512), y.sensevoice.output_size);
+    try std.testing.expectEqual(@as(u32, 560), y.sensevoice.input_size);
+    try std.testing.expectEqual(@as(u32, 160), y.frontend.hop);
 }
