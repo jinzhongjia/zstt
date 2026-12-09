@@ -2,7 +2,7 @@
 
 Machine: Apple M5 Pro, macOS. Threads: 4 (both). Median of 3 runs after warmup.
 Audio: macOS `say` (Samantha en, Tingting zh), 16 kHz mono WAV.
-zstt: `zig build -Doptimize=ReleaseFast`, model `openai/whisper-tiny` (151 MB safetensors), default trim mode (encodes actual frames only, same policy as sherpa).
+zstt: `zig build -Doptimize=ReleaseFast`, model `openai/whisper-tiny` (151 MB safetensors), `--trim-padding` mode (encodes actual frames only, same policy as sherpa; the default is now full 30 s padding).
 sherpa-onnx: pip wheel + `sherpa-onnx-whisper-tiny` fp32 ONNX encoder/decoder, via Python (`tools/sherpa_whisper.py`); timing includes Python + sherpa import and session creation.
 RSS from `/usr/bin/time -l`. zstt RSS includes mmap-resident weight pages.
 
@@ -18,7 +18,7 @@ Reproduce: `python tools/bench_vs_sherpa.py --zstt-model <dir> --sherpa-dir <dir
 ## Reading
 
 - Wall time and RSS: zstt is faster and lighter in this subprocess-to-subprocess setup. Sherpa's number includes CPython startup/import; a native sherpa binary would narrow the gap.
-- Exact HF mode (`--full-padding`, always 3000 frames): zstt CPU 0.61 s, zstt GPU 0.35 s at 4 threads on the en sample. Sherpa has no full-padding mode.
+- Exact HF mode (default, always 3000 frames): zstt CPU 0.61 s, zstt GPU 0.35 s at 4 threads on the en sample. Sherpa has no full-padding mode.
 - Decode step (trimmed): ~1.6 ms/token at 4 threads. Encoder dominates at full length; attention runs as batched GEMMs.
 
 ## GPU offload (optional Vulkan backend)

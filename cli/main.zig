@@ -66,6 +66,7 @@ const Opts = struct {
     no_normalize: bool = false,
     cohere: bool = false,
     full_padding: bool = false,
+    trim_padding: bool = false,
     no_gpu: bool = false,
     positional: std.ArrayList([]const u8) = .empty,
 };
@@ -95,6 +96,8 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
             o.no_gpu = true;
         } else if (std.mem.eql(u8, a, "--full-padding")) {
             o.full_padding = true;
+        } else if (std.mem.eql(u8, a, "--trim-padding")) {
+            o.trim_padding = true;
         } else if (std.mem.eql(u8, a, "--cohere")) {
             o.cohere = true;
         } else if (std.mem.eql(u8, a, "--no-normalize")) {
@@ -139,7 +142,7 @@ fn transcribeFile(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, wav_p
         .threads = opts.threads,
         .max_new_tokens = opts.max_tokens,
         .debug_dump = opts.debug,
-        .trim_padding = !opts.full_padding,
+        .trim_padding = opts.trim_padding and !opts.full_padding,
         .use_gpu = !opts.no_gpu,
     });
     const wav_bytes = try readWholeFile(io, gpa, wav_path);
@@ -257,6 +260,7 @@ fn cmdServe(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []con
     var eng = try zstt.engine.loadFromPath(io, alloc, model_path, .{
         .threads = opts.threads,
         .max_new_tokens = opts.max_tokens,
+        .trim_padding = opts.trim_padding and !opts.full_padding,
         .use_gpu = !opts.no_gpu,
     });
     var stdin_buf: [4096]u8 = undefined;

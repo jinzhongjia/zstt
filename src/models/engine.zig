@@ -24,7 +24,7 @@ pub const Options = struct {
     max_new_tokens: i32 = 0,
     repetition_penalty: f32 = 1.0,
     debug_dump: bool = false,
-    trim_padding: bool = true,
+    trim_padding: bool = false,
     use_gpu: bool = true,
 };
 
@@ -386,7 +386,7 @@ fn transcribeInternal(self: *Engine, samples_in: []const f32, sample_rate: u32, 
     }
     const seg_len: ?usize = blk: {
         if (self.config.family == .cohere_asr_v2 and samples.len > 35 * 16000) break :blk 35 * 16000;
-        if (self.config.family == .whisper and self.options.trim_padding and samples.len > 480000) break :blk 480000;
+        if (self.config.family == .whisper and samples.len > 480000) break :blk 480000;
         break :blk null;
     };
     if (seg_len) |sl| {
