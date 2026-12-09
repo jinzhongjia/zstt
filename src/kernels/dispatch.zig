@@ -455,3 +455,138 @@ test "blocked f32 matmul matches scalar" {
     matMulPar(a2, k2, n2, w2b, bias2[0..], got5, 3);
     for (exp3, got5) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-4);
 }
+
+test "q8 matvec and matmul match dequantized reference" {
+    const gguf = @import("../loader/gguf.zig");
+    const a = std.testing.allocator;
+    const rows: usize = 65;
+    const cols: usize = 256;
+    const data = try a.alloc(f32, rows * cols);
+    defer a.free(data);
+    for (data, 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx)) * 0.37) * 0.8;
+    const entries = [_]gguf.WriteEntry{
+        .{ .name = "w", .shape = &[_]usize{ rows, cols }, .data = data, .quantize_q8_0 = true },
+    };
+    const bytes = try gguf.writeGguf(a, "whisper", &.{}, entries[0..]);
+    defer a.free(bytes);
+    var table = @import("../loader/safetensors.zig").TensorTable.init(a);
+    defer table.deinit();
+    var parsed: gguf.Parsed = undefined;
+    try gguf.loadGguf(a, bytes, &table, &parsed);
+    defer parsed.meta.deinit();
+    const w = table.get("w") orelse unreachable;
+    try std.testing.expectEqual(dt.DType.q8_0, w.dtype);
+    const ref = try w.materializeF32(a);
+    defer a.free(ref);
+    const wref = dt.TensorView{ .bytes = std.mem.sliceAsBytes(ref), .dtype = .f32, .shape = .{ rows, cols, 0, 0 }, .ndim = 2 };
+
+    const x = try a.alloc(f32, cols);
+    defer a.free(x);
+    for (x, 0..) |*v, idx| v.* = @cos(@as(f32, @floatFromInt(idx)) * 0.19);
+    const got_mv = try a.alloc(f32, rows);
+    defer a.free(got_mv);
+    const exp_mv = try a.alloc(f32, rows);
+    defer a.free(exp_mv);
+    matVec(w, x, null, got_mv, 4);
+    kern.matVecScalar(wref, x, null, exp_mv);
+    for (exp_mv, got_mv) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-3);
+
+    const mrows: usize = 37;
+    const amat = try a.alloc(f32, mrows * cols);
+    defer a.free(amat);
+    for (amat, 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx)) * 0.11) * 0.5;
+    const got_mm = try a.alloc(f32, mrows * rows);
+    defer a.free(got_mm);
+    const exp_mm = try a.alloc(f32, mrows * rows);
+    defer a.free(exp_mm);
+    matMulPar(amat, cols, rows, w, null, got_mm, 4);
+    kern.matMulScalar(amat, cols, rows, wref, null, exp_mm);
+    for (exp_mm, got_mm) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-3);
+}
+
+test "q8 large shapes with bias match reference" {
+    const gguf = @import("../loader/gguf.zig");
+    const a = std.testing.allocator;
+    const rows: usize = 3072;
+    const cols: usize = 1024;
+    const data = try a.alloc(f32, rows * cols);
+    defer a.free(data);
+    for (data, 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx % 10007)) * 0.01) * 0.1;
+    const entries = [_]gguf.WriteEntry{
+        .{ .name = "w", .shape = &[_]usize{ rows, cols }, .data = data, .quantize_q8_0 = true },
+    };
+    const bytes = try gguf.writeGguf(a, "whisper", &.{}, entries[0..]);
+    defer a.free(bytes);
+    var table = @import("../loader/safetensors.zig").TensorTable.init(a);
+    defer table.deinit();
+    var parsed: gguf.Parsed = undefined;
+    try gguf.loadGguf(a, bytes, &table, &parsed);
+    defer parsed.meta.deinit();
+    const w = table.get("w") orelse unreachable;
+    const ref = try w.materializeF32(a);
+    defer a.free(ref);
+    const wref = dt.TensorView{ .bytes = std.mem.sliceAsBytes(ref), .dtype = .f32, .shape = .{ rows, cols, 0, 0 }, .ndim = 2 };
+    const bias = try a.alloc(f32, rows);
+    defer a.free(bias);
+    for (bias, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(idx % 97)) * 0.01;
+    const x = try a.alloc(f32, cols);
+    defer a.free(x);
+    for (x, 0..) |*v, idx| v.* = @cos(@as(f32, @floatFromInt(idx % 89)) * 0.05);
+    const got = try a.alloc(f32, rows);
+    defer a.free(got);
+    const exp = try a.alloc(f32, rows);
+    defer a.free(exp);
+    matVec(w, x, bias, got, 6);
+    kern.matVecScalar(wref, x, bias, exp);
+    for (exp, got) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-3);
+
+    const mrows: usize = 126;
+    const amat = try a.alloc(f32, mrows * cols);
+    defer a.free(amat);
+    for (amat, 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx % 503)) * 0.02) * 0.3;
+    const got2 = try a.alloc(f32, mrows * rows);
+    defer a.free(got2);
+    const exp2 = try a.alloc(f32, mrows * rows);
+    defer a.free(exp2);
+    matMulPar(amat, cols, rows, w, bias, got2, 6);
+    kern.matMulScalar(amat, cols, rows, wref, bias, exp2);
+    for (exp2, got2) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-3);
+}
+
+test "q8 matmulpar k4096 matches reference" {
+    const gguf = @import("../loader/gguf.zig");
+    const a = std.testing.allocator;
+    const rows: usize = 768;
+    const cols: usize = 4096;
+    const data = try a.alloc(f32, rows * cols);
+    defer a.free(data);
+    for (data, 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx % 4099)) * 0.013) * 0.05;
+    const entries = [_]gguf.WriteEntry{
+        .{ .name = "w", .shape = &[_]usize{ rows, cols }, .data = data, .quantize_q8_0 = true },
+    };
+    const bytes = try gguf.writeGguf(a, "whisper", &.{}, entries[0..]);
+    defer a.free(bytes);
+    var table = @import("../loader/safetensors.zig").TensorTable.init(a);
+    defer table.deinit();
+    var parsed: gguf.Parsed = undefined;
+    try gguf.loadGguf(a, bytes, &table, &parsed);
+    defer parsed.meta.deinit();
+    const w = table.get("w") orelse unreachable;
+    const ref = try w.materializeF32(a);
+    defer a.free(ref);
+    const wref = dt.TensorView{ .bytes = std.mem.sliceAsBytes(ref), .dtype = .f32, .shape = .{ rows, cols, 0, 0 }, .ndim = 2 };
+    const mrows: usize = 126;
+    const amat = try a.alloc(f32, mrows * cols);
+    defer a.free(amat);
+    for (amat, 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx % 601)) * 0.021) * 0.4;
+    const bias = try a.alloc(f32, rows);
+    defer a.free(bias);
+    for (bias, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(idx % 31)) * 0.02;
+    const got = try a.alloc(f32, mrows * rows);
+    defer a.free(got);
+    const exp = try a.alloc(f32, mrows * rows);
+    defer a.free(exp);
+    matMulPar(amat, cols, rows, w, bias, got, 6);
+    kern.matMulScalar(amat, cols, rows, wref, bias, exp);
+    for (exp, got) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-3);
+}
