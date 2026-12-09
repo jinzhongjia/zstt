@@ -172,7 +172,6 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
         for (0..d) |j| x[t * d + j] = c2[j * t2 + t];
     }
     if (self.enc_pos) |pos_w| {
-        if (pos_w.dtype == .q8_0 or pos_w.dtype == .q4_0 or pos_w.dtype == .q4_k) return error.UnsupportedDtype;
         for (0..t2) |t| {
             if (t >= pos_w.dim(0)) break;
             for (0..d) |j| x[t * d + j] += pos_w.valueAtF32(t * pos_w.dim(1) + j);

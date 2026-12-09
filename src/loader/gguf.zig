@@ -443,6 +443,12 @@ test "gguf roundtrip f32 and q8" {
     const wv = t2.getRequired("w") catch unreachable;
     try std.testing.expectEqual(dt.DType.q8_0, wv.dtype);
     try std.testing.expectEqual(@as(usize, 68), wv.bytes.len);
+    const deq = try wv.materializeF32(a);
+    defer a.free(deq);
+    for (big, 0..) |want, i| {
+        try std.testing.expectApproxEqAbs(want, deq[i], 0.2);
+        try std.testing.expectEqual(deq[i], wv.valueAtF32(i));
+    }
     var bad = try a.dupe(u8, b2);
     defer a.free(bad);
     bad[0] = 'X';
