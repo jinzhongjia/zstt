@@ -28,13 +28,13 @@ fn cpuid(leaf: u32, subleaf: u32) CpuidResult {
     var ecx: u32 = undefined;
     var edx: u32 = undefined;
     asm volatile ("cpuid"
-        : [eax] "=a" (eax),
-          [ebx] "=b" (ebx),
-          [ecx] "=c" (ecx),
-          [edx] "=d" (edx)
-        : [leaf] "a" (leaf),
-          [subleaf] "c" (subleaf)
-        : "memory"
+        : [eax] "={eax}" (eax),
+          [ebx] "={ebx}" (ebx),
+          [ecx] "={ecx}" (ecx),
+          [edx] "={edx}" (edx)
+        : [leaf] "{eax}" (leaf),
+          [subleaf] "{ecx}" (subleaf)
+        : .{ .memory = true }
     );
     return .{ .eax = eax, .ebx = ebx, .ecx = ecx, .edx = edx };
 }
@@ -51,10 +51,10 @@ fn detectX86() Features {
         var lo: u32 = undefined;
         var hi: u32 = undefined;
         asm volatile ("xgetbv"
-            : [lo] "=a" (lo),
-              [hi] "=d" (hi)
-            : [ecx] "c" (@as(u32, 0))
-            : "memory"
+            : [lo] "={eax}" (lo),
+              [hi] "={edx}" (hi)
+            : [ecx] "{ecx}" (@as(u32, 0))
+            : .{ .memory = true }
         );
         const xcr0_val: u64 = (@as(u64, hi) << 32) | lo;
         ymm_ok = (xcr0_val & 0x6) == 0x6;
