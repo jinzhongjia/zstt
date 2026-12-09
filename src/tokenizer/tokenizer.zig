@@ -19,6 +19,7 @@ pub const Tokenizer = struct {
     merges: std.StringHashMap(u32),
     byte_encoder: [256][]const u8,
     byte_decoder: std.AutoHashMap(u21, u8),
+    byte_level: bool = false,
 
     pub fn deinit(self: *Tokenizer) void {
         self.vocab.deinit();
@@ -150,7 +151,8 @@ pub const Tokenizer = struct {
                     continue;
                 };
                 const clen = @min(utf8Len(rest[0]), rest.len);
-                if (self.byte_decoder.get(decoded)) |byte| {
+                const mapped_byte: ?u8 = if (self.byte_level) self.byte_decoder.get(decoded) else null;
+                if (mapped_byte) |byte| {
                     out.append(self.alloc, byte) catch return error.OutOfMemory;
                 } else {
                     out.appendSlice(self.alloc, rest[0..clen]) catch return error.OutOfMemory;
@@ -366,6 +368,7 @@ fn finishByIdTable(alloc: std.mem.Allocator, tok: *Tokenizer, vocab: std.StringH
 pub fn fromTokenList(alloc: std.mem.Allocator, tokens: []const []const u8, merges_strs: []const []const u8) LoadError!Tokenizer {
     var tok = try emptyTokenizer(alloc);
     errdefer tok.deinit();
+    tok.byte_level = true;
     for (tokens, 0..) |t, idx| {
         const copy = try alloc.dupe(u8, t);
         tok.vocab.put(copy, @intCast(idx)) catch return error.OutOfMemory;
@@ -386,6 +389,18 @@ pub fn fromTokenList(alloc: std.mem.Allocator, tokens: []const []const u8, merge
     return tok;
 }
 
+fn isByteLevelPreTokenizer(v: json.Value) bool {
+    if (v.get("type")) |t| {
+        if (t.asString()) |s| if (std.mem.eql(u8, s, "ByteLevel")) return true;
+    }
+    if (v.get("pre_tokenizers")) |arr| {
+        if (arr.* == .array) {
+            for (arr.array) |el| if (isByteLevelPreTokenizer(el)) return true;
+        }
+    }
+    return false;
+}
+
 pub fn loadTokenizerJson(alloc: std.mem.Allocator, src: []const u8) LoadError!Tokenizer {
     const root = json.parse(alloc, src) catch |e| switch (e) {
         error.InvalidJson => return error.InvalidHeader,
@@ -394,6 +409,7 @@ pub fn loadTokenizerJson(alloc: std.mem.Allocator, src: []const u8) LoadError!To
     if (root != .object) return error.InvalidHeader;
     var tok = try emptyTokenizer(alloc);
     errdefer tok.deinit();
+    if (root.get("pre_tokenizer")) |pre| tok.byte_level = isByteLevelPreTokenizer(pre.*);
 
     const model = root.get("model") orelse return error.InvalidHeader;
     const vocab_obj = model.get("vocab") orelse return error.InvalidHeader;
@@ -458,6 +474,7 @@ pub fn loadVocabMerges(alloc: std.mem.Allocator, vocab_src: []const u8, merges_s
     if (root != .object) return error.InvalidHeader;
     var tok = try emptyTokenizer(alloc);
     errdefer tok.deinit();
+    tok.byte_level = true;
     for (root.object) |f| {
         const idv = f.value.asInt() orelse return error.InvalidHeader;
         if (idv < 0) return error.InvalidHeader;
@@ -530,6 +547,7 @@ test "bpe byte roundtrip" {
     defer arena.deinit();
     const alloc = arena.allocator();
     var tok = try emptyTokenizer(alloc);
+    tok.byte_level = true;
     const letters = "abcdefghijklmnopqrstuvwxyz ";
     for (letters) |c| {
         const mapped = tok.byte_encoder[c];
@@ -553,4 +571,30 @@ test "bpe byte roundtrip" {
     try std.testing.expectEqualStrings("hello world", dec);
     try std.testing.expectEqual(@as(u8, 0xE4), parseByteFallback("<0xe4>").?);
     try std.testing.expect(parseByteFallback("<|x|>") == null);
+}
+
+test "decode literal unicode tokens vs byte-level tokens" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var lit = try emptyTokenizer(alloc);
+    try lit.vocab.put("ä", 0);
+    try lit.vocab.put("spät", 1);
+    try lit.vocab.put("<0xe4>", 2);
+    try finishByIdTable(alloc, &lit, lit.vocab);
+    const d1 = try lit.decode(&[_]u32{ 1, 0 });
+    try std.testing.expectEqualStrings("spät" ++ "ä", d1);
+    const d2 = try lit.decode(&[_]u32{2});
+    try std.testing.expectEqualStrings("\u{FFFD}", d2);
+
+    var bl = try emptyTokenizer(alloc);
+    bl.byte_level = true;
+    try bl.vocab.put("\u{00c3}\u{00a4}", 0);
+    try bl.vocab.put("sp", 1);
+    try bl.vocab.put("\u{0120}ten", 2);
+    try finishByIdTable(alloc, &bl, bl.vocab);
+    const d3 = try bl.decode(&[_]u32{ 1, 0, 2 });
+    try std.testing.expectEqualStrings("spä ten", d3);
 }
