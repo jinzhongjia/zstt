@@ -405,7 +405,7 @@ fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize)
     while (start < samples.len) {
         var end = @min(start + max_len, samples.len);
         if (end < samples.len) {
-            const search_start = @max(start + 1, end -| 5 * 16000);
+            const search_start = @max(start + 1, end -| max_len / 3);
             var best = end;
             var best_rms: f32 = std.math.inf(f32);
             var pos = search_start;
@@ -930,4 +930,26 @@ pub fn cCreateFromMemory(
     out_engine: *?*CEngine,
 ) i32 {
     return zstt_engine_create_from_memory(cfg_ptr, cfg_len, w_ptr, w_len, tok_ptr, tok_len, out_engine);
+}
+
+test "splitSegments cuts long audio inside silence gaps" {
+    const a = std.testing.allocator;
+    const sr: usize = 16000;
+    const speech = 10 * sr;
+    const gap = sr;
+    const total = 6 * speech + 5 * gap;
+    const samples = try a.alloc(f32, total);
+    defer a.free(samples);
+    for (samples, 0..) |*v, i| {
+        const in_gap = (i % (speech + gap)) >= speech;
+        v.* = if (in_gap) 0 else 0.5 * @sin(@as(f32, @floatFromInt(i)) * 0.3);
+    }
+    const ranges = try splitSegments(a, samples, 30 * sr);
+    defer a.free(ranges);
+    try std.testing.expect(ranges.len >= 3);
+    try std.testing.expectEqual(@as(usize, total), ranges[ranges.len - 1].end);
+    for (ranges[0 .. ranges.len - 1]) |r| {
+        try std.testing.expect(r.end - r.start <= 30 * sr);
+        try std.testing.expect((r.end % (speech + gap)) >= speech);
+    }
 }
