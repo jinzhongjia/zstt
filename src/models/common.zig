@@ -103,68 +103,6 @@ pub fn dbgPrint(comptime fmt: []const u8, args: anytype) void {
     std.debug.print(fmt, args);
 }
 
-const AttnParCtx = struct {
-    out: []f32,
-    q: []const f32,
-    kk: []const f32,
-    vv: []const f32,
-    tq: usize,
-    tk: usize,
-    d: usize,
-    heads: usize,
-    causal: bool,
-    q_offset: usize,
-    scores_all: []f32,
-    chunk: usize,
-};
-
-fn attnParRow(ctx: *AttnParCtx, t: usize) void {
-    const dh = ctx.d / ctx.heads;
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dh)));
-    const slot = if (ctx.chunk == 0) 0 else t / ctx.chunk;
-    const allowed = if (ctx.causal) @min(ctx.q_offset + t + 1, ctx.tk) else ctx.tk;
-    const sc = ctx.scores_all[slot * ctx.tk ..][0..allowed];
-    for (0..ctx.heads) |h| {
-        for (0..allowed) |s| {
-            sc[s] = dispatch.dotF32(ctx.q[t * ctx.d + h * dh ..][0..dh], ctx.kk[s * ctx.d + h * dh ..][0..dh]) * scale;
-        }
-        dispatch.softmaxInPlace(sc);
-        const out_seg = ctx.out[(t * ctx.d + h * dh) ..][0..dh];
-        @memset(out_seg, 0);
-        for (0..allowed) |s| {
-            const w = sc[s];
-            const vs = ctx.vv[s * ctx.d + h * dh ..][0..dh];
-            for (0..dh) |j| out_seg[j] += w * vs[j];
-        }
-    }
-}
-
-pub fn attentionPar(
-    out: []f32,
-    q: []const f32,
-    kk: []const f32,
-    vv: []const f32,
-    tq: usize,
-    tk: usize,
-    d: usize,
-    heads: usize,
-    causal: bool,
-    q_offset: usize,
-    threads: u32,
-    scores_all: []f32,
-) void {
-    var want: usize = threads;
-    if (want == 0) want = @import("../kernels/pool.zig").defaultThreads();
-    if (want > tq) want = @max(tq, 1);
-    const chunk = (tq + want - 1) / @max(want, 1);
-    var ctx = AttnParCtx{
-        .out = out, .q = q, .kk = kk, .vv = vv, .tq = tq, .tk = tk, .d = d,
-        .heads = heads, .causal = causal, .q_offset = q_offset,
-        .scores_all = scores_all, .chunk = chunk,
-    };
-    @import("../kernels/pool.zig").parRows(AttnParCtx, &ctx, tq, threads, attnParRow);
-}
-
 pub fn argmaxPenalty(logits: []const f32, history: []const u32, penalty: f32) u32 {
     var best: u32 = 0;
     var best_v: f32 = -std.math.inf(f32);

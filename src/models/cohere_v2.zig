@@ -635,7 +635,3 @@ pub fn transcribe(
     }
     return out_ids.toOwnedSlice(alloc) catch return error.OutOfMemory;
 }
-
-pub fn wordTimestamps(_: *const CohereModel, _: std.mem.Allocator) LoadError![]const f32 {
-    return &.{};
-}
