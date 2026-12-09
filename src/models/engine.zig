@@ -731,19 +731,23 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
     var stt = try qwen.newState(alloc, self.config.qwen, max_pos);
     const vocab: usize = if (self.config.qwen.vocab_size != 0) self.config.qwen.vocab_size else m.embed.dim(0);
     const logits = try alloc.alloc(f32, vocab);
+    const xmat = try alloc.alloc(f32, seq.items.len * hidden);
     var audio_idx: usize = 0;
-    for (seq.items) |tid| {
-        var xbuf: [2048]f32 = undefined;
-        const xvec: []const f32 = if (tid == pad_id and audio_idx < enc.len) blk: {
-            const v = enc.data[audio_idx * hidden ..][0..hidden];
+    for (seq.items, 0..) |tid, si| {
+        const row = xmat[si * hidden ..][0..hidden];
+        if (tid == pad_id and audio_idx < enc.len) {
+            @memcpy(row, enc.data[audio_idx * hidden ..][0..hidden]);
             audio_idx += 1;
-            break :blk v;
-        } else blk: {
-            if (hidden > xbuf.len) return error.DimensionMismatch;
-            dispatch.copyRow(xbuf[0..hidden], m.embed, tid);
-            break :blk xbuf[0..hidden];
-        };
-        try qwen.llmStep(m, alloc, &stt, xvec, logits, params.threads);
+        } else {
+            dispatch.copyRow(row, m.embed, tid);
+        }
+    }
+    try qwen.llmPrefill(m, alloc, &stt, xmat, params.threads);
+    {
+        const eps: f32 = @floatCast(self.config.qwen.rms_eps);
+        const hlast = try alloc.alloc(f32, hidden);
+        dispatch.rmsNorm(hlast, xmat[(seq.items.len - 1) * hidden ..][0..hidden], m.llm_final_w, eps);
+        dispatch.matVec(m.lm_head orelse m.embed, hlast, null, logits, params.threads);
     }
     var history: std.ArrayList(u32) = .empty;
     errdefer history.deinit(alloc);
