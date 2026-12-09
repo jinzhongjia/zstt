@@ -156,7 +156,7 @@ fn dumpStats(tag: []const u8, x: []const f32) void {
         sum += v;
         mx = @max(mx, @abs(v));
     }
-    std.debug.print("[dump] {s} n={d} mean={d:.6} absmax={d:.6} first4={d:.4},{d:.4},{d:.4},{d:.4}\n", .{ tag, x.len, sum / @as(f32, @floatFromInt(x.len)), mx, x[0], x[@min(1, x.len - 1)], x[@min(2, x.len - 1)], x[@min(3, x.len - 1)] });
+    common.dbgPrint("[dump] {s} n={d} mean={d:.6} absmax={d:.6} first4={d:.4},{d:.4},{d:.4},{d:.4}\n", .{ tag, x.len, sum / @as(f32, @floatFromInt(x.len)), mx, x[0], x[@min(1, x.len - 1)], x[@min(2, x.len - 1)], x[@min(3, x.len - 1)] });
 }
 
 fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, threads: u32, debug_dump: bool) LoadError!EncOut {
@@ -424,7 +424,7 @@ pub fn transcribe(
         // （与 HF forced_decoder_ids 的位置约定一致）。
         try decStep(self, alloc, &stt, enc, try tok.findSpecial("<|startoftranscript|>"), logits, params.threads);
         const detected = detectLanguage(tok, logits);
-        if (params.debug_dump) std.debug.print("[dump] detected lang id={?d}\n", .{detected});
+        if (params.debug_dump) common.dbgPrint("[dump] detected lang id={?d}\n", .{detected});
         stt.pos = 0;
         prompt = try buildPromptWithLang(tok, detected);
     } else {
@@ -444,7 +444,7 @@ pub fn transcribe(
     for (prompt) |pid| try decStep(self, alloc, &stt, enc, pid, logits, params.threads);
     if (params.debug_dump and params.io != null) {
         const tn = nowNs(params.io.?);
-        std.debug.print("[timing] prefill {d:.2}ms\n", .{@as(f64, @floatFromInt(tn - t_prev)) / 1e6});
+        common.dbgPrint("[timing] prefill {d:.2}ms\n", .{@as(f64, @floatFromInt(tn - t_prev)) / 1e6});
         t_prev = tn;
     }
     var out_ids: std.ArrayList(u32) = .empty;
@@ -470,7 +470,7 @@ pub fn transcribe(
                     }
                 }
             }
-            std.debug.print("[dump] step={d} next={d} top5={d}:{d:.3} {d}:{d:.3} {d}:{d:.3} {d}:{d:.3} {d}:{d:.3}\n", .{ step, next, top_ids[0], top_vals[0], top_ids[1], top_vals[1], top_ids[2], top_vals[2], top_ids[3], top_vals[3], top_ids[4], top_vals[4] });
+            common.dbgPrint("[dump] step={d} next={d} top5={d}:{d:.3} {d}:{d:.3} {d}:{d:.3} {d}:{d:.3} {d}:{d:.3}\n", .{ step, next, top_ids[0], top_vals[0], top_ids[1], top_vals[1], top_ids[2], top_vals[2], top_ids[3], top_vals[3], top_ids[4], top_vals[4] });
         }
         if (common.isEos(params.eos_ids, next)) break;
         // EOS 也可能仅靠 50257（endoftext）表达：由 engine 传入 generation_config 的 eos 集合决定。
@@ -479,7 +479,7 @@ pub fn transcribe(
         try decStep(self, alloc, &stt, enc, next, logits, params.threads);
         if (params.debug_dump and params.io != null and step < 6) {
             const tn = nowNs(params.io.?);
-            std.debug.print("[timing] step{d} {d:.2}ms\n", .{ step, @as(f64, @floatFromInt(tn - t_prev)) / 1e6 });
+            common.dbgPrint("[timing] step{d} {d:.2}ms\n", .{ step, @as(f64, @floatFromInt(tn - t_prev)) / 1e6 });
             t_prev = tn;
         }
     }

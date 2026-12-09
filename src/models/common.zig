@@ -104,6 +104,12 @@ pub fn attention(
     }
 }
 
+/// 调试打印（freestanding 下 std.debug.print 会拉入 Io.Threaded 导致链接失败，故空操作）。
+pub fn dbgPrint(comptime fmt: []const u8, args: anytype) void {
+    if (comptime @import("builtin").os.tag == .freestanding) return;
+    std.debug.print(fmt, args);
+}
+
 const AttnParCtx = struct {
     out: []f32,
     q: []const f32,

@@ -200,7 +200,7 @@ pub fn loadFromMemory(alloc: std.mem.Allocator, config_bytes: []const u8, weight
     try st.loadSafetensorsFile(alloc, weights_bytes, &table);
     const tok = try tokenizer_mod.loadTokenizerJson(alloc, tokenizer_bytes);
     var eng = Engine{
-        .io = cIo(),
+        .io = memoryIo(),
         .alloc = alloc,
         .table = table,
         .config = cfg,
@@ -732,9 +732,12 @@ fn errCode(e: anyerror) i32 {
 var c_threaded: std.Io.Threaded = undefined;
 var c_threaded_init = false;
 
-fn cIo() std.Io {
-    // freestanding 无 Threaded 实现；io 仅用于调试计时（WASM 路径不会真正调用时钟）。
+fn memoryIo() std.Io {
     if (comptime builtin.os.tag == .freestanding) return .{ .userdata = null, .vtable = undefined };
+    return cIo();
+}
+
+fn cIo() std.Io {
     if (!c_threaded_init) {
         c_threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
         c_threaded_init = true;

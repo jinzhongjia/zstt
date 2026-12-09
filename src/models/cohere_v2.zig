@@ -294,7 +294,7 @@ fn dumpStats(tag: []const u8, x: []const f32) void {
         sum += v;
         mx = @max(mx, v);
     }
-    std.debug.print("[cohere] {s} n={d} mean={d:.6} absmax={d:.6} first4={d:.4},{d:.4},{d:.4},{d:.4}\n", .{ tag, x.len, sum / @as(f32, @floatFromInt(x.len)), mx, x[0], x[@min(1, x.len - 1)], x[@min(2, x.len - 1)], x[@min(3, x.len - 1)] });
+    common.dbgPrint("[cohere] {s} n={d} mean={d:.6} absmax={d:.6} first4={d:.4},{d:.4},{d:.4},{d:.4}\n", .{ tag, x.len, sum / @as(f32, @floatFromInt(x.len)), mx, x[0], x[@min(1, x.len - 1)], x[@min(2, x.len - 1)], x[@min(3, x.len - 1)] });
 }
 
 fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, threads: u32, debug_dump: bool) LoadError!EncOut {
@@ -645,7 +645,7 @@ pub fn transcribe(
         common.applyNoRepeatNgram(logits, history.items, params.no_repeat_ngram);
         const next = common.argmaxPenalty(logits, history.items, params.repetition_penalty);
         if (params.debug_dump and step < 6) {
-            std.debug.print("[cohere] step={d} next={d} logit={d:.3}\n", .{ step, next, logits[next] });
+            common.dbgPrint("[cohere] step={d} next={d} logit={d:.3}\n", .{ step, next, logits[next] });
         }
         if (common.isEos(params.eos_ids, next)) break;
         try out_ids.append(alloc, next);
