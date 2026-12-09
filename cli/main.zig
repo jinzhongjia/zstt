@@ -44,7 +44,7 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\  zstt transcribe --model <HF-dir|.gguf> --audio <wav> [--lang auto|xx] [--threads N] [--max-tokens N]
         \\  zstt <wav> --model <dir>            same (subcommand optional)
         \\  zstt inspect --model <HF-dir|.gguf>
-        \\  zstt quantize --model <HF-dir> --out <out.gguf>
+        \\  zstt quantize --model <HF-dir> --out <out.gguf> [--f32]   Whisper only; Q8_0 unless --f32
         \\  zstt mel-dump --audio <wav> [--n-mels 80|128] [--expect-frames 3000]
         \\  zstt serve --model <dir>            read wav paths from stdin, one per line
         \\  zstt version
@@ -183,7 +183,14 @@ fn cmdQuantize(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []
     };
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    try zstt.engine.quantizePath(io, arena.allocator(), model_path, out_path, !opts.f32_only);
+    zstt.engine.quantizePath(io, arena.allocator(), model_path, out_path, !opts.f32_only) catch |e| switch (e) {
+        error.UnsupportedFormat => {
+            try out.writeAll("error: GGUF export currently supports Whisper models only\n");
+            try out.flush();
+            std.process.exit(1);
+        },
+        else => return e,
+    };
     try out.print("quantized: {s}\n", .{out_path});
 }
 

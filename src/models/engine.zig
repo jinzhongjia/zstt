@@ -709,6 +709,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     const cfg_path = try pathJoin(aalloc, in_dir, "config.json");
     const cfg_bytes = tryReadFile(io, aalloc, cfg_path) orelse return error.InvalidHeader;
     const cfg = try cfgmod.parseConfig(aalloc, cfg_bytes);
+    if (cfg.family != .whisper) return error.UnsupportedFormat;
     var table = st.TensorTable.init(aalloc);
     var mapped: std.ArrayList(platform.Mapped) = .empty;
     defer {
