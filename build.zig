@@ -53,6 +53,8 @@ pub fn build(b: *std.Build) void {
     const enable_vulkan = b.option(bool, "enable-vulkan", "Compile the optional Vulkan GPU GEMM offload (runtime-detected, CPU fallback)") orelse true;
 
     const is_freestanding = target.result.os.tag == .freestanding;
+    const os_tag = target.result.os.tag;
+    const link_libc = os_tag == .macos or os_tag == .ios or os_tag == .wasi or (os_tag == .linux and enable_vulkan and target.result.abi.isGnu());
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", "0.1.0");
@@ -91,7 +93,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/root.zig"),
             .target = target,
             .optimize = optimize,
-            .link_libc = target.result.os.tag == .wasi,
+            .link_libc = link_libc,
             .pic = if (target.result.cpu.arch == .wasm32) true else null,
         });
         lib_mod.addOptions("build_options", options);
@@ -108,7 +110,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("cli/main.zig"),
             .target = target,
             .optimize = optimize,
-            .link_libc = target.result.os.tag == .macos or target.result.os.tag == .ios or target.result.os.tag == .wasi,
+            .link_libc = link_libc,
             .imports = &.{.{ .name = "zstt", .module = mod }},
         });
         const exe = b.addExecutable(.{

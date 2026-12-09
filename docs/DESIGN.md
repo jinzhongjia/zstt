@@ -1,7 +1,9 @@
 # zstt design
 
 Pure Zig (0.17.1), zero third-party inference dependencies. Core library does
-not link libc (wasi excepted). Weights are treated as untrusted input:
+not link libc (wasi excepted); the CLI and shared library link libc on
+macOS/iOS and on glibc Linux when Vulkan is enabled, because loading
+`libvulkan` needs the system dynamic loader. Weights are treated as untrusted input:
 magic, header lengths, offsets, shapes, dtypes, and vocabularies are fully
 validated at load; malformed files return errors, never panic.
 
@@ -44,7 +46,10 @@ fixed reduction order, so results are thread-count invariant.
 optionally offloads large f32 GEMMs to Vulkan (`-Denable-vulkan`, default
 on): dynamically loaded `libvulkan`, best device wins (discrete >
 integrated), host-visible buffers with per-size cache, CPU fallback on any
-failure, `--no-gpu` disables. See `docs/BENCHMARKS.md`.
+failure, `--no-gpu` disables. On Linux the offload is only compiled into
+dynamically linked libc builds (`*-linux-gnu`); musl static and non-libc
+builds are CPU-only, since Zig's built-in ELF loader cannot resolve
+`libvulkan`'s libc imports. See `docs/BENCHMARKS.md`.
 
 ## Models
 
