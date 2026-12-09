@@ -16,7 +16,6 @@ pub const wav = @import("frontend/wav.zig");
 pub const fft = @import("frontend/fft.zig");
 pub const mel = @import("frontend/mel.zig");
 pub const tokenizer_mod = @import("tokenizer/tokenizer.zig");
-pub const predict = engine.predict;
 
 
 export fn zstt_version() [*:0]const u8 {

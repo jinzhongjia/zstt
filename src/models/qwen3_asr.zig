@@ -248,8 +248,6 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
     const ntok_total = @divTrunc(all_tokens.items.len, d_audio);
     const x = try all_tokens.toOwnedSlice(alloc);
     const heads: usize = if (self.cfg.audio_heads != 0) self.cfg.audio_heads else 1;
-    const dh = d_audio / heads;
-    _ = dh;
     const scores = try alloc.alloc(f32, ntok_total);
     const hbuf = try alloc.alloc(f32, ntok_total * d_audio);
     const qbuf = try alloc.alloc(f32, ntok_total * d_audio);

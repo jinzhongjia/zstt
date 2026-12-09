@@ -214,43 +214,6 @@ pub fn ropeQK(q: []f32, k: []f32, heads: usize, head_dim: usize, cos: []const f3
 pub fn attentionSingleHead(out: []f32, q: []const f32, kk: []const f32, vv: []const f32, tq: usize, tk: usize, d: usize, causal: bool, scores_buf: []f32) void {
     kern.attentionSingleHead(out, q, kk, vv, tq, tk, d, causal, scores_buf);
 }
-const Conv1dCtx = struct {
-    out: []f32,
-    inp: []const f32,
-    w: []const f32,
-    cin: usize,
-    kernel: usize,
-    stride: usize,
-    pad: usize,
-    bias: ?[]const f32,
-    t_in: usize,
-    t_out: usize,
-};
-
-fn conv1dOcFn(ctx: *Conv1dCtx, oc: usize) void {
-    kern.conv1dOc(
-        ctx.out[oc * ctx.t_out ..][0..ctx.t_out],
-        ctx.inp,
-        ctx.w[oc * ctx.cin * ctx.kernel ..][0..ctx.cin * ctx.kernel],
-        if (ctx.bias) |b| b[oc] else 0,
-        ctx.cin, ctx.t_in, ctx.kernel, ctx.stride, ctx.pad, ctx.t_out,
-    );
-}
-
-pub fn conv1d(out: []f32, inp: []const f32, w: []const f32, cin: usize, cout: usize, t_in: usize, kernel: usize, stride: usize, pad: usize, bias: ?[]const f32, t_out: usize) void {
-    conv1dThreads(out, inp, w, cin, cout, t_in, kernel, stride, pad, bias, t_out, 0);
-}
-
-pub fn conv1dThreads(out: []f32, inp: []const f32, w: []const f32, cin: usize, cout: usize, t_in: usize, kernel: usize, stride: usize, pad: usize, bias: ?[]const f32, t_out: usize, threads: usize) void {
-    const work = @as(u128, cout) * @as(u128, t_out) * @as(u128, cin) * @as(u128, kernel);
-    if (work < (1 << 21)) {
-        kern.conv1d(out, inp, w, cin, cout, t_in, kernel, stride, pad, bias, t_out);
-        return;
-    }
-    var ctx = Conv1dCtx{ .out = out, .inp = inp, .w = w, .cin = cin, .kernel = kernel, .stride = stride, .pad = pad, .bias = bias, .t_in = t_in, .t_out = t_out };
-    pool.parRows(Conv1dCtx, &ctx, cout, threads, conv1dOcFn);
-}
-
 const SoftmaxRowsCtx = struct {
     data: []f32,
     cols: usize,

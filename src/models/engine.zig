@@ -777,11 +777,6 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
     return full;
 }
 
-pub const predict = transcribeFree;
-
-fn transcribeFree(self: *Engine, samples: []const f32, rate: u32, lang: []const u8) LoadError![]const u8 {
-    return transcribe(self, samples, rate, lang);
-}
 
 pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: *std.Io.Writer) !void {
     if (std.mem.endsWith(u8, path, ".gguf")) {
@@ -1005,7 +1000,7 @@ pub fn cCreate(model_path: [*:0]const u8, options: ?*const COptions, out_engine:
         opts.max_new_tokens = o.max_new_tokens;
         opts.repetition_penalty = o.repetition_penalty;
     }
-    var eng = loadFromPath(cIo(), alloc, path, opts) catch |e| {
+    const eng = loadFromPath(cIo(), alloc, path, opts) catch |e| {
         arena_ptr.deinit();
         std.heap.page_allocator.destroy(arena_ptr);
         return errCode(e);
@@ -1017,7 +1012,6 @@ pub fn cCreate(model_path: [*:0]const u8, options: ?*const COptions, out_engine:
     };
     ptr.* = eng;
     registerOwned(ptr, arena_ptr);
-    _ = &eng;
     out_engine.* = ptr;
     return 0;
 }

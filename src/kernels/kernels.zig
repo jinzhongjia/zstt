@@ -568,50 +568,6 @@ pub fn attentionSingleHead(
 }
 
 
-pub fn conv1d(
-    out: []f32,
-    inp: []const f32,
-    w: []const f32,
-    cin: usize,
-    cout: usize,
-    t_in: usize,
-    kernel: usize,
-    stride: usize,
-    pad: usize,
-    bias: ?[]const f32,
-    t_out: usize,
-) void {
-    for (0..cout) |oc| {
-        for (0..t_out) |t| {
-            var acc: f32 = if (bias) |b| b[oc] else 0;
-            const base = @as(i64, @intCast(t * stride)) - @as(i64, @intCast(pad));
-            for (0..cin) |ic| {
-                for (0..kernel) |ki| {
-                    const src = base + @as(i64, @intCast(ki));
-                    if (src < 0 or src >= @as(i64, @intCast(t_in))) continue;
-                    acc += inp[ic * t_in + @as(usize, @intCast(src))] * w[((oc * cin + ic) * kernel) + ki];
-                }
-            }
-            out[oc * t_out + t] = acc;
-        }
-    }
-}
-
-pub fn conv1dOc(out: []f32, inp: []const f32, w_oc: []const f32, bias_v: f32, cin: usize, t_in: usize, kernel: usize, stride: usize, pad: usize, t_out: usize) void {
-    for (0..t_out) |t| {
-        var acc: f32 = bias_v;
-        const base = @as(i64, @intCast(t * stride)) - @as(i64, @intCast(pad));
-        for (0..cin) |ic| {
-            for (0..kernel) |ki| {
-                const src = base + @as(i64, @intCast(ki));
-                if (src < 0 or src >= @as(i64, @intCast(t_in))) continue;
-                acc += inp[ic * t_in + @as(usize, @intCast(src))] * w_oc[ic * kernel + ki];
-            }
-        }
-        out[t] = acc;
-    }
-}
-
 pub fn depthwiseConv1d(
     out: []f32,
     inp: []const f32,

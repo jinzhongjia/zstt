@@ -184,10 +184,6 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
         }
     }
 
-    const dh = d / self.cfg.encoder_heads;
-    _ = dh;
-    const scores = try alloc.alloc(f32, t2);
-    _ = scores;
     const hbuf = try alloc.alloc(f32, t2 * d);
     const qbuf = try alloc.alloc(f32, t2 * d);
     const kbuf = try alloc.alloc(f32, t2 * d);

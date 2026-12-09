@@ -323,7 +323,24 @@ const BuiltBuf = struct {
     mapped: [*]u8,
     size: usize,
     cached: bool = false,
+    fp: u64 = 0,
 };
+
+fn weightFp(bytes: []const u8) u64 {
+    var h: u64 = 1469598103934665603;
+    const mix = struct {
+        fn f(hh: *u64, b: u8) void {
+            hh.* ^= b;
+            hh.* *%= 1099511628211;
+        }
+    }.f;
+    const head = bytes[0..@min(64, bytes.len)];
+    const tail = bytes[bytes.len - @min(64, bytes.len) ..];
+    for (head) |b| mix(&h, b);
+    for (tail) |b| mix(&h, b);
+    h ^= bytes.len;
+    return h;
+}
 
 const Loader = struct {
     inner: Inner,
@@ -895,10 +912,12 @@ fn allocateBuffer(g: *Gpu, size: usize) ?BuiltBuf {
 
 fn getWeightBuffer(g: *Gpu, host_bytes: []const u8) ?BuiltBuf {
     const key = @intFromPtr(host_bytes.ptr);
+    const fp = weightFp(host_bytes);
     if (g.cache_w.get(key)) |b| {
-        if (b.size == host_bytes.len) return b;
+        if (b.size == host_bytes.len and b.fp == fp) return b;
     }
-    const b = allocateBuffer(g, host_bytes.len) orelse return null;
+    var b = allocateBuffer(g, host_bytes.len) orelse return null;
+    b.fp = fp;
     g.cache_w.put(key, b) catch {};
     @memcpy(b.mapped[0..host_bytes.len], host_bytes);
     return b;
@@ -1016,8 +1035,4 @@ pub fn available(alloc: std.mem.Allocator) bool {
     return getGpu(alloc) != null;
 }
 
-pub fn deviceName(alloc: std.mem.Allocator) ?[]const u8 {
-    const g = getGpu(alloc) orelse return null;
-    _ = g;
-    return "vulkan";
-}
+
