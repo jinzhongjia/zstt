@@ -30,7 +30,7 @@ fn Worker(comptime Ctx: type) type {
 pub fn parRows(comptime Ctx: type, ctx: *Ctx, n: usize, threads: usize, comptime row_fn: anytype) void {
     var want = threads;
     if (want == 0) want = cpuCount();
-    if (!supports_threads or want <= 1 or n < 8) {
+    if (!supports_threads or want <= 1 or n == 0) {
         for (0..n) |i| row_fn(ctx, i);
         return;
     }

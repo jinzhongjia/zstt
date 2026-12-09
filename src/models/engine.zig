@@ -15,6 +15,7 @@ const qwen = @import("qwen3_asr.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
 const platform = @import("../platform/platform.zig");
 const vulkan = @import("../platform/vulkan.zig");
+const pool = @import("../kernels/pool.zig");
 
 pub const LoadError = dt.LoadError;
 
@@ -383,18 +384,16 @@ fn transcribeInternal(self: *Engine, samples_in: []const f32, sample_rate: u32, 
     if (srate != 16000) {
         samples = try wav.resampleLinear(alloc, samples, 16000, srate);
     }
-    if (self.config.family == .cohere_asr_v2 and samples.len > 35 * 16000) {
-        const ranges = try splitSegments(alloc, samples, 35 * 16000);
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(alloc);
-        for (ranges) |r| {
-            if (out.items.len > 0) try out.append(alloc, ' ');
-            const piece = try transcribeSegment(self, alloc, samples[r.start..r.end], lang, true);
-            try out.appendSlice(alloc, piece);
-        }
-        return try trimText(self.alloc, out.items);
+    const seg_len: ?usize = blk: {
+        if (self.config.family == .cohere_asr_v2 and samples.len > 35 * 16000) break :blk 35 * 16000;
+        if (self.config.family == .whisper and self.options.trim_padding and samples.len > 480000) break :blk 480000;
+        break :blk null;
+    };
+    if (seg_len) |sl| {
+        const ranges = try splitSegments(alloc, samples, sl);
+        return transcribeChunksParallel(self, alloc, samples, ranges, lang);
     }
-    return transcribeSegment(self, alloc, samples, lang, false);
+    return transcribeSegment(self, alloc, samples, lang, self.alloc, 0);
 }
 
 const Range = struct { start: usize, end: usize };
@@ -427,17 +426,93 @@ fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize)
     return ranges.toOwnedSlice(alloc);
 }
 
-fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f32, lang: []const u8, _: bool) ![]const u8 {
+
+const ChunkCtx = struct {
+    eng: *Engine,
+    samples: []const f32,
+    ranges: []const Range,
+    lang: []const u8,
+    inner_threads: u32,
+    results: [][]const u8,
+    errs: []?LoadError,
+    arenas: []*std.heap.ArenaAllocator,
+
+    fn run(ctx: *ChunkCtx, idx: usize) void {
+        const arena_ptr = ctx.arenas[idx];
+        const piece = transcribeSegment(ctx.eng, arena_ptr.allocator(), ctx.samples[ctx.ranges[idx].start..ctx.ranges[idx].end], ctx.lang, arena_ptr.allocator(), ctx.inner_threads) catch |e| {
+            ctx.errs[idx] = e;
+            ctx.results[idx] = "";
+            return;
+        };
+        ctx.results[idx] = piece;
+        ctx.errs[idx] = null;
+    }
+};
+
+fn totalThreads(self: *Engine) u32 {
+    if (self.options.threads != 0) return self.options.threads;
+    if (comptime @import("builtin").cpu.arch == .wasm32) return 1;
+    const n = std.Thread.getCpuCount() catch 1;
+    return @intCast(@max(n, 1));
+}
+
+fn transcribeChunksParallel(self: *Engine, alloc: std.mem.Allocator, samples: []const f32, ranges: []const Range, lang: []const u8) ![]const u8 {
+    const total = totalThreads(self);
+    const workers_u: u32 = @intCast(@min(ranges.len, total));
+    const inner: u32 = @max(1, total / @max(workers_u, 1));
+    const results = try alloc.alloc([]const u8, ranges.len);
+    const errs = try alloc.alloc(?LoadError, ranges.len);
+    const arenas = try alloc.alloc(*std.heap.ArenaAllocator, ranges.len);
+    for (0..ranges.len) |i| {
+        const ap = try alloc.create(std.heap.ArenaAllocator);
+        ap.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        arenas[i] = ap;
+        results[i] = "";
+        errs[i] = null;
+    }
+    defer {
+        for (arenas) |ap| {
+            ap.deinit();
+            alloc.destroy(ap);
+        }
+    }
+    var ctx = ChunkCtx{
+        .eng = self,
+        .samples = samples,
+        .ranges = ranges,
+        .lang = lang,
+        .inner_threads = inner,
+        .results = results,
+        .errs = errs,
+        .arenas = arenas,
+    };
+    pool.parRows(ChunkCtx, &ctx, ranges.len, workers_u, ChunkCtx.run);
+    for (errs) |e| {
+        if (e) |err| return err;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (results) |piece| {
+        const t = std.mem.trim(u8, piece, " \t\r\n");
+        if (t.len == 0) continue;
+        if (out.items.len > 0) try out.append(alloc, ' ');
+        try out.appendSlice(alloc, t);
+    }
+    return try trimText(self.alloc, out.items);
+}
+
+fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f32, lang: []const u8, result_alloc: std.mem.Allocator, inner_threads: u32) ![]const u8 {
     const p = melParamsFor(self);
     const mel = try melmod.computeLogMel(alloc, samples, p);
-    const params = decodeParamsFor(self);
+    var params = decodeParamsFor(self);
+    if (inner_threads != 0) params.threads = inner_threads;
     var ids: []const u32 = &.{};
     switch (self.config.family) {
         .whisper => {
             const m = &(self.whisper_model orelse return error.UnsupportedFormat);
             ids = try whisper.transcribe(m, alloc, mel, &self.tokenizer, lang, params);
             const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
-            return try trimText(self.alloc, text);
+            return try trimText(result_alloc, text);
         },
         .cohere_asr_v2 => {
             const m = &(self.cohere_model orelse return error.UnsupportedFormat);
@@ -457,12 +532,12 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
             }
             var trimmed = cleaned.items;
             while (trimmed.len > 0 and trimmed[0] == ' ') trimmed = trimmed[1..];
-            return try trimText(self.alloc, trimmed);
+            return try trimText(result_alloc, trimmed);
         },
         .qwen3_asr => {
             const m = &(self.qwen_model orelse return error.UnsupportedFormat);
             const text = try transcribeQwen(self, alloc, m, mel, lang, params);
-            return try trimText(self.alloc, text);
+            return try trimText(result_alloc, text);
         },
         .unknown => return error.UnsupportedFormat,
     }
