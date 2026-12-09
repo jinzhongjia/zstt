@@ -39,8 +39,14 @@ GPU only wins when GEMM work is large enough to amortize device init, buffer upl
 
 | Model | CPU (`--no-gpu`) | GPU auto |
 |---|---|---|
-| cohere-transcribe-2.0-nano | 1.24 s | 1.28 s |
-| Qwen3-ASR-0.6B | 5.71 s | 5.90 s |
+| cohere-transcribe-2.0-nano | 0.94 s | 1.28 s |
+| Qwen3-ASR-0.6B | 3.28 s | 2.84 s |
+
+BF16/F16 weights are packed into blocked f32 panels per GEMM call
+(dispatch `packWeight`), eliminating repeated bf16->f32 conversion in the
+inner loop: Cohere 1.64s -> 0.94s, Qwen 6.07s -> 3.28s on CPU (4 threads).
+F32 weights are not packed (no measured gain). Packed buffers are freed
+after each call; persistent caching was not needed to win.
 
 Encoder projections are batched GEMMs in both models. BF16 GEMM/GEMV GPU
 kernels exist (weights uploaded once, cached by host pointer) and engage

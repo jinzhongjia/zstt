@@ -138,6 +138,23 @@ fn matMulBlockFn(ctx: *MatMulBlockCtx, block: usize) void {
     }
 }
 
+fn packWeight(w: dt.TensorView, k: usize, n: usize) ?[]f32 {
+    const kb_count = (k + 7) / 8;
+    const cb_count = (n + 1) / 2;
+    const total = @as(u128, cb_count) * @as(u128, kb_count) * 16;
+    if (total > (1 << 31)) return null;
+    const pkd = std.heap.page_allocator.alloc(f32, @intCast(total)) catch return null;
+    @memset(pkd, 0);
+    for (0..n) |j| {
+        const cb = j / 2;
+        const jj = j % 2;
+        for (0..k) |kk| {
+            pkd[((cb * kb_count) + kk / 8) * 16 + jj * 8 + (kk % 8)] = w.valueAtF32(j * k + kk);
+        }
+    }
+    return pkd;
+}
+
 pub fn matMulPar(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, threads: usize) void {
     const rows0 = @divTrunc(out.len, n);
     if (vulkan.shouldUse(rows0, k, n)) {
@@ -159,6 +176,29 @@ pub fn matMulPar(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]
     }
     const rows = @divTrunc(out.len, n);
     const work = @as(u128, rows) * @as(u128, n) * @as(u128, k);
+    if ((w.dtype == .bf16 or w.dtype == .f16) and useSimd() and work >= (1 << 24) and rows >= 32) {
+        if (packWeight(w, k, n)) |pkd| {
+            defer std.heap.page_allocator.free(pkd);
+            const Pctx = struct {
+                pkd: []const f32,
+                a: []const f32,
+                k: usize,
+                n: usize,
+                bias: ?[]const f32,
+                out: []f32,
+            };
+            const pfn = struct {
+                fn f(ctx: *Pctx, block: usize) void {
+                    const c0 = block * 2;
+                    const c1 = @min(c0 + 2, ctx.n);
+                    kern.matMulPackedF32Range(ctx.pkd, ctx.a, ctx.k, ctx.n, ctx.bias, ctx.out, c0, c1);
+                }
+            }.f;
+            var pctx = Pctx{ .pkd = pkd, .a = a, .k = k, .n = n, .bias = bias, .out = out };
+            pool.parRows(Pctx, &pctx, (n + 1) / 2, threads, pfn);
+            return;
+        }
+    }
     if ((w.dtype == .f32 or w.dtype == .bf16) and useSimd()) {
         if (work < (1 << 21)) {
             if (w.dtype == .bf16) {
