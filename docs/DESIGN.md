@@ -12,15 +12,29 @@ validated at load; malformed files return errors, never panic.
 - Safetensors (single + sharded via `model.safetensors.index.json`), read
   zero-copy from mmap (POSIX) / `CreateFileMapping` (Windows) / caller buffer
   (WASM). F32/F16/BF16 tensors; non-float buffers are skipped after bounds checks.
-- GGUF v2/v3 read/write (F32/F16/BF16/Q8_0/Q4_0/Q4_K). `zstt quantize` writes
+- PyTorch zip checkpoints (`model.pt`, stored entries only): the central
+  directory is parsed and the `data.pkl` pickle is executed by a bounded
+  stack machine covering exactly the opcode/global subset `torch.save`
+  emits for a plain tensor state dict (`OrderedDict` +
+  `_rebuild_tensor_v2` + storage persistent ids). Tensor slices are
+  zero-copy views into the mmap. This loads native FunASR SenseVoice
+  directories (`config.yaml` + `model.pt` + SentencePiece model);
+  `tools/convert_sensevoice.py` (stdlib-only) converts them to the
+  safetensors layout instead.
+- GGUF v2/v3 read/write (F32/F16/BF16/Q8_0/Q4_0/Q4_K), spec header order
+  (tensor count, then kv count) and metadata types. `zstt quantize` writes
   Q8_0 rows (`--f32` keeps everything F32), embedding tokenizer
   tokens/merges, the full model configuration and generation lists as
   `zstt.*` metadata so a single `.gguf` runs alone. Load/export covers
-  Whisper, Cohere and Qwen3-ASR (zstt's own format; external GGUF
-  tensor naming is not understood).
+  Whisper, Cohere, Qwen3-ASR, Nemotron and SenseVoice. Two external GGUF
+  layouts are also understood by aliasing their tensor names/metadata at
+  load: llama.cpp's SenseVoice GGUF (`sensevoice-small`, `sv.*`) and
+  NeMo-Speech.cpp's Nemotron GGUF (`asr`, `asr.*`).
 - `config.json` drives everything (family detection by `model_type`).
   No model token ids or vocabularies are hard-coded; special tokens are
-  resolved by name at load.
+  resolved by name at load. Tokenizer decode also handles Metaspace
+  (`▁` word markers, Parakeet/Nemotron) and SentencePiece piece tables
+  (SenseVoice `.bpe.model`, parsed as protobuf).
 
 Tensor views are `{bytes, dtype, shape[4], ndim}` into the mapping. Small
 tensors (norms/biases) are materialized to f32 in an arena at load; large
@@ -39,6 +53,12 @@ matrices are read in their source dtype by the kernels.
   Qwen3-ASR: 128 mel, reflect padding, drop last frame, no 3000 pad.
   Cohere: Kaldi-style — 0.97 preemphasis, symmetric Hann(400) in 512 FFT,
   `ln(mel+2^-24)`, per-bin mean/variance normalization over time.
+  Nemotron 3.5: same framing as Cohere but no per-bin normalization.
+  SenseVoice: Kaldi fbank — samples upscaled ×32768, per-frame DC removal
+  then 0.97 preemphasis, symmetric Hamming(400) in 512 FFT, Kaldi mel
+  scale (20–8000 Hz, no slaney norm), `ln(max(x,2^-24-ish floor))`,
+  snip-edges framing, then LFR stacking (7 frames stride 6 → 560-dim).
+  No CMVN at inference (the `am.mvn` path is unused by the reference).
 
 ## Kernels and dispatch
 
@@ -76,6 +96,23 @@ builds are CPU-only, since Zig's built-in ELF loader cannot resolve
   attention, `ln_post/proj1/proj2`, Qwen3 LLM with Q/K RMSNorm + NeoX RoPE,
   audio embeddings replace `<|audio_pad|>` positions, output split on
   `<asr_text>`.
+- **Nemotron 3.5 ASR (streaming)**: causal Conv2D subsampling (×8, ReLU),
+  24 FastConformer blocks with Transformer-XL relative attention
+  (bias_u/bias_v + relative-K) under the cache-aware chunked-limited mask
+  (56-frame left context in 4-frame chunks, 3-frame lookahead), causal
+  depthwise conv module with LayerNorm, language-ID prompt fusion
+  (one-hot over 128 prompt slots from `processor_config.json`, default
+  `auto`), then a 2-layer LSTM RNNT decoder with greedy decoding
+  (blank = last vocab id, max 10 symbols per frame). Offline whole-utterance
+  decoding; the chunked mask makes it match the streaming reference.
+- **SenseVoiceSmall**: 4 learned query embeddings (language / event /
+  emotion / textnorm) prepended to the LFR features, ×√512 scaling plus
+  sinusoidal positions (depth 560, positions from 1), then 70 pre-norm
+  SAN-M layers (1× 560→512 + 49 + 20, split by a LayerNorm) whose
+  attention runs in parallel with an FSMN depthwise-conv memory branch,
+  ReLU FFNs, and a CTC head decoded greedily (argmax → collapse → drop
+  blank → SentencePiece pieces, `<|...|>` tags stripped). Audio over
+  30 s is split at low-energy points like the other families.
 
 ## Memory
 
@@ -90,4 +127,8 @@ ownership to the caller (`zstt_free_text`).
   regression with thread-count determinism. Real weights are never committed.
 - `tools/parity_*.py`: stdlib-only checks (mel, loader, toy whisper, config).
 - Real-weight parity verified against transformers references for
-  whisper-tiny, cohere-transcribe-2.0-nano, and Qwen3-ASR-0.6B.
+  whisper-tiny, cohere-transcribe-2.0-nano, Qwen3-ASR-0.6B,
+  nemotron-3.5-asr-streaming-0.6b (encoder/enc640/joint logits and en/zh
+  transcripts match `Nemotron3_5AsrForRNNT` to float precision), and
+  SenseVoiceSmall (en/zh/ja/ko/yue transcripts reproduce the FunASR
+  reference, including the llama.cpp runtime's golden sample).

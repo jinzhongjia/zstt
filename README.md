@@ -1,12 +1,21 @@
 # zstt
 
 Pure-Zig offline speech-to-text engine. No third-party inference dependencies.
-Supports Whisper, Cohere Transcribe 2.0, and Qwen3-ASR from native
-Hugging Face directories (`.safetensors` + `config.json` + tokenizer) or GGUF.
+Supports Whisper, Cohere Transcribe 2.0, Qwen3-ASR, Nemotron 3.5 ASR
+Streaming (FastConformer-RNNT with language prompting) and SenseVoiceSmall
+(SAN-M encoder + CTC) from native Hugging Face directories
+(`.safetensors` + `config.json` / `processor_config.json` + tokenizer) or
+GGUF (zstt's own, plus the llama.cpp SenseVoice GGUF and the
+NeMo-Speech.cpp Nemotron GGUF layouts). SenseVoice also loads natively
+from its FunASR directory (`model.pt` + `config.yaml` +
+SentencePiece `.bpe.model`); `tools/convert_sensevoice.py` converts it to
+the safetensors layout.
 Cross-compiles to Windows, macOS, Linux (musl static), and WebAssembly.
 
-Validated on real weights: whisper-tiny, cohere-transcribe-2.0-nano, and
-Qwen3-ASR-0.6B produce exact transcripts (en/zh) matching transformers references.
+Validated on real weights: whisper-tiny, cohere-transcribe-2.0-nano,
+Qwen3-ASR-0.6B, nemotron-3.5-asr-streaming-0.6b and SenseVoiceSmall produce
+exact transcripts (en/zh/ja/ko/yue as applicable) matching transformers /
+FunASR-family references.
 See `docs/BENCHMARKS.md` for the sherpa-onnx comparison.
 
 ## Build
