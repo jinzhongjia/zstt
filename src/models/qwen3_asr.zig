@@ -332,9 +332,16 @@ pub fn llmStep(
     const sn = cos_sin[hd / 2 ..][0 .. hd / 2];
     for (self.llm_layers, 0..) |*layer, li| {
         dispatch.rmsNorm(h, x, layer.input_ln_w, eps);
-        dispatch.matVec(layer.q_w, h, null, q, threads);
-        dispatch.matVec(layer.k_w, h, null, kk, threads);
-        dispatch.matVec(layer.v_w, h, null, vv, threads);
+        const qkv_done = dispatch.matVecBatchBf16(&.{
+            .{ .x = h, .w = layer.q_w, .out = q },
+            .{ .x = h, .w = layer.k_w, .out = kk },
+            .{ .x = h, .w = layer.v_w, .out = vv },
+        });
+        if (!qkv_done) {
+            dispatch.matVec(layer.q_w, h, null, q, threads);
+            dispatch.matVec(layer.k_w, h, null, kk, threads);
+            dispatch.matVec(layer.v_w, h, null, vv, threads);
+        }
         {
             const tbuf = try alloc.alloc(f32, hd);
             for (0..q_heads) |hh| {
@@ -358,8 +365,14 @@ pub fn llmStep(
         dispatch.matVec(layer.o_w, att, null, tmp, threads);
         dispatch.addInPlace(x, tmp);
         dispatch.rmsNorm(h, x, layer.post_ln_w, eps);
-        dispatch.matVec(layer.gate_w, h, null, gate, threads);
-        dispatch.matVec(layer.up_w, h, null, up, threads);
+        const gu_done = dispatch.matVecBatchBf16(&.{
+            .{ .x = h, .w = layer.gate_w, .out = gate },
+            .{ .x = h, .w = layer.up_w, .out = up },
+        });
+        if (!gu_done) {
+            dispatch.matVec(layer.gate_w, h, null, gate, threads);
+            dispatch.matVec(layer.up_w, h, null, up, threads);
+        }
         dispatch.swiglu(act, gate, up);
         dispatch.matVec(layer.down_w, act, null, tmp, threads);
         dispatch.addInPlace(x, tmp);
