@@ -98,6 +98,12 @@ pub const TensorView = struct {
             .f32 => @as(f32, @bitCast(readU32(self.bytes[idx * 4 ..]))),
             .f16 => f16ToF32(std.mem.readInt(u16, self.bytes[idx * 2 ..][0..2], .little)),
             .bf16 => bf16ToF32(std.mem.readInt(u16, self.bytes[idx * 2 ..][0..2], .little)),
+            .q8_0, .q4_0, .q4_k => blk: {
+                const bi = self.dtype.blockInfo().?;
+                var buf: [256]f32 = undefined;
+                dequantBlock(self.dtype, self.bytes[(idx / bi.elems) * bi.bytes ..][0..bi.bytes], buf[0..bi.elems]);
+                break :blk buf[idx % bi.elems];
+            },
             else => 0,
         };
     }
@@ -111,6 +117,14 @@ pub const TensorView = struct {
         if (self.dtype == .f16 or self.dtype == .bf16) {
             const out = try alloc.alloc(f32, n);
             for (0..n) |i| out[i] = self.valueAtF32(i);
+            return out;
+        }
+        if (self.dtype.blockInfo()) |bi| {
+            if (n % bi.elems != 0 or self.bytes.len < (n / bi.elems) * bi.bytes) return error.DimensionMismatch;
+            const out = try alloc.alloc(f32, n);
+            for (0..n / bi.elems) |b| {
+                dequantBlock(self.dtype, self.bytes[b * bi.bytes ..][0..bi.bytes], out[b * bi.elems ..][0..bi.elems]);
+            }
             return out;
         }
         return error.UnsupportedDtype;
@@ -193,6 +207,15 @@ pub fn f32ToBf16(f: f32) u16 {
     const bits: u32 = @bitCast(f);
     const round: u32 = 0x7FFF + ((bits >> 16) & 1);
     return @intCast((bits +% round) >> 16);
+}
+
+pub fn dequantBlock(dtype: DType, block: []const u8, out: []f32) void {
+    switch (dtype) {
+        .q8_0 => dequantQ8_0(block, out),
+        .q4_0 => dequantQ4_0(block, out),
+        .q4_k => dequantQ4K(block, out),
+        else => unreachable,
+    }
 }
 
 pub fn dequantQ8_0(block: []const u8, out: []f32) void {
