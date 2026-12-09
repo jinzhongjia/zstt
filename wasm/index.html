@@ -1,8 +1,8 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
-<title>zstt — 浏览器端离线语音转文字演示</title>
+<title>zstt — browser demo</title>
 <style>
   body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 760px; padding: 0 1rem; }
   textarea { width: 100%; min-height: 8rem; }
@@ -11,16 +11,16 @@
 </style>
 </head>
 <body>
-<h1>zstt WASM 浏览器演示</h1>
-<p>构建：<code>zig build -Dtarget=wasm32-freestanding -Doptimize=ReleaseFast</code> 后将
-<code>zig-out/lib/zstt.wasm</code> 放到本页面同目录（或改下方路径常量）。
-模型以字节形式经 <code>zstt_engine_create_from_memory</code> 载入（单文件 safetensors 路径）。</p>
+<h1>zstt WASM demo</h1>
+<p>Build with <code>zig build -Dtarget=wasm32-freestanding -Doptimize=ReleaseFast</code>, then serve
+<code>zig-out/lib/zstt.wasm</code> from this directory (or change the path constants in app.js).
+Model bytes load via <code>zstt_engine_create_from_memory</code> (single-file safetensors).</p>
 <p>
-  <button id="mic">麦克风转写（3 秒）</button>
-  <button id="demo">静音冒烟测试</button>
+  <button id="mic">Microphone (3 s)</button>
+  <button id="demo">Silence smoke test</button>
 </p>
-<p>状态：<span id="status">未初始化</span></p>
-<textarea id="out" placeholder="转写结果将显示在这里"></textarea>
+<p>Status: <span id="status">not initialized</span></p>
+<textarea id="out" placeholder="Transcription will appear here"></textarea>
 <script src="app.js"></script>
 </body>
 </html>

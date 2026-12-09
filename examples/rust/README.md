@@ -1,9 +1,9 @@
-# Rust 通过 FFI 引用 zstt C ABI
+# Rust FFI via the zstt C ABI
 
-无需 bindgen 即可手写 `extern "C"` 声明（与 `include/zstt.h` 一一对应）：
+Hand-written `extern "C"` declarations matching `include/zstt.h`:
 
 ```rust
-use std::ffi::{c_char, c_float, c_int, c_uint, c_void, CString};
+use std::ffi::{c_char, c_float, c_int, c_uint, c_void};
 
 #[repr(C)]
 pub struct Options {
@@ -31,7 +31,7 @@ extern "C" {
 }
 ```
 
-`build.rs` 输出链接路径：
+`build.rs`:
 
 ```rust
 fn main() {
@@ -40,5 +40,5 @@ fn main() {
 }
 ```
 
-错误码常量与头文件一致（`ZSTT_OK=0`；`4`=权重损坏、`7`=缺少特殊 token 等）；
-`*out_text` 由 `zstt_free_text` 释放。
+Error codes match the header (`ZSTT_OK=0`, `4`=corrupt model,
+`7`=missing special token). Release `*out_text` with `zstt_free_text`.

@@ -1,7 +1,4 @@
-// zstt WASM 最小加载与麦克风测试页（见 index.html）。
-// 导出约定与 include/zstt.h 一致：zstt_alloc/zstt_free/zstt_engine_create_from_memory/
-// zstt_transcribe_pcm/zstt_free_text/zstt_version + memory。
-const WASM_URL = "zstt.wasm"; // 与页面同目录；部署时替换为实际路径
+const WASM_URL = "zstt.wasm";
 const MODEL_URLS = {
   config: "config.json",
   weights: "model.safetensors",
@@ -15,8 +12,7 @@ async function init() {
   const bytes = await (await fetch(WASM_URL)).arrayBuffer();
   const { instance } = await WebAssembly.instantiate(bytes, { env: {} });
   api = instance.exports;
-  setStatus("WASM 已加载，version=" + readCString(api.zstt_version()));
-  // 预取模型三件套（部署时把文件放在同目录；缺失则只做静音冒烟）
+  setStatus("WASM loaded, version=" + readCString(api.zstt_version()));
   try {
     const [cfg, w, tok] = await Promise.all([
       fetch(MODEL_URLS.config).then((r) => r.arrayBuffer()),
@@ -31,9 +27,9 @@ async function init() {
       c.ptr, cfg.byteLength, wt.ptr, w.byteLength, tk.ptr, tok.byteLength, outPtr);
     if (rc !== 0) throw new Error("create_from_memory rc=" + rc);
     engine = new DataView(api.memory.buffer).getUint32(outPtr, true);
-    setStatus("模型已加载，可转写");
+    setStatus("model loaded");
   } catch (e) {
-    setStatus("未加载真实模型（" + e.message + "）；仅静音冒烟可用错误路径");
+    setStatus("no model loaded (" + e.message + "）；); silence smoke test only");
   }
 }
 
@@ -51,7 +47,7 @@ function readCString(ptr) {
 }
 
 function transcribe(samplesF32) {
-  if (!engine) throw new Error("engine 未初始化");
+  if (!engine) throw new Error("engine not initialized");
   const n = samplesF32.byteLength;
   const ptr = api.zstt_alloc(n);
   new Float32Array(api.memory.buffer, ptr, samplesF32.length).set(samplesF32);
@@ -81,7 +77,6 @@ async function record3s() {
   const buf = await blob.arrayBuffer();
   const audio = await ctx.decodeAudioData(buf.slice(0));
   const ch0 = audio.getChannelData(0);
-  // decodeAudioData 已重采样到 context 采样率（16k）；多声道时混单声道。
   const mono = new Float32Array(ch0.length);
   mono.set(ch0);
   if (audio.numberOfChannels > 1) {
@@ -103,15 +98,15 @@ document.getElementById("demo").addEventListener("click", async () => {
   try {
     await init();
     const silence = new Float32Array(16000);
-    setOut(engine ? transcribe(silence) : "(无模型：仅验证 WASM 加载与版本导出)");
-  } catch (e) { setOut("错误: " + e.message); }
+    setOut(engine ? transcribe(silence) : "(no model: WASM load/version smoke only)");
+  } catch (e) { setOut("Error: " + e.message); }
 });
 document.getElementById("mic").addEventListener("click", async () => {
   try {
     if (!api) await init();
-    setStatus("录音中（3 秒）…");
+    setStatus("recording (3 s)...");
     const pcm = await record3s();
     setOut(transcribe(pcm));
-    setStatus("完成");
-  } catch (e) { setOut("错误: " + e.message); }
+    setStatus("done");
+  } catch (e) { setOut("Error: " + e.message); }
 });
