@@ -4,7 +4,8 @@ const build_options = @import("build_options");
 
 pub const supported: bool = build_options.enable_vulkan and blk: {
     break :blk switch (builtin.os.tag) {
-        .linux, .macos, .windows => true,
+        .linux => builtin.link_libc and builtin.link_mode == .dynamic,
+        .macos, .windows => true,
         else => false,
     };
 };
