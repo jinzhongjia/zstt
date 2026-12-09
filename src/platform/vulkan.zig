@@ -45,6 +45,7 @@ const ST_COMMAND_POOL_CREATE_INFO: u32 = 39;
 const ST_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 const ST_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 const ST_BUFFER_MEMORY_BARRIER: u32 = 44;
+const ST_MAPPED_MEMORY_RANGE: u32 = 6;
 
 const VkApplicationInfo = extern struct {
     s_type: u32,
@@ -225,6 +226,13 @@ const VkCommandBufferBeginInfo = extern struct {
     flags: u32,
     p_inheritance_info: ?*anyopaque,
 };
+const VkMappedMemoryRange = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    memory: VkDeviceMemory,
+    offset: u64,
+    size: u64,
+};
 const VkSubmitInfo = extern struct {
     s_type: u32,
     p_next: ?*anyopaque,
@@ -244,6 +252,7 @@ const BUFFER_USAGE_TRANSFER_DST: u32 = 0x2;
 const BUFFER_USAGE_STORAGE: u32 = 0x20;
 const MEMORY_HOST_VISIBLE: u32 = 0x2;
 const MEMORY_HOST_COHERENT: u32 = 0x4;
+const MEMORY_HOST_CACHED: u32 = 0x8;
 const STAGE_COMPUTE: u32 = 0x20;
 const STAGE_HOST: u32 = 0x2000;
 const STAGE_COMPUTE_SHADER: u32 = 0x800;
@@ -278,6 +287,7 @@ const FnCmdDispatch = *const fn (VkCommandBuffer, u32, u32, u32) callconv(.c) vo
 const FnCmdBarrier = *const fn (VkCommandBuffer, u32, u32, u32, u32, *const anyopaque, u32, *const anyopaque, u32, *const anyopaque) callconv(.c) void;
 const FnQueueSubmit = *const fn (VkQueue, u32, *const VkSubmitInfo, VkQueue) callconv(.c) VkResult;
 const FnQueueWaitIdle = *const fn (VkQueue) callconv(.c) VkResult;
+const FnInvalidateRanges = *const fn (VkDevice, u32, *const VkMappedMemoryRange) callconv(.c) VkResult;
 
 const Fns = struct {
     create_buffer: FnCreateBuffer,
@@ -304,6 +314,7 @@ const Fns = struct {
     cmd_barrier: FnCmdBarrier,
     queue_submit: FnQueueSubmit,
     queue_wait: FnQueueWaitIdle,
+    invalidate: ?FnInvalidateRanges,
 };
 
 const BuiltBuf = struct {
@@ -311,6 +322,7 @@ const BuiltBuf = struct {
     memory: VkDeviceMemory,
     mapped: [*]u8,
     size: usize,
+    cached: bool = false,
 };
 
 const Loader = struct {
@@ -551,6 +563,7 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
         .cmd_barrier = devFn(FnCmdBarrier, get_dev_proc, get_inst_proc, inst, device, "vkCmdPipelineBarrier") orelse return null,
         .queue_submit = devFn(FnQueueSubmit, get_dev_proc, get_inst_proc, inst, device, "vkQueueSubmit") orelse return null,
         .queue_wait = devFn(FnQueueWaitIdle, get_dev_proc, get_inst_proc, inst, device, "vkQueueWaitIdle") orelse return null,
+        .invalidate = devFn(FnInvalidateRanges, get_dev_proc, get_inst_proc, inst, device, "vkInvalidateMappedMemoryRanges"),
     };
 
     var mem_props: [4096]u8 = undefined;
@@ -722,7 +735,14 @@ fn getGpu(alloc: std.mem.Allocator) ?*Gpu {
     return if (gpu) |*g| g else null;
 }
 
-fn getBuffer(g: *Gpu, cache: *std.AutoHashMap(usize, BuiltBuf), size: usize) ?BuiltBuf {
+fn invalidateBuf(g: *Gpu, b: BuiltBuf) void {
+    if (!b.cached) return;
+    const inv = g.fns.invalidate orelse return;
+    const range = VkMappedMemoryRange{ .s_type = ST_MAPPED_MEMORY_RANGE, .p_next = null, .memory = b.memory, .offset = 0, .size = b.size };
+    _ = inv(g.device, 1, &range);
+}
+
+fn getBuffer(g: *Gpu, cache: *std.AutoHashMap(usize, BuiltBuf), size: usize, prefer_cached: bool) ?BuiltBuf {
     if (size == 0) return null;
     if (cache.get(size)) |b| return b;
     const bci = VkBufferCreateInfo{
@@ -739,7 +759,16 @@ fn getBuffer(g: *Gpu, cache: *std.AutoHashMap(usize, BuiltBuf), size: usize) ?Bu
     if (g.fns.create_buffer(g.device, &bci, null, &buf) != VK_SUCCESS) return null;
     var reqm: VkMemoryRequirements = undefined;
     g.fns.get_req(g.device, buf, &reqm);
-    const mt = findMemoryType(&g.mem_props, reqm.memory_type_bits, MEMORY_HOST_VISIBLE | MEMORY_HOST_COHERENT) orelse return null;
+    var cached = false;
+    const mt = blk: {
+        if (prefer_cached and g.fns.invalidate != null) {
+            if (findMemoryType(&g.mem_props, reqm.memory_type_bits, MEMORY_HOST_VISIBLE | MEMORY_HOST_CACHED)) |t| {
+                cached = true;
+                break :blk t;
+            }
+        }
+        break :blk findMemoryType(&g.mem_props, reqm.memory_type_bits, MEMORY_HOST_VISIBLE | MEMORY_HOST_COHERENT) orelse return null;
+    };
     const mai = VkMemoryAllocateInfo{
         .s_type = ST_MEMORY_ALLOCATE_INFO,
         .p_next = null,
@@ -751,7 +780,7 @@ fn getBuffer(g: *Gpu, cache: *std.AutoHashMap(usize, BuiltBuf), size: usize) ?Bu
     if (g.fns.bind_buffer(g.device, buf, mem, 0) != VK_SUCCESS) return null;
     var mapped_ptr: ?*anyopaque = null;
     if (g.fns.map_memory(g.device, mem, 0, WHOLE_SIZE, 0, &mapped_ptr) != VK_SUCCESS) return null;
-    const built = BuiltBuf{ .buffer = buf, .memory = mem, .mapped = @ptrCast(mapped_ptr.?), .size = size };
+    const built = BuiltBuf{ .buffer = buf, .memory = mem, .mapped = @ptrCast(mapped_ptr.?), .size = size, .cached = cached };
     cache.put(size, built) catch {};
     return built;
 }
@@ -770,9 +799,9 @@ pub fn gemm(alloc: std.mem.Allocator, a: []const align(1) f32, b: []const align(
     for (0..n) |j| {
         for (0..k) |kk| bt[kk * n + j] = b[j * k + kk];
     }
-    const ba = getBuffer(g, &g.cache_a, a.len * 4) orelse return false;
-    const bb = getBuffer(g, &g.cache_b, bt.len * 4) orelse return false;
-    const bc = getBuffer(g, &g.cache_c, c.len * 4) orelse return false;
+    const ba = getBuffer(g, &g.cache_a, a.len * 4, false) orelse return false;
+    const bb = getBuffer(g, &g.cache_b, bt.len * 4, false) orelse return false;
+    const bc = getBuffer(g, &g.cache_c, c.len * 4, true) orelse return false;
     @memcpy(ba.mapped[0..a.len * 4], std.mem.sliceAsBytes(a));
     @memcpy(bb.mapped[0..bt.len * 4], std.mem.sliceAsBytes(bt));
     const dset = g.dset;
@@ -828,6 +857,7 @@ pub fn gemm(alloc: std.mem.Allocator, a: []const align(1) f32, b: []const align(
     };
     if (g.fns.queue_submit(g.queue, 1, &submit, @ptrFromInt(0)) != VK_SUCCESS) return false;
     if (g.fns.queue_wait(g.queue) != VK_SUCCESS) return false;
+    invalidateBuf(g, bc);
     @memcpy(std.mem.sliceAsBytes(c), bc.mapped[0..c.len * 4]);
     return true;
 }
@@ -942,12 +972,13 @@ pub fn gemvBf16(alloc: std.mem.Allocator, x: []const f32, w_bf16: []const u8, ou
     lockGpu();
     defer unlockGpu();
     const bw = getWeightBuffer(g, w_bf16) orelse return false;
-    const ba = getBuffer(g, &g.cache_a, x.len * 4) orelse return false;
-    const bc = getBuffer(g, &g.cache_c, out.len * 4) orelse return false;
+    const ba = getBuffer(g, &g.cache_a, x.len * 4, false) orelse return false;
+    const bc = getBuffer(g, &g.cache_c, out.len * 4, true) orelse return false;
     @memcpy(ba.mapped[0..x.len * 4], std.mem.sliceAsBytes(x));
     if (!bindBuffers(g, ba, bw, bc)) return false;
     const pc = [_]u32{ @intCast(n), @intCast(k) };
     if (!recordAndSubmit(g, g.pipeline_gemv, ba.buffer, bw.buffer, bc.buffer, &pc, @intCast((n + 7) / 8), 1)) return false;
+    invalidateBuf(g, bc);
     @memcpy(std.mem.sliceAsBytes(out), bc.mapped[0..out.len * 4]);
     return true;
 }
@@ -959,12 +990,13 @@ pub fn gemmBf16(alloc: std.mem.Allocator, a: []const f32, b_bf16: []const u8, c:
     lockGpu();
     defer unlockGpu();
     const bw = getWeightBuffer(g, b_bf16) orelse return false;
-    const ba = getBuffer(g, &g.cache_a, a.len * 4) orelse return false;
-    const bc = getBuffer(g, &g.cache_c, c.len * 4) orelse return false;
+    const ba = getBuffer(g, &g.cache_a, a.len * 4, false) orelse return false;
+    const bc = getBuffer(g, &g.cache_c, c.len * 4, true) orelse return false;
     @memcpy(ba.mapped[0..a.len * 4], std.mem.sliceAsBytes(a));
     if (!bindBuffers(g, ba, bw, bc)) return false;
     const pc = [_]u32{ @intCast(m), @intCast(n), @intCast(k) };
     if (!recordAndSubmit(g, g.pipeline_bf16, ba.buffer, bw.buffer, bc.buffer, &pc, @intCast((n + 15) / 16), @intCast((m + 15) / 16))) return false;
+    invalidateBuf(g, bc);
     @memcpy(std.mem.sliceAsBytes(c), bc.mapped[0..c.len * 4]);
     return true;
 }
