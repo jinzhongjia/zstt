@@ -215,33 +215,143 @@ pub fn loadFromMemory(alloc: std.mem.Allocator, config_bytes: []const u8, weight
     return eng;
 }
 
+fn ggufInt(parsed: *gguf.Parsed, k: []const u8) ?i64 {
+    const v = parsed.getMeta(k) orelse return null;
+    return v.asInt();
+}
+
+fn ggufFloat(parsed: *gguf.Parsed, k: []const u8) ?f64 {
+    const v = parsed.getMeta(k) orelse return null;
+    if (v.asFloat()) |f| return f;
+    if (v.asString()) |str| return std.fmt.parseFloat(f64, str) catch null;
+    return null;
+}
+
+fn ggufIdList(alloc: std.mem.Allocator, parsed: *gguf.Parsed, k: []const u8) ?[]u32 {
+    const v = parsed.getMeta(k) orelse return null;
+    const str = v.asString() orelse return null;
+    if (str.len == 0) return null;
+    var list: std.ArrayList(u32) = .empty;
+    errdefer list.deinit(alloc);
+    var it = std.mem.splitScalar(u8, str, ',');
+    while (it.next()) |part| {
+        if (part.len == 0) continue;
+        const n = std.fmt.parseInt(u32, part, 10) catch return null;
+        list.append(alloc, n) catch return null;
+    }
+    return list.toOwnedSlice(alloc) catch return null;
+}
+
+fn applyGgufGenMetas(alloc: std.mem.Allocator, parsed: *gguf.Parsed, cfg: *cfgmod.ModelConfig) void {
+    if (ggufIdList(alloc, parsed, "zstt.eos_ids")) |v| cfg.eos_ids = v;
+    if (ggufIdList(alloc, parsed, "zstt.suppress_ids")) |v| cfg.suppress_ids = v;
+    if (ggufIdList(alloc, parsed, "zstt.begin_suppress_ids")) |v| cfg.begin_suppress_ids = v;
+    if (ggufInt(parsed, "zstt.no_repeat_ngram")) |v| if (v >= 0) {
+        cfg.no_repeat_ngram = @intCast(v);
+    };
+    if (ggufInt(parsed, "zstt.max_new_tokens")) |v| if (v > 0) {
+        cfg.max_new_tokens = @intCast(v);
+    };
+}
+
 fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed: *gguf.Parsed) LoadError!cfgmod.ModelConfig {
     const arch = (parsed.getMeta("general.architecture") orelse return error.UnsupportedFormat).asString() orelse return error.UnsupportedFormat;
-    if (!std.mem.eql(u8, arch, "whisper")) return error.UnsupportedFormat;
-    var cfg = cfgmod.ModelConfig{ .family = .whisper, .frontend = .{} };
-    const getI = struct {
-        fn f(p: *gguf.Parsed, k: []const u8) ?i64 {
-            const v = p.getMeta(k) orelse return null;
-            return v.asInt();
+    const getI = ggufInt;
+    if (std.mem.eql(u8, arch, "whisper")) {
+        var cfg = cfgmod.ModelConfig{ .family = .whisper, .frontend = .{} };
+        if (getI(parsed, "zstt.d_model")) |d| {
+            cfg.whisper = .{
+                .d_model = @intCast(d),
+                .encoder_layers = @intCast(getI(parsed, "zstt.encoder_layers") orelse 0),
+                .decoder_layers = @intCast(getI(parsed, "zstt.decoder_layers") orelse 0),
+                .encoder_heads = @intCast(getI(parsed, "zstt.encoder_heads") orelse 0),
+                .decoder_heads = @intCast(getI(parsed, "zstt.decoder_heads") orelse 0),
+                .n_mels = @intCast(getI(parsed, "zstt.n_mels") orelse 80),
+                .vocab_size = @intCast(getI(parsed, "zstt.vocab_size") orelse 0),
+                .max_source_positions = @intCast(getI(parsed, "zstt.max_source_positions") orelse 1500),
+                .max_target_positions = @intCast(getI(parsed, "zstt.max_target_positions") orelse 448),
+                .d_ff = @intCast(getI(parsed, "zstt.d_ff") orelse 0),
+            };
+            if (cfg.whisper.encoder_heads == 0 or cfg.whisper.decoder_heads == 0 or cfg.whisper.vocab_size == 0) {
+                var shaped = try inferWhisperShapes(alloc, table);
+                applyGgufGenMetas(alloc, parsed, &shaped);
+                return shaped;
+            }
+            cfg.frontend.n_mels = cfg.whisper.n_mels;
+            applyGgufGenMetas(alloc, parsed, &cfg);
+            return cfg;
         }
-    }.f;
-    if (getI(parsed, "zstt.d_model")) |d| {
-        cfg.whisper = .{
-            .d_model = @intCast(d),
-            .encoder_layers = @intCast(getI(parsed, "zstt.encoder_layers") orelse 0),
-            .decoder_layers = @intCast(getI(parsed, "zstt.decoder_layers") orelse 0),
-            .encoder_heads = @intCast(getI(parsed, "zstt.encoder_heads") orelse 0),
-            .decoder_heads = @intCast(getI(parsed, "zstt.decoder_heads") orelse 0),
-            .n_mels = @intCast(getI(parsed, "zstt.n_mels") orelse 80),
-            .vocab_size = @intCast(getI(parsed, "zstt.vocab_size") orelse 0),
+        var shaped = try inferWhisperShapes(alloc, table);
+        applyGgufGenMetas(alloc, parsed, &shaped);
+        return shaped;
+    }
+    if (std.mem.eql(u8, arch, "cohere_asr_v2")) {
+        var cfg = cfgmod.ModelConfig{ .family = .cohere_asr_v2, .frontend = .{} };
+        const ui = struct {
+            fn f(p: *gguf.Parsed, k: []const u8) u32 {
+                const v = ggufInt(p, k) orelse return 0;
+                return if (v < 0) 0 else @intCast(v);
+            }
+        }.f;
+        cfg.cohere = .{
+            .d_model = ui(parsed, "zstt.d_model"),
+            .encoder_layers = ui(parsed, "zstt.encoder_layers"),
+            .decoder_layers = ui(parsed, "zstt.decoder_layers"),
+            .encoder_heads = ui(parsed, "zstt.encoder_heads"),
+            .decoder_heads = ui(parsed, "zstt.decoder_heads"),
+            .decoder_kv_heads = ui(parsed, "zstt.decoder_kv_heads"),
+            .head_dim = ui(parsed, "zstt.head_dim"),
+            .enc_head_dim = ui(parsed, "zstt.enc_head_dim"),
+            .dec_d_model = ui(parsed, "zstt.dec_d_model"),
+            .conv_kernel = if (ggufInt(parsed, "zstt.conv_kernel")) |v| @intCast(v) else 9,
+            .subsample_channels = if (ggufInt(parsed, "zstt.subsample_channels")) |v| @intCast(v) else 256,
+            .n_mels = if (ggufInt(parsed, "zstt.n_mels")) |v| @intCast(v) else 128,
+            .vocab_size = ui(parsed, "zstt.vocab_size"),
+            .rope_theta = ggufFloat(parsed, "zstt.rope_theta") orelse 10000,
+            .enc_eps = ggufFloat(parsed, "zstt.enc_eps") orelse 1e-6,
+            .dec_eps = ggufFloat(parsed, "zstt.dec_eps") orelse 1e-6,
         };
-        if (cfg.whisper.encoder_heads == 0 or cfg.whisper.decoder_heads == 0 or cfg.whisper.vocab_size == 0) {
-            return inferWhisperShapes(alloc, table);
+        if (cfg.cohere.d_model == 0 or cfg.cohere.vocab_size == 0) return error.UnsupportedFormat;
+        if (cfg.cohere.head_dim == 0 and cfg.cohere.decoder_heads != 0 and cfg.cohere.dec_d_model != 0) {
+            cfg.cohere.head_dim = cfg.cohere.dec_d_model / cfg.cohere.decoder_heads;
         }
-        cfg.frontend.n_mels = cfg.whisper.n_mels;
+        if (cfg.cohere.enc_head_dim == 0 and cfg.cohere.encoder_heads != 0 and cfg.cohere.d_model != 0) {
+            cfg.cohere.enc_head_dim = cfg.cohere.d_model / cfg.cohere.encoder_heads;
+        }
+        cfg.frontend.n_mels = cfg.cohere.n_mels;
+        applyGgufGenMetas(alloc, parsed, &cfg);
         return cfg;
     }
-    return inferWhisperShapes(alloc, table);
+    if (std.mem.eql(u8, arch, "qwen3_asr")) {
+        var cfg = cfgmod.ModelConfig{ .family = .qwen3_asr, .frontend = .{} };
+        const ui = struct {
+            fn f(p: *gguf.Parsed, k: []const u8) u32 {
+                const v = ggufInt(p, k) orelse return 0;
+                return if (v < 0) 0 else @intCast(v);
+            }
+        }.f;
+        cfg.qwen = .{
+            .audio_d_model = ui(parsed, "zstt.audio_d_model"),
+            .audio_layers = ui(parsed, "zstt.audio_layers"),
+            .audio_heads = ui(parsed, "zstt.audio_heads"),
+            .conv_channels = if (ggufInt(parsed, "zstt.conv_channels")) |v| @intCast(v) else 480,
+            .chunk_frames = if (ggufInt(parsed, "zstt.chunk_frames")) |v| @intCast(v) else 100,
+            .window_tokens = if (ggufInt(parsed, "zstt.window_tokens")) |v| @intCast(v) else 104,
+            .hidden_size = ui(parsed, "zstt.hidden_size"),
+            .text_layers = ui(parsed, "zstt.text_layers"),
+            .text_heads = ui(parsed, "zstt.text_heads"),
+            .text_kv_heads = ui(parsed, "zstt.text_kv_heads"),
+            .head_dim = ui(parsed, "zstt.head_dim"),
+            .vocab_size = ui(parsed, "zstt.vocab_size"),
+            .rope_theta = ggufFloat(parsed, "zstt.rope_theta") orelse 1000000,
+            .rms_eps = ggufFloat(parsed, "zstt.rms_eps") orelse 1e-6,
+        };
+        if (cfg.qwen.audio_d_model == 0 or cfg.qwen.hidden_size == 0) return error.UnsupportedFormat;
+        cfg.frontend.n_mels = 128;
+        applyGgufGenMetas(alloc, parsed, &cfg);
+        return cfg;
+    }
+    return error.UnsupportedFormat;
 }
 
 fn inferWhisperShapes(_: std.mem.Allocator, table: *st.TensorTable) LoadError!cfgmod.ModelConfig {
@@ -300,7 +410,11 @@ fn tokenizerFromGguf(alloc: std.mem.Allocator, parsed: *gguf.Parsed) LoadError!t
     if (parsed.getMeta("tokenizer.ggml.merges")) |mm| {
         if (mm == .array and mm.array.elem_type == 8) merges_strs = mm.array.strings;
     }
-    return tokenizer_mod.fromTokenList(alloc, arr.strings, merges_strs);
+    var tok = try tokenizer_mod.fromTokenList(alloc, arr.strings, merges_strs);
+    if (parsed.getMeta("zstt.tokenizer_byte_level")) |v| {
+        if (v.asInt()) |x| tok.byte_level = x != 0;
+    }
+    return tok;
 }
 
 fn melParamsFor(self: *Engine) melmod.Params {
@@ -705,14 +819,40 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
     try out.print("kernels: {s}\n", .{dispatch.selectedName()});
 }
 
+fn appendIdListStr(alloc: std.mem.Allocator, list: *std.ArrayList(gguf.MetaStr), key: []const u8, ids: []const u32) LoadError!void {
+    if (ids.len == 0) return;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    for (ids, 0..) |id, idx| {
+        if (idx > 0) buf.append(alloc, ',') catch return error.OutOfMemory;
+        const tmp = std.fmt.allocPrint(alloc, "{d}", .{id}) catch return error.OutOfMemory;
+        defer alloc.free(tmp);
+        buf.appendSlice(alloc, tmp) catch return error.OutOfMemory;
+    }
+    try list.append(alloc, .{ .k = key, .v = try alloc.dupe(u8, buf.items) });
+}
+
+fn appendFloatStr(alloc: std.mem.Allocator, list: *std.ArrayList(gguf.MetaStr), key: []const u8, v: f64) LoadError!void {
+    try list.append(alloc, .{ .k = key, .v = std.fmt.allocPrint(alloc, "{d}", .{v}) catch return error.OutOfMemory });
+}
+
 pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_path: []const u8, quantize_q8: bool) LoadError!void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const aalloc = arena.allocator();
     const cfg_path = try pathJoin(aalloc, in_dir, "config.json");
     const cfg_bytes = tryReadFile(io, aalloc, cfg_path) orelse return error.InvalidHeader;
-    const cfg = try cfgmod.parseConfig(aalloc, cfg_bytes);
-    if (cfg.family != .whisper) return error.UnsupportedFormat;
+    var cfg = try cfgmod.parseConfig(aalloc, cfg_bytes);
+    const gen_path = try pathJoin(aalloc, in_dir, "generation_config.json");
+    if (tryReadFile(io, aalloc, gen_path)) |gb| {
+        if (cfgmod.parseGenerationLists(aalloc, gb)) |gl| {
+            if (gl.eos.len > 0) cfg.eos_ids = gl.eos;
+            if (gl.suppress.len > 0) cfg.suppress_ids = gl.suppress;
+            if (gl.begin_suppress.len > 0) cfg.begin_suppress_ids = gl.begin_suppress;
+            if (gl.max_new_tokens > 0) cfg.max_new_tokens = gl.max_new_tokens;
+            if (gl.no_repeat_ngram) |n| cfg.no_repeat_ngram = n;
+        } else |_| {}
+    }
     var table = st.TensorTable.init(aalloc);
     var mapped: std.ArrayList(platform.Mapped) = .empty;
     defer {
@@ -738,6 +878,8 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     };
     var metas: std.ArrayList(gguf.MetaKV) = .empty;
     defer metas.deinit(aalloc);
+    var str_metas: std.ArrayList(gguf.MetaStr) = .empty;
+    defer str_metas.deinit(aalloc);
     if (cfg.family == .whisper) {
         try metas.append(aalloc, .{ .k = "zstt.d_model", .v = cfg.whisper.d_model });
         try metas.append(aalloc, .{ .k = "zstt.encoder_layers", .v = cfg.whisper.encoder_layers });
@@ -746,10 +888,53 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.decoder_heads", .v = cfg.whisper.decoder_heads });
         try metas.append(aalloc, .{ .k = "zstt.n_mels", .v = cfg.whisper.n_mels });
         try metas.append(aalloc, .{ .k = "zstt.vocab_size", .v = cfg.whisper.vocab_size });
+        try metas.append(aalloc, .{ .k = "zstt.max_source_positions", .v = cfg.whisper.max_source_positions });
+        try metas.append(aalloc, .{ .k = "zstt.max_target_positions", .v = cfg.whisper.max_target_positions });
+        try metas.append(aalloc, .{ .k = "zstt.d_ff", .v = cfg.whisper.d_ff });
     }
+    if (cfg.family == .cohere_asr_v2) {
+        try metas.append(aalloc, .{ .k = "zstt.d_model", .v = cfg.cohere.d_model });
+        try metas.append(aalloc, .{ .k = "zstt.encoder_layers", .v = cfg.cohere.encoder_layers });
+        try metas.append(aalloc, .{ .k = "zstt.decoder_layers", .v = cfg.cohere.decoder_layers });
+        try metas.append(aalloc, .{ .k = "zstt.encoder_heads", .v = cfg.cohere.encoder_heads });
+        try metas.append(aalloc, .{ .k = "zstt.decoder_heads", .v = cfg.cohere.decoder_heads });
+        try metas.append(aalloc, .{ .k = "zstt.decoder_kv_heads", .v = cfg.cohere.decoder_kv_heads });
+        try metas.append(aalloc, .{ .k = "zstt.head_dim", .v = cfg.cohere.head_dim });
+        try metas.append(aalloc, .{ .k = "zstt.enc_head_dim", .v = cfg.cohere.enc_head_dim });
+        try metas.append(aalloc, .{ .k = "zstt.dec_d_model", .v = cfg.cohere.dec_d_model });
+        try metas.append(aalloc, .{ .k = "zstt.conv_kernel", .v = cfg.cohere.conv_kernel });
+        try metas.append(aalloc, .{ .k = "zstt.subsample_channels", .v = cfg.cohere.subsample_channels });
+        try metas.append(aalloc, .{ .k = "zstt.n_mels", .v = cfg.cohere.n_mels });
+        try metas.append(aalloc, .{ .k = "zstt.vocab_size", .v = cfg.cohere.vocab_size });
+        try appendFloatStr(aalloc, &str_metas, "zstt.rope_theta", cfg.cohere.rope_theta);
+        try appendFloatStr(aalloc, &str_metas, "zstt.enc_eps", cfg.cohere.enc_eps);
+        try appendFloatStr(aalloc, &str_metas, "zstt.dec_eps", cfg.cohere.dec_eps);
+    }
+    if (cfg.family == .qwen3_asr) {
+        try metas.append(aalloc, .{ .k = "zstt.audio_d_model", .v = cfg.qwen.audio_d_model });
+        try metas.append(aalloc, .{ .k = "zstt.audio_layers", .v = cfg.qwen.audio_layers });
+        try metas.append(aalloc, .{ .k = "zstt.audio_heads", .v = cfg.qwen.audio_heads });
+        try metas.append(aalloc, .{ .k = "zstt.conv_channels", .v = cfg.qwen.conv_channels });
+        try metas.append(aalloc, .{ .k = "zstt.chunk_frames", .v = cfg.qwen.chunk_frames });
+        try metas.append(aalloc, .{ .k = "zstt.window_tokens", .v = cfg.qwen.window_tokens });
+        try metas.append(aalloc, .{ .k = "zstt.hidden_size", .v = cfg.qwen.hidden_size });
+        try metas.append(aalloc, .{ .k = "zstt.text_layers", .v = cfg.qwen.text_layers });
+        try metas.append(aalloc, .{ .k = "zstt.text_heads", .v = cfg.qwen.text_heads });
+        try metas.append(aalloc, .{ .k = "zstt.text_kv_heads", .v = cfg.qwen.text_kv_heads });
+        try metas.append(aalloc, .{ .k = "zstt.head_dim", .v = cfg.qwen.head_dim });
+        try metas.append(aalloc, .{ .k = "zstt.vocab_size", .v = cfg.qwen.vocab_size });
+        try appendFloatStr(aalloc, &str_metas, "zstt.rope_theta", cfg.qwen.rope_theta);
+        try appendFloatStr(aalloc, &str_metas, "zstt.rms_eps", cfg.qwen.rms_eps);
+    }
+    try metas.append(aalloc, .{ .k = "zstt.no_repeat_ngram", .v = cfg.no_repeat_ngram });
+    try metas.append(aalloc, .{ .k = "zstt.max_new_tokens", .v = cfg.max_new_tokens });
+    try appendIdListStr(aalloc, &str_metas, "zstt.eos_ids", cfg.eos_ids);
+    try appendIdListStr(aalloc, &str_metas, "zstt.suppress_ids", cfg.suppress_ids);
+    try appendIdListStr(aalloc, &str_metas, "zstt.begin_suppress_ids", cfg.begin_suppress_ids);
     var str_arrays: std.ArrayList(gguf.MetaStrArray) = .empty;
     defer str_arrays.deinit(aalloc);
     if (loadTokenizerForDir(io, aalloc, in_dir) catch null) |tok| {
+        try metas.append(aalloc, .{ .k = "zstt.tokenizer_byte_level", .v = if (tok.byte_level) 1 else 0 });
         var tok_mut = tok;
         const tokens = try aalloc.alloc([]const u8, tok_mut.tokens_by_id.len);
         for (tok_mut.tokens_by_id, 0..) |t, idx| tokens[idx] = t orelse "";
@@ -765,7 +950,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try str_arrays.append(aalloc, .{ .k = "tokenizer.ggml.tokens", .values = tokens });
         try str_arrays.append(aalloc, .{ .k = "tokenizer.ggml.merges", .values = merges_list });
     }
-    const bytes = try gguf.writeGgufMeta(aalloc, arch_name, metas.items, str_arrays.items, entries.items);
+    const bytes = try gguf.writeGgufMeta(aalloc, arch_name, metas.items, str_metas.items, str_arrays.items, entries.items);
     const f = std.Io.Dir.cwd().createFile(io, out_path, .{}) catch return error.InvalidHeader;
     defer f.close(io);
     var wbuf: [8192]u8 = undefined;

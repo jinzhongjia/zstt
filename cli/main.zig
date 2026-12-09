@@ -44,7 +44,7 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\  zstt transcribe --model <HF-dir|.gguf> --audio <wav> [--lang auto|xx] [--threads N] [--max-tokens N]
         \\  zstt <wav> --model <dir>            same (subcommand optional)
         \\  zstt inspect --model <HF-dir|.gguf>
-        \\  zstt quantize --model <HF-dir> --out <out.gguf> [--f32]   Whisper only; Q8_0 unless --f32
+        \\  zstt quantize --model <HF-dir> --out <out.gguf> [--f32]   Q8_0 unless --f32
         \\  zstt mel-dump --audio <wav> [--n-mels 80|128] [--expect-frames 3000]
         \\  zstt serve --model <dir>            read wav paths from stdin, one per line
         \\  zstt version
