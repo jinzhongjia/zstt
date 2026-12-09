@@ -82,16 +82,17 @@ pub fn attention(
         for (0..tq) |t| {
             const allowed = if (causal) @min(q_offset + t + 1, tk) else tk;
             const sc = scores[0..allowed];
+            const qseg = q[t * d + h * dh ..][0..dh];
             for (0..allowed) |s| {
-                var acc: f32 = 0;
-                for (0..dh) |j| acc += q[t * d + h * dh + j] * kk[s * d + h * dh + j];
-                sc[s] = acc * scale;
+                sc[s] = dispatch.dotF32(qseg, kk[s * d + h * dh ..][0..dh]) * scale;
             }
             dispatch.softmaxInPlace(sc);
-            for (0..dh) |j| {
-                var acc: f32 = 0;
-                for (0..allowed) |s| acc += sc[s] * vv[s * d + h * dh + j];
-                out[t * d + h * dh + j] = acc;
+            const out_seg = out[t * d + h * dh ..][0..dh];
+            @memset(out_seg, 0);
+            for (0..allowed) |s| {
+                const w = sc[s];
+                const vs = vv[s * d + h * dh ..][0..dh];
+                for (0..dh) |j| out_seg[j] += w * vs[j];
             }
         }
     }
