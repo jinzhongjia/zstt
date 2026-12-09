@@ -545,12 +545,18 @@ pub fn main() !void {
     }.f;
 
     const spv = @embedFile("gemm.spv");
+    if (spv.len > 16384) {
+        std.debug.print("embedded spirv too large: {d} bytes\n", .{spv.len});
+        std.process.exit(1);
+    }
+    var spv_buf: [16384]u8 align(4) = undefined;
+    @memcpy(spv_buf[0..spv.len], spv);
     const smci = VkShaderModuleCreateInfo{
         .s_type = ST_SHADER_MODULE_CREATE_INFO,
         .p_next = null,
         .flags = 0,
         .code_size = spv.len,
-        .p_code = @ptrCast(@alignCast(spv.ptr)),
+        .p_code = @ptrCast(&spv_buf),
     };
     var shader: VkShaderModule = undefined;
     check(create_shader(device, &smci, null, &shader), "vkCreateShaderModule");
