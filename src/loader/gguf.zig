@@ -48,6 +48,8 @@ pub const MetaValue = union(enum) {
     int32: i32,
     float32: f32,
     float64: f64,
+    uint64: u64,
+    int64: i64,
     boolean: bool,
     string: []const u8,
     array: ArrayVal,
@@ -55,6 +57,7 @@ pub const MetaValue = union(enum) {
         elem_type: u32,
         count: u64,
         strings: []const []const u8 = &.{},
+        ints: []const i64 = &.{},
         first_int: i64 = 0,
         first_float: f64 = 0,
     };
@@ -66,6 +69,8 @@ pub const MetaValue = union(enum) {
             .int16 => |v| v,
             .uint32 => |v| v,
             .int32 => |v| v,
+            .int64 => |v| v,
+            .uint64 => |v| if (v <= @as(u64, @intCast(std.math.maxInt(i64)))) @as(i64, @intCast(v)) else null,
             else => null,
         };
     }
@@ -73,7 +78,7 @@ pub const MetaValue = union(enum) {
         return switch (self) {
             .float32 => |v| v,
             .float64 => |v| v,
-            .uint8, .int8, .uint16, .int16, .uint32, .int32 => @floatFromInt(self.asInt().?),
+            .uint8, .int8, .uint16, .int16, .uint32, .int32, .int64 => @floatFromInt(self.asInt().?),
             else => null,
         };
     }
@@ -154,14 +159,17 @@ fn readMetaValue(r: *Reader, alloc: std.mem.Allocator) LoadError!MetaValue {
         4 => .{ .uint32 = try r.u32v() },
         5 => .{ .int32 = try r.i32v() },
         6 => .{ .float32 = try r.f32v() },
-        7 => .{ .float64 = try r.f64v() },
-        10 => .{ .boolean = (try r.u8v()) != 0 },
+        7 => .{ .boolean = (try r.u8v()) != 0 },
+        10 => .{ .uint64 = try r.u64v() },
+        11 => .{ .int64 = @bitCast(try r.u64v()) },
+        12 => .{ .float64 = try r.f64v() },
         8 => .{ .string = try r.str() },
         9 => blk: {
             const elem_ty = try r.u32v();
             const cnt = try r.count64();
             if (cnt > 1_000_000) return error.InvalidHeader;
             var strings: []const []const u8 = &.{};
+            var ints: []i64 = &.{};
             var first_int: i64 = 0;
             var first_float: f64 = 0;
             if (elem_ty == 8) {
@@ -169,19 +177,37 @@ fn readMetaValue(r: *Reader, alloc: std.mem.Allocator) LoadError!MetaValue {
                 for (0..@as(usize, @intCast(cnt))) |i| arr[i] = try r.str();
                 strings = arr;
             } else {
+                const collect_ints = cnt <= 4096 and (elem_ty <= 5 or elem_ty == 10 or elem_ty == 11);
+                if (collect_ints) ints = alloc.alloc(i64, @intCast(cnt)) catch return error.OutOfMemory;
                 var i: u64 = 0;
                 while (i < cnt) : (i += 1) {
                     const before = r.pos;
                     _ = before;
                     const width: usize = switch (elem_ty) {
-                        0, 1 => 1,
+                        0, 1, 7 => 1,
                         2, 3 => 2,
                         4, 5, 6 => 4,
-                        7 => 8,
-                        10 => 1,
+                        10, 11, 12 => 8,
                         else => return error.InvalidHeader,
                     };
                     try r.need(width);
+                    if (collect_ints) {
+                        const idx: usize = @intCast(i);
+                        ints[idx] = switch (elem_ty) {
+                            0 => r.b[r.pos],
+                            1 => @as(i8, @bitCast(r.b[r.pos])),
+                            2 => dt.readU16(r.b[r.pos..]),
+                            3 => @as(i16, @intCast(dt.readU16(r.b[r.pos..]))),
+                            4 => dt.readU32(r.b[r.pos..]),
+                            5 => dt.readI32(r.b[r.pos..]),
+                            10 => blk10: {
+                                const u = dt.readU64(r.b[r.pos..]);
+                                break :blk10 if (u <= @as(u64, @intCast(std.math.maxInt(i64)))) @as(i64, @intCast(u)) else std.math.maxInt(i64);
+                            },
+                            11 => @bitCast(dt.readU64(r.b[r.pos..])),
+                            else => unreachable,
+                        };
+                    }
                     if (i == 0) {
                         switch (elem_ty) {
                             0 => first_int = r.b[r.pos],
@@ -191,15 +217,20 @@ fn readMetaValue(r: *Reader, alloc: std.mem.Allocator) LoadError!MetaValue {
                             4 => first_int = dt.readU32(r.b[r.pos..]),
                             5 => first_int = dt.readI32(r.b[r.pos..]),
                             6 => first_float = @as(f64, @floatCast(@as(f32, @bitCast(dt.readU32(r.b[r.pos..]))))),
-                            7 => first_float = @as(f64, @bitCast(dt.readU64(r.b[r.pos..]))),
-                            10 => first_int = if (r.b[r.pos] != 0) 1 else 0,
+                            7 => first_int = if (r.b[r.pos] != 0) 1 else 0,
+                            10 => first_int = blk10: {
+                                const u = dt.readU64(r.b[r.pos..]);
+                                break :blk10 if (u <= @as(u64, @intCast(std.math.maxInt(i64)))) @as(i64, @intCast(u)) else std.math.maxInt(i64);
+                            },
+                            11 => first_int = @bitCast(dt.readU64(r.b[r.pos..])),
+                            12 => first_float = @bitCast(dt.readU64(r.b[r.pos..])),
                             else => unreachable,
                         }
                     }
                     r.pos += width;
                 }
             }
-            break :blk .{ .array = .{ .elem_type = elem_ty, .count = cnt, .strings = strings, .first_int = first_int, .first_float = first_float } };
+            break :blk .{ .array = .{ .elem_type = elem_ty, .count = cnt, .strings = strings, .ints = ints, .first_int = first_int, .first_float = first_float } };
         },
         else => return error.UnsupportedFormat,
     };
@@ -213,8 +244,9 @@ pub fn loadGguf(alloc: std.mem.Allocator, file_bytes: []const u8, table: *st.Ten
     const version = try r.u32v();
     if (version != 2 and version != 3) return error.UnsupportedFormat;
     r.version = version;
-    const n_kv = try r.count64();
+    // GGUF spec order: tensor_count, then metadata_kv_count.
     const n_tensors = try r.count64();
+    const n_kv = try r.count64();
     if (n_kv > max_kv or n_tensors > max_tensors) return error.InvalidHeader;
 
     var meta = std.StringHashMap(MetaValue).init(alloc);
@@ -312,8 +344,8 @@ pub fn writeGgufMeta(alloc: std.mem.Allocator, architecture: []const u8, extra_m
     const w = &out_list;
     w.appendSlice(alloc, "GGUF") catch return error.OutOfMemory;
     putU32(alloc, w, 3);
-    putU64(alloc, w, @intCast(2 + extra_meta.len + str_metas.len + str_arrays.len));
     putU64(alloc, w, @intCast(entries.len));
+    putU64(alloc, w, @intCast(2 + extra_meta.len + str_metas.len + str_arrays.len));
     putStr(alloc, w, "general.architecture");
     putU32(alloc, w, 8);
     putStr(alloc, w, architecture);
