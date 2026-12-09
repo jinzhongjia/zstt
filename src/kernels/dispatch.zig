@@ -62,6 +62,25 @@ fn matVecRowFn(ctx: *MatVecCtx, row: usize) void {
     }
 }
 
+pub const GemvJob = struct {
+    x: []const f32,
+    w: dt.TensorView,
+    out: []f32,
+};
+
+/// Batch of BF16 GEMVs sharing one activation (e.g. QKV or gate/up): one GPU submission.
+pub fn matVecBatchBf16(jobs: []const GemvJob) bool {
+    if (jobs.len == 0 or jobs.len > 8) return false;
+    var vjobs: [8]vulkan.GemvJob = undefined;
+    for (jobs, 0..) |job, i| {
+        if (job.w.dtype != .bf16) return false;
+        if (@as(u128, job.w.dim(0)) * @as(u128, job.w.dim(1)) < (1 << 22)) return false;
+        if (job.x.ptr != jobs[0].x.ptr or job.x.len != jobs[0].x.len) return false;
+        vjobs[i] = .{ .x = job.x, .w_bf16 = job.w.bytes, .out = job.out };
+    }
+    return vulkan.gemvBf16Batch(std.heap.page_allocator, vjobs[0..jobs.len]);
+}
+
 pub fn matVec(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: []f32, threads: usize) void {
     if (w.dtype == .bf16 and vulkan.shouldUseGemv(w.dim(0), w.dim(1))) {
         if (vulkan.gemvBf16(std.heap.page_allocator, x, w.bytes, out)) {

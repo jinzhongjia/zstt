@@ -49,6 +49,12 @@ Qwen/Cohere short clips (device-init overhead), while whisper full-padding
 and long audio win ~2x (table above). Native Windows/Linux Vulkan drivers
 have lower init/dispatch overhead than MoltenVK.
 
+Decoder GEMVs can be batched into one submission (QKV, gate/up); on
+MoltenVK the per-dispatch translation overhead still offsets small GEMVs,
+so thresholds keep them on CPU except lm_head-class sizes. An FP16 GEMM
+variant was measured and rejected: 171 vs 238 GFLOPS (fp32) at
+1500x384x384 on this GPU, with max abs error 0.46 vs fp32 reference.
+
 ## Linux local measurements (Intel Core Ultra 7 255H, Mesa Vulkan iGPU)
 
 Whisper-tiny, 10.02 s English clip, median of 3 runs, `ReleaseFast`.

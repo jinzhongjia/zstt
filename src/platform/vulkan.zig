@@ -395,7 +395,9 @@ const Gpu = struct {
     cache_b: std.AutoHashMap(usize, BuiltBuf),
     cache_c: std.AutoHashMap(usize, BuiltBuf),
     cache_w: std.AutoHashMap(usize, BuiltBuf),
+    c_pool: std.ArrayList(BuiltBuf) = .empty,
     dset: VkDescriptorSet,
+    dset_batch: [8]VkDescriptorSet,
     bt_scratch: []f32 = &.{},
 };
 
@@ -707,6 +709,10 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
     };
     var dset0: VkDescriptorSet = undefined;
     if (fns.alloc_ds(device, &dsai0, @ptrCast(&dset0)) != VK_SUCCESS) return null;
+    var dset_batch: [8]VkDescriptorSet = undefined;
+    for (0..8) |bi| {
+        if (fns.alloc_ds(device, &dsai0, @ptrCast(&dset_batch[bi])) != VK_SUCCESS) return null;
+    }
     const cbai = VkCommandBufferAllocateInfo{
         .s_type = ST_COMMAND_BUFFER_ALLOCATE_INFO,
         .p_next = null,
@@ -736,6 +742,7 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
         .cache_c = std.AutoHashMap(usize, BuiltBuf).init(alloc),
         .cache_w = std.AutoHashMap(usize, BuiltBuf).init(alloc),
         .dset = dset0,
+        .dset_batch = dset_batch,
     };
 }
 
@@ -958,6 +965,10 @@ fn recordAndSubmit(g: *Gpu, pipe: VkPipeline, a_buf: VkBuffer, b_buf: VkBuffer, 
 }
 
 fn bindBuffers(g: *Gpu, ba: BuiltBuf, bb: BuiltBuf, bc: BuiltBuf) bool {
+    return bindBuffersSet(g, g.dset, ba, bb, bc);
+}
+
+fn bindBuffersSet(g: *Gpu, dset: VkDescriptorSet, ba: BuiltBuf, bb: BuiltBuf, bc: BuiltBuf) bool {
     const infos = [_]VkDescriptorBufferInfo{
         .{ .buffer = ba.buffer, .offset = 0, .range = WHOLE_SIZE },
         .{ .buffer = bb.buffer, .offset = 0, .range = WHOLE_SIZE },
@@ -968,7 +979,7 @@ fn bindBuffers(g: *Gpu, ba: BuiltBuf, bb: BuiltBuf, bc: BuiltBuf) bool {
         writes[i] = .{
             .s_type = ST_WRITE_DESCRIPTOR_SET,
             .p_next = null,
-            .dst_set = g.dset,
+            .dst_set = dset,
             .dst_binding = @intCast(i),
             .dst_array_element = 0,
             .descriptor_count = 1,
@@ -1017,6 +1028,119 @@ pub fn gemmBf16(alloc: std.mem.Allocator, a: []const f32, b_bf16: []const u8, c:
     if (!recordAndSubmit(g, g.pipeline_bf16, ba.buffer, bw.buffer, bc.buffer, &pc, @intCast((n + 15) / 16), @intCast((m + 31) / 32))) return false;
     invalidateBuf(g, bc);
     @memcpy(std.mem.sliceAsBytes(c), bc.mapped[0..c.len * 4]);
+    return true;
+}
+
+
+pub const GemvJob = struct {
+    x: []const f32,
+    w_bf16: []const u8,
+    out: []f32,
+};
+
+fn acquireC(g: *Gpu, size: usize) ?BuiltBuf {
+    var i: usize = g.c_pool.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (g.c_pool.items[i].size >= size) {
+            return g.c_pool.orderedRemove(i);
+        }
+    }
+    return allocateBuffer(g, size);
+}
+
+fn releaseC(g: *Gpu, b: BuiltBuf) void {
+    g.c_pool.append(std.heap.page_allocator, b) catch {};
+}
+
+/// Batch of BF16 GEMVs sharing one activation vector, submitted once.
+/// All jobs must share the same x slice; weights are cached by host pointer.
+pub fn gemvBf16Batch(alloc: std.mem.Allocator, jobs: []const GemvJob) bool {
+    if (!supported or jobs.len == 0 or jobs.len > 8) return false;
+    const x0 = jobs[0].x;
+    if (x0.len == 0) return false;
+    for (jobs) |job| {
+        if (job.x.ptr != x0.ptr or job.x.len != x0.len) return false;
+        if (job.w_bf16.len != job.out.len * x0.len * 2) return false;
+    }
+    const g = getGpu(alloc) orelse return false;
+    lockGpu();
+    defer unlockGpu();
+    var bws: [8]BuiltBuf = undefined;
+    var bcs: [8]BuiltBuf = undefined;
+    var n_acquired: usize = 0;
+    const cleanup = struct {
+        fn f(gg: *Gpu, cs: []BuiltBuf, n: usize) void {
+            for (cs[0..n]) |b| releaseC(gg, b);
+        }
+    }.f;
+    const ba = getBuffer(g, &g.cache_a, x0.len * 4, false) orelse return false;
+    @memcpy(ba.mapped[0..x0.len * 4], std.mem.sliceAsBytes(x0));
+    for (jobs, 0..) |job, i| {
+        const bw = getWeightBuffer(g, job.w_bf16) orelse {
+            cleanup(g, &bcs, n_acquired);
+            return false;
+        };
+        const bc = acquireC(g, job.out.len * 4) orelse {
+            cleanup(g, &bcs, n_acquired);
+            return false;
+        };
+        bws[i] = bw;
+        bcs[i] = bc;
+        n_acquired += 1;
+    }
+    const begin_info = VkCommandBufferBeginInfo{ .s_type = ST_COMMAND_BUFFER_BEGIN_INFO, .p_next = null, .flags = 0x1, .p_inheritance_info = null };
+    if (g.fns.begin_cb(g.cmdbuf, &begin_info) != VK_SUCCESS) {
+        cleanup(g, &bcs, n_acquired);
+        return false;
+    }
+    var barriers: [9]VkBufferMemoryBarrier = undefined;
+    barriers[0] = .{ .s_type = ST_BUFFER_MEMORY_BARRIER, .p_next = null, .src_access_mask = ACCESS_HOST_WRITE, .dst_access_mask = ACCESS_SHADER_READ, .src_queue_family_index = 0xFFFFFFFF, .dst_queue_family_index = 0xFFFFFFFF, .buffer = ba.buffer, .offset = 0, .size = WHOLE_SIZE };
+    for (jobs, 0..) |_, i| {
+        barriers[1 + i] = .{ .s_type = ST_BUFFER_MEMORY_BARRIER, .p_next = null, .src_access_mask = ACCESS_HOST_WRITE, .dst_access_mask = ACCESS_SHADER_READ, .src_queue_family_index = 0xFFFFFFFF, .dst_queue_family_index = 0xFFFFFFFF, .buffer = bws[i].buffer, .offset = 0, .size = WHOLE_SIZE };
+    }
+    g.fns.cmd_barrier(g.cmdbuf, STAGE_HOST, STAGE_COMPUTE_SHADER, 0, 0, undefined, @intCast(1 + jobs.len), @ptrCast(&barriers), 0, undefined);
+    g.fns.cmd_bind_pipeline(g.cmdbuf, 1, g.pipeline_gemv);
+    for (jobs, 0..) |job, i| {
+        if (!bindBuffersSet(g, g.dset_batch[i], ba, bws[i], bcs[i])) {
+            cleanup(g, &bcs, n_acquired);
+            return false;
+        }
+        g.fns.cmd_bind_ds(g.cmdbuf, 1, g.layout, 0, 1, @ptrCast(&g.dset_batch[i]), 0, undefined);
+        const pc = [_]u32{ @intCast(job.out.len), @intCast(x0.len) };
+        g.fns.cmd_push(g.cmdbuf, g.layout, STAGE_COMPUTE, 0, 8, @ptrCast(&pc));
+        g.fns.cmd_dispatch(g.cmdbuf, @intCast((job.out.len + 7) / 8), 1, 1);
+    }
+    var out_barriers: [8]VkBufferMemoryBarrier = undefined;
+    for (jobs, 0..) |_, i| {
+        out_barriers[i] = .{ .s_type = ST_BUFFER_MEMORY_BARRIER, .p_next = null, .src_access_mask = ACCESS_SHADER_WRITE, .dst_access_mask = ACCESS_HOST_READ, .src_queue_family_index = 0xFFFFFFFF, .dst_queue_family_index = 0xFFFFFFFF, .buffer = bcs[i].buffer, .offset = 0, .size = WHOLE_SIZE };
+    }
+    g.fns.cmd_barrier(g.cmdbuf, STAGE_COMPUTE_SHADER, STAGE_HOST, 0, 0, undefined, @intCast(jobs.len), @ptrCast(&out_barriers), 0, undefined);
+    if (g.fns.end_cb(g.cmdbuf) != VK_SUCCESS) {
+        cleanup(g, &bcs, n_acquired);
+        return false;
+    }
+    const submit = VkSubmitInfo{
+        .s_type = ST_SUBMIT_INFO,
+        .p_next = null,
+        .wait_semaphore_count = 0,
+        .p_wait_semaphores = undefined,
+        .p_wait_dst_stage_mask = undefined,
+        .command_buffer_count = 1,
+        .p_command_buffers = &g.cmdbuf,
+        .signal_semaphore_count = 0,
+        .p_signal_semaphores = undefined,
+    };
+    const ok = g.fns.queue_submit(g.queue, 1, &submit, @ptrFromInt(0)) == VK_SUCCESS and g.fns.queue_wait(g.queue) == VK_SUCCESS;
+    if (!ok) {
+        cleanup(g, &bcs, n_acquired);
+        return false;
+    }
+    for (jobs, 0..) |job, i| {
+        invalidateBuf(g, bcs[i]);
+        @memcpy(std.mem.sliceAsBytes(job.out), bcs[i].mapped[0..job.out.len * 4]);
+    }
+    cleanup(g, &bcs, n_acquired);
     return true;
 }
 
