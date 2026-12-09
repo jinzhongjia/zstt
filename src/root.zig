@@ -8,6 +8,7 @@ pub const dispatch = @import("kernels/dispatch.zig");
 
 pub const engine = @import("models/engine.zig");
 pub const safetensors = @import("loader/safetensors.zig");
+pub const torchzip = @import("loader/torchzip.zig");
 pub const gguf = @import("loader/gguf.zig");
 pub const config_mod = @import("loader/config.zig");
 pub const json_mod = @import("loader/json.zig");

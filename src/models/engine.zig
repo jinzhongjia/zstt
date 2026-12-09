@@ -12,6 +12,8 @@ const common = @import("common.zig");
 const whisper = @import("whisper.zig");
 const cohere = @import("cohere_v2.zig");
 const qwen = @import("qwen3_asr.zig");
+const sensevoice = @import("sensevoice.zig");
+const torchzip = @import("../loader/torchzip.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
 const platform = @import("../platform/platform.zig");
 const vulkan = @import("../platform/vulkan.zig");
@@ -44,6 +46,7 @@ pub const Engine = struct {
     whisper_model: ?whisper.WhisperModel = null,
     cohere_model: ?cohere.CohereModel = null,
     qwen_model: ?qwen.QwenModel = null,
+    sensevoice_model: ?sensevoice.SenseVoiceModel = null,
     options: Options = .{},
     last_text: ?[]u8 = null,
     lang_mode: []const u8 = "verbatim",
@@ -81,6 +84,12 @@ fn loadModelStructs(eng: *Engine) LoadError!void {
         .whisper => eng.whisper_model = try whisper.load(eng.alloc, eng.table, eng.config.whisper),
         .cohere_asr_v2 => eng.cohere_model = try cohere.load(eng.alloc, eng.table, eng.config.cohere),
         .qwen3_asr => eng.qwen_model = try qwen.load(eng.alloc, eng.table, eng.config.qwen),
+        .sensevoice => {
+            if (eng.config.sensevoice.vocab_size == 0) {
+                eng.config.sensevoice.vocab_size = @intCast(eng.tokenizer.vocabSize());
+            }
+            eng.sensevoice_model = try sensevoice.load(eng.alloc, eng.table, eng.config.sensevoice);
+        },
         .unknown => return error.UnsupportedFormat,
     }
     if (eng.config.eos_ids.len == 0) {
@@ -116,6 +125,30 @@ fn loadDirWeights(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, table: 
     try st.loadSafetensorsFile(alloc, mapped.items[mapped.items.len - 1].bytes, table);
 }
 
+fn loadSentencePieceForDir(io: std.Io, alloc: std.mem.Allocator, dir: []const u8) LoadError!?tokenizer_mod.Tokenizer {
+    const candidates = [_][]const u8{ "chn_jpn_yue_eng_ko_spectok.bpe.model", "sensevoice.bpe.model", "tokens.bpe.model" };
+    for (candidates) |name| {
+        const p = try pathJoin(alloc, dir, name);
+        if (tryReadFile(io, alloc, p)) |bytes| { const tok_sp = try tokenizer_mod.loadSentencePiece(alloc, bytes); return tok_sp; }
+    }
+    const conf_path = try pathJoin(alloc, dir, "configuration.json");
+    if (tryReadFile(io, alloc, conf_path)) |conf| {
+        if (std.mem.indexOf(u8, conf, ".bpe.model")) |end| {
+            var start = end;
+            while (start > 0) {
+                const c = conf[start - 1];
+                if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.') {
+                    start -= 1;
+                } else break;
+            }
+            const name = conf[start .. end + ".bpe.model".len];
+            const p = try pathJoin(alloc, dir, name);
+            if (tryReadFile(io, alloc, p)) |bytes| { const tok_sp = try tokenizer_mod.loadSentencePiece(alloc, bytes); return tok_sp; }
+        }
+    }
+    return null;
+}
+
 fn loadTokenizerForDir(io: std.Io, alloc: std.mem.Allocator, dir: []const u8) LoadError!tokenizer_mod.Tokenizer {
     const tj = try pathJoin(alloc, dir, "tokenizer.json");
     if (tryReadFile(io, alloc, tj)) |bytes| {
@@ -124,6 +157,7 @@ fn loadTokenizerForDir(io: std.Io, alloc: std.mem.Allocator, dir: []const u8) Lo
         if (tryReadFile(io, alloc, tc)) |cbytes| try tokenizer_mod.mergeAddedTokens(&tok, cbytes);
         return tok;
     }
+    if (try loadSentencePieceForDir(io, alloc, dir)) |tok| return tok;
     const vj = try pathJoin(alloc, dir, "vocab.json");
     const mt = try pathJoin(alloc, dir, "merges.txt");
     const vb = tryReadFile(io, alloc, vj) orelse return error.MissingTensor;
@@ -166,7 +200,30 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
     }
 
     const cfg_path = try pathJoin(alloc, path, "config.json");
-    const cfg_bytes = tryReadFile(io, alloc, cfg_path) orelse return error.InvalidHeader;
+    const cfg_bytes_opt = tryReadFile(io, alloc, cfg_path);
+    if (cfg_bytes_opt == null) {
+        // Native FunASR SenseVoice directory: config.yaml + model.pt + SentencePiece model.
+        const yaml_path = try pathJoin(alloc, path, "config.yaml");
+        const yaml_bytes = tryReadFile(io, alloc, yaml_path) orelse return error.InvalidHeader;
+        const ncfg = try cfgmod.parseSenseVoiceYaml(alloc, yaml_bytes);
+        const pt_path = try pathJoin(alloc, path, "model.pt");
+        const pt_map = tryMapFile(io, alloc, pt_path) orelse return error.InvalidHeader;
+        try mapped.append(alloc, pt_map);
+        try torchzip.loadTorchZip(alloc, mapped.items[mapped.items.len - 1].bytes, &table);
+        const tok2 = (try loadSentencePieceForDir(io, alloc, path)) orelse return error.MissingTensor;
+        var eng2 = Engine{
+            .io = io,
+            .alloc = alloc,
+            .table = table,
+            .config = ncfg,
+            .tokenizer = tok2,
+            .mapped = try mapped.toOwnedSlice(alloc),
+            .options = options,
+        };
+        try loadModelStructs(&eng2);
+        return eng2;
+    }
+    const cfg_bytes = cfg_bytes_opt.?;
     var cfg = try cfgmod.parseConfig(alloc, cfg_bytes);
     const pp_path = try pathJoin(alloc, path, "preprocessor_config.json");
     if (tryReadFile(io, alloc, pp_path)) |pp| applyPreprocessor(&cfg, pp, alloc);
@@ -356,6 +413,51 @@ fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed:
         applyGgufGenMetas(alloc, parsed, &cfg);
         return cfg;
     }
+    if (std.mem.eql(u8, arch, "sensevoice") or std.mem.eql(u8, arch, "sense_voice") or std.mem.eql(u8, arch, "sensevoice-small")) {
+        var cfg = cfgmod.ModelConfig{ .family = .sensevoice, .frontend = .{} };
+        const ui = struct {
+            fn f(p: *gguf.Parsed, k: []const u8) u32 {
+                const v = ggufInt(p, k) orelse return 0;
+                return if (v < 0) 0 else @intCast(v);
+            }
+        }.f;
+        const f2 = struct {
+            fn f2(p: *gguf.Parsed, zk: []const u8, sk: []const u8) u32 {
+                const a = ui(p, zk);
+                return if (a != 0) a else ui(p, sk);
+            }
+        }.f2;
+        cfg.sensevoice = .{
+            .input_size = if (ggufInt(parsed, "zstt.input_size")) |v| @intCast(v) else if (ggufInt(parsed, "sv.input_size")) |v| @intCast(v) else 560,
+            .output_size = f2(parsed, "zstt.output_size", "sv.output_size"),
+            .attention_heads = f2(parsed, "zstt.attention_heads", "sv.attention_heads"),
+            .linear_units = f2(parsed, "zstt.linear_units", "sv.linear_units"),
+            .num_blocks = f2(parsed, "zstt.num_blocks", "sv.num_blocks"),
+            .tp_blocks = f2(parsed, "zstt.tp_blocks", "sv.tp_blocks"),
+            .kernel_size = if (ggufInt(parsed, "zstt.kernel_size")) |v| @intCast(v) else if (ggufInt(parsed, "sv.kernel_size")) |v| @intCast(v) else 11,
+            .n_mels = if (ggufInt(parsed, "zstt.n_mels")) |v| @intCast(v) else 80,
+            .lfr_m = if (ggufInt(parsed, "zstt.lfr_m")) |v| @intCast(v) else 7,
+            .lfr_n = if (ggufInt(parsed, "zstt.lfr_n")) |v| @intCast(v) else 6,
+            .vocab_size = f2(parsed, "zstt.vocab_size", "sv.vocab_size"),
+            .blank_id = f2(parsed, "zstt.blank_id", "sv.blank_id"),
+            .win_length = if (ggufInt(parsed, "zstt.win_length")) |v| @intCast(v) else 400,
+            .textnorm_query = if (ggufInt(parsed, "zstt.textnorm_query")) |v| @intCast(v) else 15,
+        };
+        if (cfg.sensevoice.linear_units == 0) {
+            if (table.get("encoder.encoders.0.feed_forward.w_1.weight")) |w| {
+                cfg.sensevoice.linear_units = @intCast(w.dim(0));
+            }
+        }
+        if (parsed.getMeta("sv.query_tokens")) |v| {
+            if (v == .array and v.array.ints.len >= 4 and v.array.ints[3] >= 0) {
+                cfg.sensevoice.textnorm_query = @intCast(v.array.ints[3]);
+            }
+        }
+        if (cfg.sensevoice.output_size == 0 or cfg.sensevoice.num_blocks == 0) return error.UnsupportedFormat;
+        cfg.frontend.n_mels = cfg.sensevoice.n_mels;
+        applyGgufGenMetas(alloc, parsed, &cfg);
+        return cfg;
+    }
     return error.UnsupportedFormat;
 }
 
@@ -407,7 +509,19 @@ fn inferWhisperShapes(_: std.mem.Allocator, table: *st.TensorTable) LoadError!cf
 }
 
 fn tokenizerFromGguf(alloc: std.mem.Allocator, parsed: *gguf.Parsed) LoadError!tokenizer_mod.Tokenizer {
-    const toks_meta = parsed.getMeta("tokenizer.ggml.tokens") orelse return error.MissingTensor;
+    const toks_meta = parsed.getMeta("tokenizer.ggml.tokens") orelse {
+        // External GGUFs carry the piece table in `sv.vocab` (SenseVoice)
+        // or `asr.tokenizer.vocab` (NeMo-Speech.cpp Nemotron).
+        if (parsed.getMeta("sv.vocab")) |svv| {
+            if (svv == .array and svv.array.elem_type == 8) {
+                var tok = try tokenizer_mod.fromTokenList(alloc, svv.array.strings, &.{});
+                tok.sentencepiece = true;
+                if (tok.vocab.get("<unk>")) |uid| tok.specials.put("<unk>", uid) catch return error.OutOfMemory;
+                return tok;
+            }
+        }
+        return error.MissingTensor;
+    };
     if (toks_meta != .array) return error.MissingTensor;
     const arr = toks_meta.array;
     if (arr.elem_type != 8) return error.MissingTensor;
@@ -418,6 +532,9 @@ fn tokenizerFromGguf(alloc: std.mem.Allocator, parsed: *gguf.Parsed) LoadError!t
     var tok = try tokenizer_mod.fromTokenList(alloc, arr.strings, merges_strs);
     if (parsed.getMeta("zstt.tokenizer_byte_level")) |v| {
         if (v.asInt()) |x| tok.byte_level = x != 0;
+    }
+    if (parsed.getMeta("zstt.tokenizer_sentencepiece")) |v| {
+        if (v.asInt()) |x| tok.sentencepiece = x != 0;
     }
     return tok;
 }
@@ -450,6 +567,23 @@ fn melParamsFor(self: *Engine) melmod.Params {
             p.n_mels = 128;
             p.drop_last_frame = true;
             p.pad_mode = .reflect_both;
+        },
+        .sensevoice => {
+            p.n_mels = self.config.sensevoice.n_mels;
+            p.n_fft = 512;
+            p.win_length = self.config.sensevoice.win_length;
+            p.window_periodic = false;
+            p.window_hamming = true;
+            p.kaldi_mel = true;
+            p.fmin = 20;
+            p.fmax = 8000;
+            p.preemphasis = 0.97;
+            p.remove_dc_frame = true;
+            p.snip_edges = true;
+            p.input_scale = 32768.0;
+            p.log_kind = .ln_clamp;
+            p.normalize = false;
+            p.pad_mode = .zero;
         },
         .unknown => {},
     }
@@ -509,6 +643,7 @@ fn transcribeInternal(self: *Engine, samples_in: []const f32, sample_rate: u32, 
     const seg_len: ?usize = blk: {
         if (self.config.family == .cohere_asr_v2 and samples.len > 35 * 16000) break :blk 35 * 16000;
         if (self.config.family == .whisper and samples.len > 480000) break :blk 480000;
+        if (self.config.family == .sensevoice and samples.len > 30 * 16000) break :blk 30 * 16000;
         break :blk null;
     };
     if (seg_len) |sl| {
@@ -660,6 +795,12 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
             const text = try transcribeQwen(self, alloc, m, mel, lang, params);
             return try trimText(result_alloc, text);
         },
+        .sensevoice => {
+            const m = &(self.sensevoice_model orelse return error.UnsupportedFormat);
+            ids = try sensevoice.transcribe(m, alloc, mel, lang, params.threads);
+            const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
+            return try trimText(result_alloc, text);
+        },
         .unknown => return error.UnsupportedFormat,
     }
 }
@@ -802,6 +943,16 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
     }
     const cfg_path = try pathJoin(alloc, path, "config.json");
     const cfg_bytes = tryReadFile(io, alloc, cfg_path) orelse {
+        const yaml_path = try pathJoin(alloc, path, "config.yaml");
+        if (tryReadFile(io, alloc, yaml_path)) |yb| {
+            const ycfg = try cfgmod.parseSenseVoiceYaml(alloc, yb);
+            try out.print("family: {s}\n", .{@tagName(ycfg.family)});
+            try out.print("input={d} output={d} blocks={d} tp_blocks={d} heads={d} linear={d} vocab={d}\n", .{
+                ycfg.sensevoice.input_size, ycfg.sensevoice.output_size, ycfg.sensevoice.num_blocks, ycfg.sensevoice.tp_blocks, ycfg.sensevoice.attention_heads, ycfg.sensevoice.linear_units, ycfg.sensevoice.vocab_size,
+            });
+            try out.print("kernels: {s}\n", .{dispatch.selectedName()});
+            return;
+        }
         try out.writeAll("error: config.json not found\n");
         return;
     };
@@ -817,6 +968,9 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
         }),
         .qwen3_asr => try out.print("audio_d={d} audio_layers={d} text_layers={d} hidden={d} vocab={d}\n", .{
             cfg.qwen.audio_d_model, cfg.qwen.audio_layers, cfg.qwen.text_layers, cfg.qwen.hidden_size, cfg.qwen.vocab_size,
+        }),
+        .sensevoice => try out.print("input={d} output={d} blocks={d} tp_blocks={d} heads={d} linear={d} vocab={d}\n", .{
+            cfg.sensevoice.input_size, cfg.sensevoice.output_size, cfg.sensevoice.num_blocks, cfg.sensevoice.tp_blocks, cfg.sensevoice.attention_heads, cfg.sensevoice.linear_units, cfg.sensevoice.vocab_size,
         }),
         .unknown => {},
     }
@@ -845,8 +999,15 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     defer arena.deinit();
     const aalloc = arena.allocator();
     const cfg_path = try pathJoin(aalloc, in_dir, "config.json");
-    const cfg_bytes = tryReadFile(io, aalloc, cfg_path) orelse return error.InvalidHeader;
-    var cfg = try cfgmod.parseConfig(aalloc, cfg_bytes);
+    var cfg_bytes = tryReadFile(io, aalloc, cfg_path);
+    var native_sensevoice = false;
+    if (cfg_bytes == null) {
+        const yaml_path = try pathJoin(aalloc, in_dir, "config.yaml");
+        const yb = tryReadFile(io, aalloc, yaml_path) orelse return error.InvalidHeader;
+        cfg_bytes = yb;
+        native_sensevoice = true;
+    }
+    var cfg = if (native_sensevoice) try cfgmod.parseSenseVoiceYaml(aalloc, cfg_bytes.?) else try cfgmod.parseConfig(aalloc, cfg_bytes.?);
     const gen_path = try pathJoin(aalloc, in_dir, "generation_config.json");
     if (tryReadFile(io, aalloc, gen_path)) |gb| {
         if (cfgmod.parseGenerationLists(aalloc, gb)) |gl| {
@@ -863,7 +1024,19 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         for (mapped.items) |*mm| mm.deinit(aalloc);
         mapped.deinit(aalloc);
     }
-    try loadDirWeights(io, aalloc, in_dir, &table, &mapped);
+    if (native_sensevoice) {
+        const pt_path = try pathJoin(aalloc, in_dir, "model.pt");
+        const pt_map = tryMapFile(io, aalloc, pt_path) orelse return error.InvalidHeader;
+        try mapped.append(aalloc, pt_map);
+        try torchzip.loadTorchZip(aalloc, mapped.items[mapped.items.len - 1].bytes, &table);
+        if (cfg.sensevoice.vocab_size == 0) {
+            if (try loadSentencePieceForDir(io, aalloc, in_dir)) |tok0| {
+                cfg.sensevoice.vocab_size = @intCast(tok0.vocabSize());
+            }
+        }
+    } else {
+        try loadDirWeights(io, aalloc, in_dir, &table, &mapped);
+    }
     var entries: std.ArrayList(gguf.WriteEntry) = .empty;
     defer entries.deinit(aalloc);
     var it = table.map.iterator();
@@ -878,6 +1051,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         .whisper => "whisper",
         .cohere_asr_v2 => "cohere_asr_v2",
         .qwen3_asr => "qwen3_asr",
+        .sensevoice => "sensevoice",
         .unknown => return error.UnsupportedFormat,
     };
     var metas: std.ArrayList(gguf.MetaKV) = .empty;
@@ -930,6 +1104,22 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try appendFloatStr(aalloc, &str_metas, "zstt.rope_theta", cfg.qwen.rope_theta);
         try appendFloatStr(aalloc, &str_metas, "zstt.rms_eps", cfg.qwen.rms_eps);
     }
+    if (cfg.family == .sensevoice) {
+        try metas.append(aalloc, .{ .k = "zstt.input_size", .v = cfg.sensevoice.input_size });
+        try metas.append(aalloc, .{ .k = "zstt.output_size", .v = cfg.sensevoice.output_size });
+        try metas.append(aalloc, .{ .k = "zstt.attention_heads", .v = cfg.sensevoice.attention_heads });
+        try metas.append(aalloc, .{ .k = "zstt.linear_units", .v = cfg.sensevoice.linear_units });
+        try metas.append(aalloc, .{ .k = "zstt.num_blocks", .v = cfg.sensevoice.num_blocks });
+        try metas.append(aalloc, .{ .k = "zstt.tp_blocks", .v = cfg.sensevoice.tp_blocks });
+        try metas.append(aalloc, .{ .k = "zstt.kernel_size", .v = cfg.sensevoice.kernel_size });
+        try metas.append(aalloc, .{ .k = "zstt.n_mels", .v = cfg.sensevoice.n_mels });
+        try metas.append(aalloc, .{ .k = "zstt.lfr_m", .v = cfg.sensevoice.lfr_m });
+        try metas.append(aalloc, .{ .k = "zstt.lfr_n", .v = cfg.sensevoice.lfr_n });
+        try metas.append(aalloc, .{ .k = "zstt.vocab_size", .v = cfg.sensevoice.vocab_size });
+        try metas.append(aalloc, .{ .k = "zstt.blank_id", .v = cfg.sensevoice.blank_id });
+        try metas.append(aalloc, .{ .k = "zstt.win_length", .v = cfg.sensevoice.win_length });
+        try metas.append(aalloc, .{ .k = "zstt.textnorm_query", .v = cfg.sensevoice.textnorm_query });
+    }
     try metas.append(aalloc, .{ .k = "zstt.no_repeat_ngram", .v = cfg.no_repeat_ngram });
     try metas.append(aalloc, .{ .k = "zstt.max_new_tokens", .v = cfg.max_new_tokens });
     try appendIdListStr(aalloc, &str_metas, "zstt.eos_ids", cfg.eos_ids);
@@ -939,6 +1129,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     defer str_arrays.deinit(aalloc);
     if (loadTokenizerForDir(io, aalloc, in_dir) catch null) |tok| {
         try metas.append(aalloc, .{ .k = "zstt.tokenizer_byte_level", .v = if (tok.byte_level) 1 else 0 });
+        try metas.append(aalloc, .{ .k = "zstt.tokenizer_sentencepiece", .v = if (tok.sentencepiece) 1 else 0 });
         var tok_mut = tok;
         const tokens = try aalloc.alloc([]const u8, tok_mut.tokens_by_id.len);
         for (tok_mut.tokens_by_id, 0..) |t, idx| tokens[idx] = t orelse "";
