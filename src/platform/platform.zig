@@ -1,5 +1,3 @@
-//! 平台文件映射：POSIX mmap / Windows CreateFileMapping+MapViewOfFile /
-//! WASI 读入缓冲 / freestanding 不支持（走外部传入内存 API）。
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -27,7 +25,6 @@ pub const Mapped = struct {
     }
 };
 
-// freestanding/wasi 上 std.posix 不可用（无 errno 等），错误集不引用其类型。
 const MMapErrSet = if (builtin.cpu.arch == .wasm32) error{} else std.posix.MMapError;
 pub const MapError = error{
     FileNotFound,
@@ -81,7 +78,6 @@ pub fn readFileAlloc(io: std.Io, alloc: std.mem.Allocator, path: []const u8) Map
     return alloc.dupe(u8, m.bytes) catch return error.OutOfMemory;
 }
 
-// Windows extern（std 未提供这些绑定，平台层自备声明；仅 Windows 目标引用）。
 extern "kernel32" fn CreateFileMappingW(
     h_file: std.os.windows.HANDLE,
     lp_attributes: ?*anyopaque,

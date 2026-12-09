@@ -1,5 +1,3 @@
-//! WAV 解析（RIFF/PCM/Float）、混单声道、线性重采样到 16 kHz。
-//! 重采样为线性内插（文档明示口径），前端 FFT/Mel 与 parity 脚本同口径验证。
 const std = @import("std");
 
 pub const WavError = error{
@@ -10,7 +8,7 @@ pub const WavError = error{
 };
 
 pub const Decoded = struct {
-    samples: []const f32, // 16 kHz 单声道
+    samples: []const f32,
     sample_rate_in: u32,
 };
 
@@ -50,7 +48,6 @@ pub fn decodeWav(alloc: std.mem.Allocator, bytes: []const u8) WavError!Decoded {
             data_start = body_start;
             data_len = size;
         }
-        // 子块按偶数对齐
         pos = body_start + size + (size & 1);
     }
     if (!fmt_ok or data_len == 0) return error.InvalidWav;
@@ -99,7 +96,6 @@ pub fn decodeWav(alloc: std.mem.Allocator, bytes: []const u8) WavError!Decoded {
     return .{ .samples = resampled, .sample_rate_in = sample_rate };
 }
 
-/// 线性重采样（src_rate → dst_rate）。口径在 DESIGN 与 parity 脚本中一致。
 pub fn resampleLinear(alloc: std.mem.Allocator, in: []const f32, src_rate: u32, dst_rate: u32) error{OutOfMemory}![]f32 {
     if (src_rate == dst_rate) {
         const out = try alloc.alloc(f32, in.len);
@@ -124,7 +120,6 @@ pub fn resampleLinear(alloc: std.mem.Allocator, in: []const f32, src_rate: u32, 
     return out;
 }
 
-/// 写 16 kHz 单声道 PCM16 WAV（测试/工具用）。
 pub fn encodeWav16(alloc: std.mem.Allocator, samples: []const f32) error{OutOfMemory}![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);

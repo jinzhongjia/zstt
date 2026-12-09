@@ -1,5 +1,3 @@
-//! safetensors 标准格式解析（单文件 + 多分片索引），零拷贝视图指向映射数据区。
-//! 畸形输入全校验：头长上限、偏移边界、乘积溢出、dtype、shape。
 const std = @import("std");
 const json = @import("json.zig");
 const dt = @import("dtype.zig");
@@ -17,7 +15,6 @@ pub const TensorTable = struct {
     pub fn init(alloc: std.mem.Allocator) TensorTable {
         return .{ .alloc = alloc, .map = std.StringHashMap(dt.TensorView).init(alloc) };
     }
-    /// 释放表与键副本；键必须由 self.alloc 分配（load 函数已复制键）。
     pub fn deinit(self: *TensorTable) void {
         var it = self.map.keyIterator();
         while (it.next()) |k| self.alloc.free(k.*);
@@ -32,8 +29,6 @@ pub const TensorTable = struct {
     pub fn getRequired(self: TensorTable, name: []const u8) LoadError!dt.TensorView {
         return self.map.get(name) orelse return error.MissingTensor;
     }
-    /// 后缀查找（实体键为完整路径时定位 "...<suffix>"），找不到返回 null。
-    /// 仅加载期使用：键数通常 < 2000，线性扫描成本可接受，且结果在模型结构中缓存。
     pub fn getBySuffix(self: TensorTable, suffix: []const u8) ?dt.TensorView {
         var it = self.map.keyIterator();
         while (it.next()) |k| {
@@ -53,7 +48,6 @@ pub const TensorTable = struct {
     }
 };
 
-/// 解析单个 safetensors 文件的字节到表（视图指向 file_bytes 数据区）。
 pub fn loadSafetensorsFile(alloc: std.mem.Allocator, file_bytes: []const u8, table: *TensorTable) LoadError!void {
     if (file_bytes.len < 8) return error.Truncated;
     const header_len64 = dt.readU64(file_bytes[0..8]);
@@ -93,7 +87,6 @@ pub fn loadSafetensorsFile(alloc: std.mem.Allocator, file_bytes: []const u8, tab
         const start: usize = @intCast(start_i);
         const end: usize = @intCast(end_i);
         if (data_base +| end > file_bytes.len) return error.OffsetOutOfBounds;
-        // 非浮点缓冲张量（如 BatchNorm num_batches_tracked 的 I64）推理不需要，校验边界后跳过。
         if (dtype == .unknown) continue;
         var view = dt.TensorView{
             .bytes = file_bytes[data_base + start .. data_base + end],
@@ -102,13 +95,11 @@ pub fn loadSafetensorsFile(alloc: std.mem.Allocator, file_bytes: []const u8, tab
             .ndim = @intCast(shape_val.array.len),
         };
         view.validate() catch |e| return e;
-        // 名称复制进表（键属于映射内存可能随文件关闭失效，统一复制到 Arena）。
         const name_copy = alloc.dupe(u8, field.key) catch return error.OutOfMemory;
         table.put(name_copy, view) catch return error.OutOfMemory;
     }
 }
 
-/// 解析 model.safetensors.index.json 的 weight_map（名称 → 分片文件名）。
 pub fn parseIndexWeightMap(alloc: std.mem.Allocator, index_bytes: []const u8) LoadError!std.StringHashMap([]const u8) {
     const root = json.parse(alloc, index_bytes) catch |e| switch (e) {
         error.InvalidJson => return error.InvalidHeader,
@@ -128,7 +119,6 @@ pub fn parseIndexWeightMap(alloc: std.mem.Allocator, index_bytes: []const u8) Lo
     return map;
 }
 
-/// 写出单张量 safetensors 文件字节（测试/玩具权重工具用）。
 pub fn writeSafetensorsForTest(alloc: std.mem.Allocator, entries: []const TestEntry) LoadError![]u8 {
     var header: std.Io.Writer.Allocating = .init(alloc);
     defer header.deinit();
@@ -183,16 +173,13 @@ test "safetensors roundtrip and rejects" {
     const w = table.getRequired("w") catch unreachable;
     try std.testing.expectEqual(@as(usize, 6), try w.numel());
     try std.testing.expectEqual(@as(f32, 5), w.valueAtF32(4));
-    // 畸形：截断
     var t2 = TensorTable.init(aa);
     defer t2.deinit();
     try std.testing.expectError(error.Truncated, loadSafetensorsFile(aa, bytes[0..10], &t2));
-    // 畸形：头长上限
     var bad = try a.dupe(u8, bytes);
     defer a.free(bad);
     std.mem.writeInt(u64, bad[0..8], max_header_bytes + 1, .little);
     try std.testing.expectError(error.InvalidHeader, loadSafetensorsFile(aa, bad, &t2));
-    // 畸形：偏移越界（把数据全截掉一半）
     var t3 = TensorTable.init(aa);
     defer t3.deinit();
     try std.testing.expectError(error.OffsetOutOfBounds, loadSafetensorsFile(aa, bytes[0 .. bytes.len - 2], &t3));

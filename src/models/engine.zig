@@ -1,4 +1,3 @@
-//! 统一引擎：HF 目录 / GGUF 加载、前端调度、三家族转写、C ABI、量化与检查。
 const std = @import("std");
 const builtin = @import("builtin");
 const dt = @import("../loader/dtype.zig");
@@ -21,10 +20,10 @@ pub const LoadError = dt.LoadError;
 
 pub const Options = struct {
     threads: u32 = 0,
-    max_new_tokens: i32 = 0, // ≤0 用模型默认
+    max_new_tokens: i32 = 0,
     repetition_penalty: f32 = 1.0,
     debug_dump: bool = false,
-    trim_padding: bool = true, // Whisper: 只编码实际帧（与 sherpa-onnx 同策略）；false = HF 补齐 3000 帧
+    trim_padding: bool = true,
     use_gpu: bool = true,
 };
 
@@ -83,7 +82,6 @@ fn loadModelStructs(eng: *Engine) LoadError!void {
         .qwen3_asr => eng.qwen_model = try qwen.load(eng.alloc, eng.table, eng.config.qwen),
         .unknown => return error.UnsupportedFormat,
     }
-    // EOS：generation_config 已并入 cfg.eos_ids（engine 加载层）；缺失则补 endoftext。
     if (eng.config.eos_ids.len == 0) {
         if (eng.tokenizer.findSpecialOpt("<|endoftext|>")) |eid| {
             const one = eng.alloc.alloc(u32, 1) catch return error.OutOfMemory;
@@ -195,7 +193,6 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
     return eng;
 }
 
-/// 内存路径（WASM/测试）：单文件 safetensors + config + tokenizer.json。
 pub fn loadFromMemory(alloc: std.mem.Allocator, config_bytes: []const u8, weights_bytes: []const u8, tokenizer_bytes: []const u8, options: Options) LoadError!Engine {
     vulkan.setEnabled(options.use_gpu);
     var table = st.TensorTable.init(alloc);
@@ -219,7 +216,6 @@ pub fn loadFromMemory(alloc: std.mem.Allocator, config_bytes: []const u8, weight
 fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed: *gguf.Parsed) LoadError!cfgmod.ModelConfig {
     const arch = (parsed.getMeta("general.architecture") orelse return error.UnsupportedFormat).asString() orelse return error.UnsupportedFormat;
     if (!std.mem.eql(u8, arch, "whisper")) return error.UnsupportedFormat;
-    // 优先我们 quantize 写出的 zstt.* 元数据；否则由 HF 名张量形状回推。
     var cfg = cfgmod.ModelConfig{ .family = .whisper, .frontend = .{} };
     const getI = struct {
         fn f(p: *gguf.Parsed, k: []const u8) ?i64 {
@@ -238,7 +234,6 @@ fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed:
             .vocab_size = @intCast(getI(parsed, "zstt.vocab_size") orelse 0),
         };
         if (cfg.whisper.encoder_heads == 0 or cfg.whisper.decoder_heads == 0 or cfg.whisper.vocab_size == 0) {
-            // 元数据不完整时回推
             return inferWhisperShapes(alloc, table);
         }
         cfg.frontend.n_mels = cfg.whisper.n_mels;
@@ -254,7 +249,6 @@ fn inferWhisperShapes(_: std.mem.Allocator, table: *st.TensorTable) LoadError!cf
     const vocab: u32 = @intCast(embed.dim(0));
     const enc_pos = table.get("model.encoder.embed_positions.weight");
     const n_mels: u32 = if (table.get("model.encoder.conv1.weight")) |v| @intCast(v.dim(1)) else 80;
-    // 层数：数 layers.N 的最大 N+1（键扫描）
     const countLayers = struct {
         fn f(t: st.TensorTable, marker: []const u8) u32 {
             var maxn: u32 = 0;
@@ -279,8 +273,6 @@ fn inferWhisperShapes(_: std.mem.Allocator, table: *st.TensorTable) LoadError!cf
     }.f;
     const enc_layers = countLayers(table.*, "model.encoder.layers.");
     const dec_layers = countLayers(table.*, "model.decoder.layers.");
-    // 头数由 encoder 首层 q_proj 形状 + d_model 不能唯一确定；用 config 习惯值需在 quantize 元数据补充。
-    // 无元数据时默认按 d_model/64（tiny/base 惯例）并在返回配置中标记——调用方应优先走 zstt.* 路径。
     const heads: u32 = @max(1, d / 64);
     var cfg = cfgmod.ModelConfig{ .family = .whisper, .frontend = .{} };
     cfg.whisper = .{
@@ -322,7 +314,6 @@ fn melParamsFor(self: *Engine) melmod.Params {
             p.pad_mode = .reflect_start;
         },
         .cohere_asr_v2 => {
-            // Kaldi 风格：512 FFT / 400 窗（对称）/ 预加重 0.97 / ln(mel+2^-24)，无归一化。
             p.n_mels = self.config.cohere.n_mels;
             p.pad_mode = .zero;
             p.n_fft = 512;
@@ -392,7 +383,6 @@ fn transcribeInternal(self: *Engine, samples_in: []const f32, sample_rate: u32, 
     if (srate != 16000) {
         samples = try wav.resampleLinear(alloc, samples, 16000, srate);
     }
-    // Cohere 长音频按低能量点分段（>35s）
     if (self.config.family == .cohere_asr_v2 and samples.len > 35 * 16000) {
         const ranges = try splitSegments(alloc, samples, 35 * 16000);
         var out: std.ArrayList(u8) = .empty;
@@ -412,12 +402,10 @@ const Range = struct { start: usize, end: usize };
 fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize) ![]Range {
     var ranges: std.ArrayList(Range) = .empty;
     defer ranges.deinit(alloc);
-    // errdefer 上方声明在 deinit 前；改为先收集后返回。
     var start: usize = 0;
     while (start < samples.len) {
         var end = @min(start + max_len, samples.len);
         if (end < samples.len) {
-            // 与处理器一致：在 [end-5s, end] 内找最低 RMS 的 100ms 窗口起点。
             const search_start = @max(start + 1, end -| 5 * 16000);
             var best = end;
             var best_rms: f32 = std.math.inf(f32);
@@ -455,7 +443,6 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
             const m = &(self.cohere_model orelse return error.UnsupportedFormat);
             ids = try cohere.transcribe(m, alloc, mel, &self.tokenizer, lang, params);
             const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
-            // SentencePiece 风格空格标记 ▁(U+2581) → 空格，并去掉开头的空格（Strip start=1）。
             var cleaned: std.ArrayList(u8) = .empty;
             defer cleaned.deinit(alloc);
             var i: usize = 0;
@@ -511,7 +498,6 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
     const hidden: usize = self.config.qwen.hidden_size;
     if (enc.data.len != enc.len * hidden) return error.DimensionMismatch;
     const pad_id = try qwen.audioPadId(tok);
-    // prompt 组装（特殊 token 按名查找；文本段走 encode）
     var seq: std.ArrayList(u32) = .empty;
     errdefer seq.deinit(alloc);
     const pushText = struct {
@@ -526,8 +512,6 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
             if (t.findSpecialOpt(name)) |id| try list.append(a, id);
         }
     }.f;
-    // HF chat_template 精确拼装（无 system 文本）：
-    // <|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|><|audio_pad|>×N<|audio_end|><|im_end|>\n<|im_start|>assistant\n
     try pushSpecial(&seq, tok, alloc, "<|im_start|>");
     try pushText(&seq, tok, alloc, "system\n");
     try pushSpecial(&seq, tok, alloc, "<|im_end|>");
@@ -542,7 +526,6 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
     try pushText(&seq, tok, alloc, "\n");
     try pushSpecial(&seq, tok, alloc, "<|im_start|>");
     try pushText(&seq, tok, alloc, "assistant\n");
-    // 强制语种时 prefill "language <NAME><asr_text>"；auto 时模型自行输出该前缀。
     if (!std.mem.eql(u8, lang, "auto") and lang.len > 0) {
         var lang_buf: [256]u8 = undefined;
         const prefill = std.fmt.bufPrint(&lang_buf, "language {s}", .{qwenLangName(lang)}) catch return error.InvalidConfig;
@@ -553,13 +536,11 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
             try pushText(&seq, tok, alloc, "<asr_text>");
         }
     }
-    // AuT 输出个数须与 pad 占位数一致（构造时即按 enc.len 填充）
     const max_pos: usize = @max(4096, seq.items.len + params.max_new_tokens + 16);
     var stt = try qwen.newState(alloc, self.config.qwen, max_pos);
     const vocab: usize = if (self.config.qwen.vocab_size != 0) self.config.qwen.vocab_size else m.embed.dim(0);
     const logits = try alloc.alloc(f32, vocab);
     var audio_idx: usize = 0;
-    // prefill
     for (seq.items) |tid| {
         var xbuf: [2048]f32 = undefined;
         const xvec: []const f32 = if (tid == pad_id and audio_idx < enc.len) blk: {
@@ -592,7 +573,6 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
         try qwen.llmStep(m, alloc, &stt, xbuf[0..hidden], logits, params.threads);
     }
     const full = try tok.decode(out_ids.items);
-    // 按 <asr_text> 切分提取
     if (std.mem.indexOf(u8, full, "<asr_text>")) |idx| {
         var after = full[idx + "<asr_text>".len ..];
         if (std.mem.indexOf(u8, after, "<|im_end|>")) |eidx| after = after[0..eidx];
@@ -607,7 +587,6 @@ fn transcribeFree(self: *Engine, samples: []const f32, rate: u32, lang: []const 
     return transcribe(self, samples, rate, lang);
 }
 
-/// 检查：打印家族与关键配置（不加载模型权重结构、不构造推理工作区）。
 pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: *std.Io.Writer) !void {
     if (std.mem.endsWith(u8, path, ".gguf")) {
         const bytes = try platform.readFileAlloc(io, alloc, path);
@@ -648,7 +627,6 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
     try out.print("kernels: {s}\n", .{dispatch.selectedName()});
 }
 
-/// safetensors 目录 → 标准 GGUF（纯 Zig quantize；F32→Q8_0 可选行块）。
 pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_path: []const u8, quantize_q8: bool) LoadError!void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -690,7 +668,6 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.n_mels", .v = cfg.whisper.n_mels });
         try metas.append(aalloc, .{ .k = "zstt.vocab_size", .v = cfg.whisper.vocab_size });
     }
-    // 分词器一并写入 GGUF 元数据，使单个 .gguf 文件可独立转写。
     var str_arrays: std.ArrayList(gguf.MetaStrArray) = .empty;
     defer str_arrays.deinit(aalloc);
     if (loadTokenizerForDir(io, aalloc, in_dir) catch null) |tok| {
@@ -718,7 +695,6 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     fw.interface.flush() catch return error.InvalidHeader;
 }
 
-// ---------- C ABI ----------
 
 pub const ERR_OK: i32 = 0;
 fn errCode(e: anyerror) i32 {
@@ -750,7 +726,6 @@ fn cIo() std.Io {
 }
 
 pub fn cCreate(model_path: [*:0]const u8, options: ?*const COptions, out_engine: *?*CEngine) i32 {
-    // freestanding（浏览器 WASM）没有文件系统：走 zstt_engine_create_from_memory。
     if (comptime builtin.os.tag == .freestanding) return 3;
     const path = std.mem.span(model_path);
     var arena_ptr = std.heap.page_allocator.create(std.heap.ArenaAllocator) catch return ERR_OK + 6;
@@ -773,7 +748,6 @@ pub fn cCreate(model_path: [*:0]const u8, options: ?*const COptions, out_engine:
         return 6;
     };
     ptr.* = eng;
-    // 记录 arena 所有权于 last_text 之外的字段：复用 mapped 尾标记——改为在独立全局表登记。
     registerOwned(ptr, arena_ptr);
     _ = &eng;
     out_engine.* = ptr;
@@ -805,13 +779,11 @@ fn registerOwned(ptr: *Engine, arena_ptr: *std.heap.ArenaAllocator) void {
 
 pub fn cDestroy(eng: ?*CEngine) void {
     const e = eng orelse return;
-    // last_text 所有权已转移给调用方（见 cTranscribePcm），此处不释放，避免双重释放。
     lockOwned();
     defer unlockOwned();
     if (owned_map_init) {
         if (owned_map.get(@intFromPtr(e))) |arena_ptr| {
             _ = owned_map.remove(@intFromPtr(e));
-            // 先释放 mapped（其 bytes 归 arena/mmap，deinit 需要 alloc）。
             for (e.mapped) |*m| m.deinit(std.heap.page_allocator);
             e.table.map.deinit();
             arena_ptr.deinit();
@@ -827,7 +799,6 @@ pub fn cTranscribePcm(eng: ?*CEngine, samples: [*]const f32, sample_count: usize
     const e = eng orelse return 1;
     const slice = samples[0..sample_count];
     const text = transcribe(e, slice, sample_rate, "auto") catch |err| return errCode(err);
-    // 所有权转移给调用方：引擎不保留/不释放该缓冲，调用方以 zstt_free_text 释放恰一次。
     const sbuf = std.heap.page_allocator.allocSentinel(u8, text.len, 0) catch return 6;
     @memcpy(sbuf[0..text.len], text);
     e.last_text = sbuf[0 .. text.len + 1];
@@ -838,7 +809,6 @@ pub fn cTranscribePcm(eng: ?*CEngine, samples: [*]const f32, sample_count: usize
 pub fn cFreeText(text: ?[*:0]u8) void {
     const t = text orelse return;
     const span = std.mem.span(t);
-    // 仅释放由 cTranscribePcm 分配的缓冲（长度 = span.len+1）；重复释放由调用方契约保证不发生。
     std.heap.page_allocator.free(@constCast(t[0 .. span.len + 1]));
 }
 
@@ -850,7 +820,6 @@ export fn zstt_free(ptr_: [*]u8, n: usize) void {
     std.heap.page_allocator.free(ptr_[0..n]);
 }
 
-/// WASM 内存路径：单文件 safetensors + config.json + tokenizer.json 的字节已写入 wasm 内存。
 export fn zstt_engine_create_from_memory(
     cfg_ptr: [*]const u8,
     cfg_len: usize,
@@ -875,7 +844,6 @@ export fn zstt_engine_create_from_memory(
     return 0;
 }
 
-/// Zig 侧包装（测试/嵌入式代码用；export fn 本身不可跨模块引用）。
 pub fn cCreateFromMemory(
     cfg_ptr: [*]const u8,
     cfg_len: usize,

@@ -1,4 +1,3 @@
-//! zstt CLI：transcribe（默认）/ inspect / quantize / mel-dump / serve / version / help
 const std = @import("std");
 const zstt = @import("zstt");
 
@@ -33,22 +32,21 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "serve")) {
         try cmdServe(io, gpa, out, args[2..]);
     } else {
-        // 默认：第一个参数当作 wav 路径（无子命令快速路径）
         try transcribeFile(io, gpa, out, cmd, args[2..]);
     }
 }
 
 fn printHelp(out: *std.Io.Writer) !void {
     try out.writeAll(
-        \\zstt — 纯 Zig 离线语音转文字（Whisper / Cohere Transcribe 2.0 / Qwen3-ASR）
+        \\zstt - pure-Zig offline speech-to-text (Whisper / Cohere Transcribe 2.0 / Qwen3-ASR)
         \\
-        \\用法:
-        \\  zstt transcribe --model <HF目录|.gguf> --audio <wav> [--lang auto|xx] [--threads N] [--max-tokens N]
-        \\  zstt <wav> --model <目录>            同上（省略子命令）
-        \\  zstt inspect --model <HF目录|.gguf>  打印模型家族与配置摘要（不分配推理工作区）
-        \\  zstt quantize --model <HF目录> --out <out.gguf>
+        \\Usage:
+        \\  zstt transcribe --model <HF-dir|.gguf> --audio <wav> [--lang auto|xx] [--threads N] [--max-tokens N]
+        \\  zstt <wav> --model <dir>            same (subcommand optional)
+        \\  zstt inspect --model <HF-dir|.gguf>
+        \\  zstt quantize --model <HF-dir> --out <out.gguf>
         \\  zstt mel-dump --audio <wav> [--n-mels 80|128] [--expect-frames 3000]
-        \\  zstt serve --model <目录>            从 stdin 逐行读 wav 路径并转写到 stdout
+        \\  zstt serve --model <dir>            read wav paths from stdin, one per line
         \\  zstt version
         \\
     );
@@ -130,7 +128,7 @@ fn readWholeFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
 fn transcribeFile(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, wav_path: []const u8, rest: []const [:0]const u8) !void {
     const opts = try parseOpts(gpa, rest);
     const model_path = opts.model orelse {
-        try out.writeAll("error: missing --model <HF目录|.gguf>\n");
+        try out.writeAll("error: missing --model <HF-dir|.gguf>\n");
         std.process.exit(2);
     };
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -165,7 +163,7 @@ fn cmdTranscribe(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: 
 fn cmdInspect(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
     const opts = try parseOpts(gpa, args);
     const model_path = opts.model orelse (if (opts.positional.items.len > 0) opts.positional.items[0] else null) orelse {
-        try out.writeAll("error: missing --model <HF目录|.gguf>\n");
+        try out.writeAll("error: missing --model <HF-dir|.gguf>\n");
         std.process.exit(2);
     };
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -176,7 +174,7 @@ fn cmdInspect(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
 fn cmdQuantize(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
     const opts = try parseOpts(gpa, args);
     const model_path = opts.model orelse (if (opts.positional.items.len > 0) opts.positional.items[0] else null) orelse {
-        try out.writeAll("error: missing --model <HF目录>\n");
+        try out.writeAll("error: missing --model <HF-dir>\n");
         std.process.exit(2);
     };
     const out_path = opts.out_path orelse {
@@ -243,7 +241,7 @@ fn cmdMelDump(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
 fn cmdServe(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
     const opts = try parseOpts(gpa, args);
     const model_path = opts.model orelse {
-        try out.writeAll("error: missing --model <HF目录|.gguf>\n");
+        try out.writeAll("error: missing --model <HF-dir|.gguf>\n");
         std.process.exit(2);
     };
     var arena = std.heap.ArenaAllocator.init(gpa);

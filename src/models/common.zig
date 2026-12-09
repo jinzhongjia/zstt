@@ -1,4 +1,3 @@
-//! 模型层公共基元：权重解析、线性层、注意力、解码参数。
 const std = @import("std");
 const dt = @import("../loader/dtype.zig");
 const st = @import("../loader/safetensors.zig");
@@ -18,7 +17,6 @@ pub const DecodeParams = struct {
     io: ?std.Io = null,
 };
 
-/// 按 suppress_tokens / begin_suppress_tokens（首 token）压制 logits。
 pub fn applySuppress(logits: []f32, params: DecodeParams, first_step: bool) void {
     for (params.suppress_ids) |s| {
         if (s < logits.len) logits[s] = -std.math.inf(f32);
@@ -34,7 +32,6 @@ pub fn getOpt(table: st.TensorTable, name: []const u8) ?dt.TensorView {
     return table.get(name);
 }
 
-/// 按名取张量并展开为 f32（小张量：norm/bias/conv 权重）。
 pub fn loadF32(table: st.TensorTable, alloc: std.mem.Allocator, name: []const u8) LoadError![]f32 {
     const v = table.get(name) orelse return error.MissingTensor;
     return v.materializeF32(alloc) catch |e| switch (e) {
@@ -53,7 +50,6 @@ pub fn loadViewOpt(table: st.TensorTable, name: []const u8) ?dt.TensorView {
     return table.get(name);
 }
 
-/// 线性层：out = W·x + bias（W 以视图直读源 dtype；bias 非 f32 时用 alloc 展开，调用方以 Arena 托管）。
 pub fn linear(alloc: std.mem.Allocator, table: st.TensorTable, w_name: []const u8, b_name: ?[]const u8, x: []const f32, out: []f32, threads: u32) LoadError!void {
     const w = try loadView(table, w_name);
     var bias: ?[]const f32 = null;
@@ -63,13 +59,10 @@ pub fn linear(alloc: std.mem.Allocator, table: st.TensorTable, w_name: []const u
     dispatch.matVec(w, x, bias, out, threads);
 }
 
-/// 带预展开 bias 的线性层（模型层热路径使用）。
 pub fn linearCached(w: dt.TensorView, bias: ?[]const f32, x: []const f32, out: []f32, threads: u32) void {
     dispatch.matVec(w, x, bias, out, threads);
 }
 
-/// 多头注意力（连续布局 [T][d]）。causal 时绝对位置 q_offset+t 的 query 看 key ≤ q_offset+t。
-/// 解码单步时 q 长度为 1、q_offset = 当前绝对位置 pos，tk = pos+1（全部已缓存位置可见）。
 pub fn attention(
     out: []f32,
     q: []const f32,
@@ -104,7 +97,6 @@ pub fn attention(
     }
 }
 
-/// 调试打印（freestanding 下 std.debug.print 会拉入 Io.Threaded 导致链接失败，故空操作）。
 pub fn dbgPrint(comptime fmt: []const u8, args: anytype) void {
     if (comptime @import("builtin").os.tag == .freestanding) return;
     std.debug.print(fmt, args);
@@ -146,9 +138,6 @@ fn attnParRow(ctx: *AttnParCtx, t: usize) void {
     }
 }
 
-/// 并行版多头注意力（按 query 行切分；每行固定顺序规约，与线程数无关）。
-/// scores_all 长度须 ≥ want*tk，want 必须与 pool.parRows 在相同 threads 参数下的
-/// 实际 worker 数一致（threads=0 时两者同走 cpuCount），槽位按 row/chunk 映射。
 pub fn attentionPar(
     out: []f32,
     q: []const f32,
@@ -175,7 +164,6 @@ pub fn attentionPar(
     @import("../kernels/pool.zig").parRows(AttnParCtx, &ctx, tq, threads, attnParRow);
 }
 
-/// 贪心 argmax（含 repetition penalty，logit>0 除以罚、≤0 乘以罚，与 HF 语义一致）。
 pub fn argmaxPenalty(logits: []const f32, history: []const u32, penalty: f32) u32 {
     var best: u32 = 0;
     var best_v: f32 = -std.math.inf(f32);
@@ -197,7 +185,6 @@ pub fn argmaxPenalty(logits: []const f32, history: []const u32, penalty: f32) u3
     return best;
 }
 
-/// no-repeat-ngram：若选 next 会拼出已出现过的 ngram 前缀+next，则压为 -inf。
 pub fn applyNoRepeatNgram(logits: []f32, history: []const u32, ngram: u32) void {
     if (ngram == 0 or history.len < ngram) return;
     const n: usize = @intCast(ngram);

@@ -1,11 +1,3 @@
-//! Cohere Transcribe 2.0（`cohere_asr_v2`）配置驱动实现，与 transformers
-//! `modeling_cohere_asr_v2.py` 对齐（nano 450M / 2B 同一路径，维度由 config 决定）：
-//! - 前端（engine 层）：预加重 + 对称 Hann(400) 512-FFT ln-filterbank（128 mel）
-//! - Encoder：pre_encode Conv2D 下采样（SiLU）→ FastConformer ×N
-//!   （Macaron FFN×0.5、QK-RMSNorm + NeoX RoPE 注意力、GLU Depthwise Conv 模块含 BatchNorm 折叠）
-//! - Decoder：RMSNorm ×3、GQA 自注意力（QK-Norm+RoPE）、MHA 交叉注意力（QK-Norm 无 RoPE）、SwiGLU，
-//!   encoder_bridge 投影，`proj_out` 与 `token_embedding` tied。
-//! 权重名与 HF checkpoint 一一对应（encoder.layers.* / transf_decoder._decoder.*）。
 const std = @import("std");
 const dt = @import("../loader/dtype.zig");
 const st = @import("../loader/safetensors.zig");
@@ -57,7 +49,7 @@ const EncLayer = struct {
     ln_conv_w: []const f32,
     pw1_w: dt.TensorView,
     pw1_b: []const f32,
-    dw_w: []const f32, // BatchNorm 已折叠 [768*9]
+    dw_w: []const f32,
     dw_b: []const f32,
     pw2_w: dt.TensorView,
     pw2_b: []const f32,
@@ -93,7 +85,6 @@ const DecLayer = struct {
 
 pub const CohereModel = struct {
     cfg: Cfg,
-    // subsampling（pre_encode）
     sub_c0_w: []const f32,
     sub_c0_b: []const f32,
     sub_dw1_w: []const f32,
@@ -128,7 +119,7 @@ fn foldBatchNorm(
     const mean = try loadF32Field(alloc, table, prefix, "conv.batch_norm.running_mean");
     const varr = try loadF32Field(alloc, table, prefix, "conv.batch_norm.running_var");
     if (dw_w.len != channels * kernel) return error.DimensionMismatch;
-    const eps_bn: f32 = 1e-5; // nn.BatchNorm1d 默认 eps
+    const eps_bn: f32 = 1e-5;
     const w = try alloc.alloc(f32, dw_w.len);
     const b = try alloc.alloc(f32, channels);
     for (0..channels) |c| {
@@ -259,7 +250,6 @@ fn ropeTable(pos: usize, head_dim: usize, theta: f64, cos_out: []f32, sin_out: [
     }
 }
 
-/// NeoX split-half RoPE（rotate_half）。
 fn ropeNeoX(v: []f32, cos: []const f32, sin: []const f32) void {
     const half = v.len / 2;
     for (0..half) |i| {
@@ -302,7 +292,6 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
     const d: usize = cfg.d_model;
     const eps: f32 = @floatCast(cfg.enc_eps);
     const ch: usize = cfg.subsample_channels;
-    // mel [T][128] → [1][T][128]（torch 布局：H=time，W=mel，卷积核按 (time,freq) 解释）
     var cur_h: usize = mel.frames;
     var cur_w: usize = mel.n_mels;
     var cur = try alloc.alloc(f32, cur_h * cur_w);
@@ -310,7 +299,6 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
         for (0..cur_w) |m| cur[t * cur_w + m] = mel.data[t * mel.n_mels + m];
     }
     var cur_c: usize = 1;
-    // stage 1: dense Conv2d 1->ch
     {
         const nxt = try alloc.alloc(f32, ch * ((cur_h + 2 - 3) / 2 + 1) * ((cur_w + 2 - 3) / 2 + 1));
         dispatch.conv2dS2P1(nxt, cur, self.sub_c0_w, 1, ch, cur_h, cur_w, self.sub_c0_b);
@@ -321,7 +309,6 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
         cur_h = (cur_h + 2 - 3) / 2 + 1;
         cur_w = (cur_w + 2 - 3) / 2 + 1;
     }
-    // stages 2-3: depthwise + pointwise
     const dw_ws = [_][]const f32{ self.sub_dw1_w, self.sub_dw2_w };
     const dw_bs = [_][]const f32{ self.sub_dw1_b, self.sub_dw2_b };
     const pw_ws = [_][]const f32{ self.sub_pw1_w, self.sub_pw2_w };
@@ -343,7 +330,6 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
         cur_h = ho;
         cur_w = wo;
     }
-    // flatten channel-major（torch transpose(1,2) 后 reshape）：token 向量按 (channel, freq) 展平
     const flat_dim = cur_c * cur_w;
     const t_len = cur_h;
     var x = try alloc.alloc(f32, t_len * d);
@@ -369,13 +355,11 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
     const frow = try alloc.alloc(f32, d);
     const cos_sin = try alloc.alloc(f32, dh);
     for (self.enc_layers, 0..) |*layer, li| {
-        // Macaron FFN1（×0.5）
         for (0..t) |i| {
             dispatch.rmsNorm(hrow, x[i * d ..][0..d], layer.ln_ff1_w, eps);
             try swigluFFN(alloc, layer.ff1_gate_w, layer.ff1_gate_b, layer.ff1_up_w, layer.ff1_up_b, layer.ff1_down_w, layer.ff1_down_b, hrow, frow, threads);
             dispatch.addScaled(x[i * d ..][0..d], frow, 0.5);
         }
-        // Self-attention（QK RMSNorm + NeoX RoPE）
         for (0..t) |i| {
             dispatch.rmsNorm(hbuf[i * d ..][0..d], x[i * d ..][0..d], layer.ln_att_w, eps);
         }
@@ -398,7 +382,6 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
             dispatch.matVec(layer.o_w, abuf[i * d ..][0..d], layer.o_b, tmp[i * d ..][0..d], threads);
         }
         dispatch.addInPlace(x, tmp[0 .. t * d]);
-        // Conv 模块：RMSNorm → PW1(2C) → GLU → DWConv(k=9, BN 已折叠) → SiLU → PW2
         for (0..t) |i| {
             dispatch.rmsNorm(hbuf[i * d ..][0..d], x[i * d ..][0..d], layer.ln_conv_w, eps);
         }
@@ -406,7 +389,6 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
         for (0..t) |i| {
             dispatch.matVec(layer.pw1_w, hbuf[i * d ..][0..d], layer.pw1_b, pw1_out[i * 2 * d ..][0..2 * d], threads);
         }
-        // GLU：前半 × sigmoid(后半)，并转置为 [C][T]
         const dw_in = try alloc.alloc(f32, d * t);
         for (0..t) |i| {
             for (0..d) |c| {
@@ -425,7 +407,6 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
             dispatch.matVec(layer.pw2_w, hbuf[i * d ..][0..d], layer.pw2_b, tmp[i * d ..][0..d], threads);
         }
         dispatch.addInPlace(x, tmp[0 .. t * d]);
-        // FFN2（×0.5）
         for (0..t) |i| {
             dispatch.rmsNorm(hrow, x[i * d ..][0..d], layer.ln_ff2_w, eps);
             try swigluFFN(alloc, layer.ff2_gate_w, layer.ff2_gate_b, layer.ff2_up_w, layer.ff2_up_b, layer.ff2_down_w, layer.ff2_down_b, hrow, frow, threads);
@@ -487,7 +468,6 @@ pub fn buildPrompt(tok: *tokenizer_mod.Tokenizer, lang: []const u8, mode: []cons
     const alloc = tok.alloc;
     var ids: std.ArrayList(u32) = .empty;
     errdefer ids.deinit(alloc);
-    // processor prompt_template: [▁, <|startofcontext|>, <|startoftranscript|>, <|pnc|>, <|mode|>, <|lang|>]
     try ids.append(alloc, try tok.findSpecial("▁"));
     try ids.append(alloc, try tok.findSpecial("<|startofcontext|>"));
     try ids.append(alloc, try tok.findSpecial("<|startoftranscript|>"));
@@ -525,7 +505,6 @@ pub fn transcribe(
     const vocab: usize = if (cfg.vocab_size != 0) cfg.vocab_size else self.embed.dim(0);
     const prompt = try buildPrompt(tok, lang, "verbatim");
     const max_pos: usize = 4096;
-    // encoder_bridge 投影后预计算 cross KV（K 含逐头 RMSNorm）
     const bridged = try alloc.alloc(f32, enc.len * text_d);
     for (0..enc.len) |t| {
         dispatch.matVec(self.bridge_w, enc.data[t * cfg.d_model ..][0..cfg.d_model], null, bridged[t * text_d ..][0..text_d], params.threads);
@@ -584,7 +563,6 @@ pub fn transcribe(
             const cs = cos_sin[0 .. s.head_dim / 2];
             const sn = cos_sin[s.head_dim / 2 ..][0 .. s.head_dim / 2];
             for (s.self_m.dec_layers, 0..) |*layer, li| {
-                // self-attention（预 RMSNorm + QK Norm + NeoX RoPE，GQA）
                 dispatch.rmsNorm(h, x, layer.self_norm_w, s.eps);
                 dispatch.matVec(layer.q_w, h, null, q, s.threads);
                 dispatch.matVec(layer.k_w, h, null, kk, s.threads);
@@ -600,7 +578,6 @@ pub fn transcribe(
                 attentionGQA(att, q, sk, sv, 1, p + 1, s.q_heads, s.kv_heads, s.head_dim, true, p, scores);
                 dispatch.matVec(layer.o_w, att, null, tmp, s.threads);
                 dispatch.addInPlace(x, tmp);
-                // cross-attention（QK Norm，无 RoPE，K/V 来自 bridge 后编码器输出）
                 dispatch.rmsNorm(h, x, layer.cross_norm_w, s.eps);
                 dispatch.matVec(layer.cq_w, h, null, q, s.threads);
                 try perHeadNorm(s.alloc, q, 1, s.q_heads, s.head_dim, layer.cq_norm_w, s.eps);
@@ -609,7 +586,6 @@ pub fn transcribe(
                 attentionGQA(att, q, ck, cv, 1, s.enc_len, s.q_heads, s.q_heads, s.head_dim, false, 0, scores);
                 dispatch.matVec(layer.co_w, att, null, tmp, s.threads);
                 dispatch.addInPlace(x, tmp);
-                // FFN
                 dispatch.rmsNorm(h, x, layer.ffn_norm_w, s.eps);
                 try swigluFFN(s.alloc, layer.gate_w, null, layer.up_w, null, layer.down_w, null, h, tmp, s.threads);
                 dispatch.addInPlace(x, tmp);
@@ -655,7 +631,6 @@ pub fn transcribe(
     return out_ids.toOwnedSlice(alloc) catch return error.OutOfMemory;
 }
 
-/// 词级时间戳接口（预留）：当前实现返回空表，待 alignment_head 权重验证后填充。
 pub fn wordTimestamps(_: *const CohereModel, _: std.mem.Allocator) LoadError![]const f32 {
     return &.{};
 }

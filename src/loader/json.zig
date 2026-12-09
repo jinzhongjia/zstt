@@ -1,6 +1,3 @@
-//! 最小 JSON 解析器（纯 Zig、零分配风格可控）：值以 Arena 中的切片树表示，
-//! 字符串不做转义处理、保留源码切片，`decodeString` 按需解码。
-//! 深度与长度上限防畸形输入；任何错误都返回 error，不 panic。
 const std = @import("std");
 
 pub const ParseError = error{ InvalidJson, OutOfMemory };
@@ -24,7 +21,6 @@ pub const Value = union(enum) {
         return null;
     }
     fn decodeKey(raw: []const u8) []const u8 {
-        // 键通常无转义；含转义时做字面比较兜底（配置键均为 ASCII 无转义）。
         return raw;
     }
     pub fn asInt(self: Value) ?i64 {
@@ -51,7 +47,6 @@ pub const Value = union(enum) {
 
 pub const max_depth = 64;
 
-/// 解析完整 JSON 文档（允许首尾空白）。字符串为源码切片（可能含转义序列）。
 pub fn parse(alloc: std.mem.Allocator, src: []const u8) ParseError!Value {
     var p = Parser{ .src = src, .alloc = alloc };
     p.skipWs();
@@ -61,7 +56,6 @@ pub fn parse(alloc: std.mem.Allocator, src: []const u8) ParseError!Value {
     return v;
 }
 
-/// 解码 JSON 字符串内容（raw 为引号内切片）。无转义时零拷贝返回。
 pub fn decodeString(alloc: std.mem.Allocator, raw: []const u8) ParseError![]const u8 {
     if (std.mem.indexOfScalar(u8, raw, '\\') == null) return raw;
     var out: std.ArrayList(u8) = .empty;
@@ -91,7 +85,6 @@ pub fn decodeString(alloc: std.mem.Allocator, raw: []const u8) ParseError![]cons
                 i += 4;
                 var cpt: u32 = cp;
                 if (cp >= 0xD800 and cp <= 0xDBFF) {
-                    // 高代理：尝试读 \uXXXX 低代理
                     if (i + 6 < raw.len and raw[i + 1] == '\\' and raw[i + 2] == 'u') {
                         const lo = parseHex4(raw[i + 3 ..][0..4]) catch return error.InvalidJson;
                         if (lo >= 0xDC00 and lo <= 0xDFFF) {
@@ -177,7 +170,7 @@ const Parser = struct {
         };
     }
     fn parseObject(self: *Parser, depth: usize) ParseError!Value {
-        self.pos += 1; // {
+        self.pos += 1;
         var fields: std.ArrayList(Value.Field) = .empty;
         errdefer fields.deinit(self.alloc);
         self.skipWs();
@@ -206,7 +199,7 @@ const Parser = struct {
         return .{ .object = try fields.toOwnedSlice(self.alloc) };
     }
     fn parseArray(self: *Parser, depth: usize) ParseError!Value {
-        self.pos += 1; // [
+        self.pos += 1;
         var items: std.ArrayList(Value) = .empty;
         errdefer items.deinit(self.alloc);
         self.skipWs();
@@ -229,7 +222,6 @@ const Parser = struct {
         return .{ .array = try items.toOwnedSlice(self.alloc) };
     }
     fn parseStringRaw(self: *Parser) ParseError![]const u8 {
-        // 调用方已确认当前是 '"'
         self.pos += 1;
         const start = self.pos;
         while (self.pos < self.src.len) {
@@ -252,7 +244,6 @@ const Parser = struct {
         const start = self.pos;
         if (self.src[self.pos] == '-') self.pos += 1;
         if (self.pos >= self.src.len) return error.InvalidJson;
-        // int part
         if (self.src[self.pos] == '0') {
             self.pos += 1;
         } else if (self.src[self.pos] >= '1' and self.src[self.pos] <= '9') {

@@ -1,6 +1,5 @@
 const std = @import("std");
 
-/// 标量内核目标：基线 CPU（x86_64 baseline / aarch64 baseline / wasm 无 simd128）。
 fn scalarTarget(b: *std.Build, base: std.Build.ResolvedTarget) std.Build.ResolvedTarget {
     var q = base.query;
     q.cpu_model = .baseline;
@@ -9,8 +8,6 @@ fn scalarTarget(b: *std.Build, base: std.Build.ResolvedTarget) std.Build.Resolve
     return b.resolveTargetQuery(q);
 }
 
-/// SIMD 内核目标：与宿主同架构/OS/ABI，仅 CPU 特性升级；
-/// 运行时再由 dispatch 按 CPUID/HWCAP 实际挑选，选不到就回退标量。
 fn simdTarget(
     b: *std.Build,
     base: std.Build.ResolvedTarget,
@@ -29,7 +26,6 @@ fn simdTarget(
             }
         },
         .aarch64 => {
-            // apple_m1 特性集含 dotprod + fullfp16；只取特性位、不采用其型号。
             add.addFeatureSet(std.Target.aarch64.cpu.apple_m1.features);
         },
         .wasm32 => {
@@ -63,8 +59,6 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "enable_avxvnni", enable_avxvnni);
     options.addOption(bool, "enable_vulkan", enable_vulkan);
 
-    // 同一份 kernels.zig 按架构分别编译 scalar/simd 对象文件（Zig 0.17 不允许
-    // 同一源文件同时属于两个 module，运行时热路径走模块内标量/向量双实现，见 dispatch.zig）。
     const scalar_obj = b.addObject(.{
         .name = "zstt_kernels_scalar",
         .root_module = b.createModule(.{
@@ -86,23 +80,18 @@ pub fn build(b: *std.Build) void {
     });
     b.getInstallStep().dependOn(&b.addInstallFile(simd_obj.getEmittedBin(), "zstt_kernels_simd.o").step);
 
-    // 对外 Zig 模块（供包内 exe 与测试复用；核心库零 libc）。
     const mod = b.addModule("zstt", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
     });
     mod.addOptions("build_options", options);
 
-    // C ABI 动态库（Windows/macOS/Linux/freestanding WASM）。核心库不链接 libc。
-    // wasi 只出 CLI 可执行文件：动态库需要 PIC 对象，与 wasi-libc 静态链接冲突。
     if (build_lib and target.result.os.tag != .wasi) {
         const lib_mod = b.createModule(.{
             .root_source_file = b.path("src/root.zig"),
             .target = target,
             .optimize = optimize,
-            // wasi 目标的 std.Io/Thread 实现需要 wasi-libc（Zig 静态提供）；其余平台核心库零 libc。
             .link_libc = target.result.os.tag == .wasi,
-            // wasm 动态库（reactor）需要位置无关代码，否则 wasm-ld 拒绝绝对重定位。
             .pic = if (target.result.cpu.arch == .wasm32) true else null,
         });
         lib_mod.addOptions("build_options", options);
@@ -114,7 +103,6 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(lib);
     }
 
-    // CLI 可执行文件（freestanding 没有 CLI 入口，只出库）。
     if (!is_freestanding) {
         const exe_mod = b.createModule(.{
             .root_source_file = b.path("cli/main.zig"),

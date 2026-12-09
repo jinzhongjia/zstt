@@ -1,5 +1,3 @@
-//! config.json 家族识别与超参读取。所有维度/层数/词表大小均来自文件，
-//! 源码不硬编码任何具体模型的数值（算法级常量仅出现在注释/兜底项并标注）。
 const std = @import("std");
 const json = @import("json.zig");
 const dt = @import("dtype.zig");
@@ -25,19 +23,19 @@ pub const WhisperCfg = struct {
     vocab_size: u32,
     max_source_positions: u32 = 1500,
     max_target_positions: u32 = 448,
-    d_ff: u32 = 0, // 0 = 4*d_model
+    d_ff: u32 = 0,
 };
 
 pub const CohereCfg = struct {
-    d_model: u32 = 0, // encoder hidden_size
+    d_model: u32 = 0,
     encoder_layers: u32 = 0,
     decoder_layers: u32 = 0,
     encoder_heads: u32 = 0,
     decoder_heads: u32 = 0,
     decoder_kv_heads: u32 = 0,
-    head_dim: u32 = 0, // decoder head_dim
-    enc_head_dim: u32 = 0, // encoder head_dim（0 时由 d_model/heads 推导）
-    dec_d_model: u32 = 0, // decoder hidden_size
+    head_dim: u32 = 0,
+    enc_head_dim: u32 = 0,
+    dec_d_model: u32 = 0,
     enc_intermediate: u32 = 0,
     dec_intermediate: u32 = 0,
     enc_eps: f64 = 1e-6,
@@ -54,7 +52,6 @@ pub const CohereCfg = struct {
 };
 
 pub const QwenCfg = struct {
-    // AuT
     audio_d_model: u32 = 0,
     audio_layers: u32 = 0,
     audio_heads: u32 = 0,
@@ -62,7 +59,6 @@ pub const QwenCfg = struct {
     conv_layers: u32 = 3,
     chunk_frames: u32 = 100,
     window_tokens: u32 = 104,
-    // LLM
     hidden_size: u32 = 0,
     text_layers: u32 = 0,
     text_heads: u32 = 0,
@@ -132,7 +128,6 @@ pub fn detectFamily(root: json.Value) Family {
             }
         }
     }
-    // 启发式：嵌套 audio_config/text_config 且含 conv 相关项 → Qwen3-ASR；含 encoder_layers 平铺 → Whisper。
     const has_audio = subObj(root, "audio_config") != null;
     if (has_audio) {
         const ac = subObj(root, "audio_config").?;
@@ -159,7 +154,6 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
     if (family == .unknown) return error.UnsupportedFormat;
     var cfg = ModelConfig{ .family = family, .frontend = .{} };
 
-    // 前端（preprocessor_config 可在 engine 层覆盖；这里读顶层可得字段）
     if (subObj(root, "audio_config")) |ac| {
         if (intField(ac, "num_mel_bins")) |v| if (v > 0 and v < 512) {
             cfg.frontend.n_mels = @intCast(v);
@@ -187,7 +181,6 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             cfg.frontend.n_mels = cfg.whisper.n_mels;
         },
         .cohere_asr_v2 => {
-            // 真实结构：encoder_config / decoder_config（旧 audio_config/text_config 兜底）。
             const ac = subObj(root, "encoder_config") orelse subObj(root, "audio_config") orelse root;
             const tc = subObj(root, "decoder_config") orelse subObj(root, "text_config") orelse root;
             const rope_theta_enc = blk: {
@@ -224,7 +217,6 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             cfg.frontend.n_mels = cfg.cohere.n_mels;
         },
         .qwen3_asr => {
-            // 真实结构：thinker_config.{audio_config,text_config}（顶层 audio/text_config 兜底）。
             const thinker = subObj(root, "thinker_config") orelse root;
             const ac = subObj(thinker, "audio_config") orelse subObj(root, "audio_config") orelse root;
             const tc = subObj(thinker, "text_config") orelse subObj(root, "text_config") orelse root;
@@ -254,7 +246,6 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
     return cfg;
 }
 
-/// 从 generation_config.json 提取 eos（数字或数组）。
 pub fn parseGenerationEos(alloc: std.mem.Allocator, src: []const u8) LoadError![]const u32 {
     const root = json.parse(alloc, src) catch |e| switch (e) {
         error.InvalidJson => return error.InvalidHeader,
@@ -304,7 +295,6 @@ fn intListField(alloc: std.mem.Allocator, root: json.Value, key: []const u8) Loa
     return &.{};
 }
 
-/// generation_config.json 的 eos/suppress/begin_suppress/max_new_tokens 一次解析。
 pub fn parseGenerationLists(alloc: std.mem.Allocator, src: []const u8) LoadError!GenerationLists {
     const root = json.parse(alloc, src) catch |e| switch (e) {
         error.InvalidJson => return error.InvalidHeader,

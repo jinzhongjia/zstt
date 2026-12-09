@@ -1,6 +1,3 @@
-//! GPT-2 字节级 BPE 分词器 + UTF-8 byte-fallback。
-//! 支持 tokenizer.json（model.vocab/model.merges/added_tokens_decoder）与
-//! vocab.json + merges.txt。特殊 token 按字符串名查表，源码零硬编码模型 token ID。
 const std = @import("std");
 const json = @import("../loader/json.zig");
 const dt = @import("../loader/dtype.zig");
@@ -16,13 +13,9 @@ fn decStr(alloc: std.mem.Allocator, raw: []const u8) LoadError![]const u8 {
 
 pub const Tokenizer = struct {
     alloc: std.mem.Allocator,
-    /// 普通词表：token 字符串（GPT-2 字节映射后的 unicode 文本）→ id
     vocab: std.StringHashMap(u32),
-    /// id → token 字符串（可能有空洞以 null 占位）
     tokens_by_id: []?[]const u8,
-    /// added/special token：字面量字符串 → id
     specials: std.StringHashMap(u32),
-    /// 合并规则 rank：key = left ++ 0x00 ++ right（均为字节映射文本）
     merges: std.StringHashMap(u32),
     byte_encoder: [256][]const u8,
     byte_decoder: std.AutoHashMap(u21, u8),
@@ -56,7 +49,6 @@ pub const Tokenizer = struct {
         return self.tokens_by_id[id];
     }
 
-    /// 预分词 + BPE。文本按 UTF-8 切分；未登录词回退为逐字节映射 token。
     pub fn encode(self: *Tokenizer, text: []const u8) LoadError![]const u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(self.alloc);
@@ -74,7 +66,6 @@ pub const Tokenizer = struct {
     }
 
     fn encodeChunk(self: *Tokenizer, chunk: []const u8) LoadError![]u32 {
-        // 字节映射：每个 UTF-8 字节 → byte_encoder[byte]
         var mapped: std.ArrayList([]const u8) = .empty;
         defer mapped.deinit(self.alloc);
         var i: usize = 0;
@@ -82,7 +73,6 @@ pub const Tokenizer = struct {
             mapped.append(self.alloc, self.byte_encoder[chunk[i]]) catch return error.OutOfMemory;
         }
         if (mapped.items.len == 0) return self.alloc.alloc(u32, 0) catch return error.OutOfMemory;
-        // BPE 合并循环（rank 最小者先合并）
         while (mapped.items.len > 1) {
             var best_rank: u32 = std.math.maxInt(u32);
             var best_idx: usize = 0;
@@ -112,7 +102,6 @@ pub const Tokenizer = struct {
             if (self.vocab.get(tok)) |id| {
                 ids[idx] = id;
             } else {
-                // 未登录合并结果：整块逐字节回退（简单可靠，罕见路径）。
                 const char_ids = try self.encodeChunkChars(chunk);
                 self.alloc.free(ids);
                 return char_ids;
@@ -140,7 +129,6 @@ pub const Tokenizer = struct {
         return key;
     }
 
-    /// 解码 token ids → UTF-8 文本（byte-fallback 与 GPT-2 字节映射均在此还原）。
     pub fn decode(self: *Tokenizer, ids: []const u32) LoadError![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.alloc);
@@ -154,7 +142,6 @@ pub const Tokenizer = struct {
                 try out.appendSlice(self.alloc, tok);
                 continue;
             }
-            // GPT-2 字节映射文本 → 原始字节
             var rest = tok;
             while (rest.len > 0) {
                 const decoded = std.unicode.utf8Decode(rest[0..@min(utf8Len(rest[0]), rest.len)]) catch {
@@ -166,7 +153,6 @@ pub const Tokenizer = struct {
                 if (self.byte_decoder.get(decoded)) |byte| {
                     out.append(self.alloc, byte) catch return error.OutOfMemory;
                 } else {
-                    // 非映射字符（多为多字节原文）原样输出
                     out.appendSlice(self.alloc, rest[0..clen]) catch return error.OutOfMemory;
                 }
                 rest = rest[clen..];
@@ -177,7 +163,6 @@ pub const Tokenizer = struct {
 };
 
 pub fn parseByteFallback(tok: []const u8) ?u8 {
-    // <0xXX>
     if (tok.len != 6) return null;
     if (tok[0] != '<' or tok[1] != '0' or tok[2] != 'x' or tok[5] != '>') return null;
     const hex = tok[3..5];
@@ -202,7 +187,6 @@ pub fn utf8Len(first: u8) usize {
     return 1;
 }
 
-// ---------- GPT-2 byte ↔ unicode 映射（构造算法，非硬编码词表） ----------
 
 fn buildByteEncoder(alloc: std.mem.Allocator) LoadError![256][]const u8 {
     var encoder: [256][]const u8 = undefined;
@@ -225,7 +209,6 @@ fn buildByteEncoder(alloc: std.mem.Allocator) LoadError![256][]const u8 {
     return encoder;
 }
 
-// ---------- 预分词（GPT-2 pattern 的手写等价扫描） ----------
 
 const CharKind = enum { letter, digit, space, other };
 
@@ -233,7 +216,6 @@ fn classify(cp: u21) CharKind {
     if (cp == ' ' or cp == '\t' or cp == '\n' or cp == '\r' or cp == 0x0B or cp == 0x0C) return .space;
     if (cp >= '0' and cp <= '9') return .digit;
     if ((cp >= 'A' and cp <= 'Z') or (cp >= 'a' and cp <= 'z')) return .letter;
-    // 非 ASCII：CJK 等记为 letter；全角数字记为 digit；其余标点记为 other。
     if (cp >= 0x80) {
         if (cp >= 0xFF10 and cp <= 0xFF19) return .digit;
         if ((cp >= 0x3000 and cp <= 0x30FF) or (cp >= 0x4E00 and cp <= 0x9FFF) or (cp >= 0xAC00 and cp <= 0xD7AF)) return .letter;
@@ -249,8 +231,6 @@ fn nextCp(text: []const u8, pos: usize) struct { cp: u21, len: usize } {
     return .{ .cp = cp, .len = l };
 }
 
-/// 等价于 GPT-2 正则 `'s|'t|'re|'ve|'m|'ll|'d | ?\p{L}+ | ?\p{N}+ | ?[^\s\p{L}\p{N}]+ | \s+(?!\S) | \s+`
-/// 的手写扫描（大小写不敏感收缩词，Unicode 类别近似见 classify）。
 pub fn pretokenize(alloc: std.mem.Allocator, text: []const u8) LoadError![][]u8 {
     var chunks: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -260,14 +240,12 @@ pub fn pretokenize(alloc: std.mem.Allocator, text: []const u8) LoadError![][]u8 
     var i: usize = 0;
     while (i < text.len) {
         const start = i;
-        // 1) 收缩词
         if (text[i] == '\'' and i + 1 < text.len) {
             const rest_len = text.len - (i + 1);
             const tails = [_][]const u8{ "re", "ve", "ll", "s", "t", "m", "d" };
             var matched: usize = 0;
             for (tails) |t| {
                 if (rest_len >= t.len and std.ascii.eqlIgnoreCase(text[i + 1 ..][0..t.len], t)) {
-                    // 词边界：单字母尾巴后不能接字母（粗略等价于正则的贪心选择）
                     matched = t.len;
                     break;
                 }
@@ -278,7 +256,6 @@ pub fn pretokenize(alloc: std.mem.Allocator, text: []const u8) LoadError![][]u8 
                 continue;
             }
         }
-        // 2) 可选前导空格 + 字母/数字/其他串
         var j = i;
         if (text[j] == ' ' and j + 1 < text.len) {
             const nx = nextCp(text, j + 1);
@@ -288,7 +265,6 @@ pub fn pretokenize(alloc: std.mem.Allocator, text: []const u8) LoadError![][]u8 
         }
         const first = nextCp(text, j);
         if (first.cp == ' ' or first.cp == '\t' or first.cp == '\n' or first.cp == '\r' or first.cp == 0x0B or first.cp == 0x0C) {
-            // 空白运行：按 \s+(?!\S) 语义——除最后一个空格外成块，最后一个空格留给下一词
             var k = j;
             while (k < text.len) {
                 const c = nextCp(text, k);
@@ -316,7 +292,6 @@ pub fn pretokenize(alloc: std.mem.Allocator, text: []const u8) LoadError![][]u8 
     return chunks.toOwnedSlice(alloc) catch return error.OutOfMemory;
 }
 
-// ---------- 加载 ----------
 
 fn emptyTokenizer(alloc: std.mem.Allocator) LoadError!Tokenizer {
     const enc = try buildByteEncoder(alloc);
@@ -357,7 +332,6 @@ fn finishByIdTable(alloc: std.mem.Allocator, tok: *Tokenizer, vocab: std.StringH
     tok.tokens_by_id = by_id;
 }
 
-/// 从 token 列表（id = 下标）与 "a b" 形式 merges 构建（GGUF 元数据词表路径）。
 pub fn fromTokenList(alloc: std.mem.Allocator, tokens: []const []const u8, merges_strs: []const []const u8) LoadError!Tokenizer {
     var tok = try emptyTokenizer(alloc);
     errdefer tok.deinit();
@@ -370,7 +344,6 @@ pub fn fromTokenList(alloc: std.mem.Allocator, tokens: []const []const u8, merge
         const key = try tok.pairKey(m[0..sp], std.mem.trim(u8, m[sp + 1 ..], " "));
         tok.merges.put(key, @intCast(idx)) catch return error.OutOfMemory;
     }
-    // GGUF whisper 词表把特殊 token 也放在 tokens 数组里：以 <|...|> 形态登记为 special。
     var it = tok.vocab.iterator();
     while (it.next()) |e| {
         const t = e.key_ptr.*;
@@ -428,7 +401,6 @@ pub fn loadTokenizerJson(alloc: std.mem.Allocator, src: []const u8) LoadError!To
             }
         }
     }
-    // 部分 tokenizer 把特殊 token 放在 added_tokens（数组）里，补读。
     if (root.get("added_tokens")) |at| {
         if (at.* == .array) {
             for (at.array) |e| {
@@ -477,7 +449,6 @@ pub fn loadVocabMerges(alloc: std.mem.Allocator, vocab_src: []const u8, merges_s
     return tok;
 }
 
-/// tokenizer_config.json 中的 added_tokens_decoder 也可能单独存在，合并进现有分词器。
 pub fn mergeAddedTokens(self: *Tokenizer, config_src: []const u8) LoadError!void {
     const root = json.parse(self.alloc, config_src) catch |e| switch (e) {
         error.InvalidJson => return error.InvalidHeader,
@@ -486,14 +457,12 @@ pub fn mergeAddedTokens(self: *Tokenizer, config_src: []const u8) LoadError!void
     if (root.get("added_tokens_decoder")) |atd| {
         if (atd.* == .object) {
             for (atd.object) |f| {
-                // 格式 A（Whisper tokenizer_config）：{"<|en|>": 50259}
                 if (f.value.asInt()) |idv| {
                     if (idv < 0) continue;
                     const name = try decStr(self.alloc, f.key);
                     self.specials.put(name, @intCast(idv)) catch return error.OutOfMemory;
                     continue;
                 }
-                // 格式 B（Qwen tokenizer_config）：{"151644": {"content": "<|im_start|>", ...}}
                 if (f.value.get("content")) |c| {
                     if (c.asString()) |content| {
                         const idv = std.fmt.parseInt(u32, f.key, 10) catch continue;
@@ -505,10 +474,8 @@ pub fn mergeAddedTokens(self: *Tokenizer, config_src: []const u8) LoadError!void
         }
     }
     if (root.get("added_tokens_decoder")) |_| {
-        // 已合并 specialties 后重建 id 表（special 可能超出原 vocab 范围）
         const vocab_copy = self.vocab;
         _ = vocab_copy;
-        // finishByIdTable 需要 vocab map 的拷贝视图，直接以当前 vocab 重建
         var max_id_plus: usize = self.tokens_by_id.len;
         var sit = self.specials.iterator();
         while (sit.next()) |e| if (e.value_ptr.* + 1 > max_id_plus) {
@@ -531,15 +498,12 @@ test "bpe byte roundtrip" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const alloc = arena.allocator();
-    // 玩具词表：字节映射字符 'â' = 'a' 的映射等由算法生成，此处用小写字母原型查表构造。
     var tok = try emptyTokenizer(alloc);
-    // 加入单字符 token（映射后的字符）与一个合并词
     const letters = "abcdefghijklmnopqrstuvwxyz ";
     for (letters) |c| {
         const mapped = tok.byte_encoder[c];
         try tok.vocab.put(mapped, @intCast(tok.vocab.count()));
     }
-    // 逐步合并：w+o=wo, wo+r=wor, wor+l=worl, worl+d=world, Ġ+world=Ġworld
     try tok.vocab.put("wo", 27);
     try tok.vocab.put("wor", 28);
     try tok.vocab.put("worl", 29);
@@ -552,12 +516,10 @@ test "bpe byte roundtrip" {
     }
     try finishByIdTable(alloc, &tok, tok.vocab);
     const enc = try tok.encode("hello world");
-    // hello 逐字节（5） + " world" 合并为一个 token = 6
     try std.testing.expectEqual(@as(usize, 6), enc.len);
     try std.testing.expectEqual(@as(u32, 100), enc[5]);
     const dec = try tok.decode(enc);
     try std.testing.expectEqualStrings("hello world", dec);
-    // byte-fallback 解析
     try std.testing.expectEqual(@as(u8, 0xE4), parseByteFallback("<0xe4>").?);
     try std.testing.expect(parseByteFallback("<|x|>") == null);
 }

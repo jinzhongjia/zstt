@@ -1,9 +1,3 @@
-//! Optional Vulkan compute SGEMM offload (dynamic loader, no link-time dependency).
-//! If libvulkan or a compute GPU is unavailable, every entry point reports
-//! unavailable and callers fall back to the CPU kernels. Buffers are
-//! host-visible/coherent; a small per-size cache reuses allocations.
-//! Shader: src/platform/gemm.comp -> gemm.spv (regenerate with
-//! `glslangValidator -V src/platform/gemm.comp -o src/platform/gemm.spv`).
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -318,7 +312,6 @@ const BuiltBuf = struct {
     size: usize,
 };
 
-/// Minimal runtime loader (std.DynLib is unavailable on windows-gnu targets).
 const Loader = struct {
     inner: Inner,
     const Inner = if (builtin.os.tag == .windows) *anyopaque else std.DynLib;
@@ -720,8 +713,6 @@ fn getBuffer(g: *Gpu, cache: *std.AutoHashMap(usize, BuiltBuf), size: usize) ?Bu
     return built;
 }
 
-/// SGEMM: C[M×N] = A[M×K] · B^T, B is [N][K] row-major (transposed internally into [K][N]).
-/// Returns false if GPU unavailable/failed (caller falls back to CPU).
 pub fn gemm(alloc: std.mem.Allocator, a: []const align(1) f32, b: []const align(1) f32, c: []align(1) f32, m: usize, k: usize, n: usize) bool {
     if (!supported) return false;
     const g = getGpu(alloc) orelse return false;
@@ -798,9 +789,6 @@ pub fn gemm(alloc: std.mem.Allocator, a: []const align(1) f32, b: []const align(
     return true;
 }
 
-/// True when a GPU SGEMM should be attempted for this problem size.
-/// Threshold is high: GPU init/upload overheads only pay off on large GEMMs
-/// (full-length encoder projections and attention scores).
 pub fn shouldUse(m: usize, k: usize, n: usize) bool {
     if (!supported) return false;
     const work = @as(u128, m) * @as(u128, k) * @as(u128, n);

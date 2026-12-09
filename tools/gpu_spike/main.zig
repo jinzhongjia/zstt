@@ -1,7 +1,3 @@
-//! Vulkan GEMM spike: dynamically loads libvulkan, picks the best GPU
-//! (discrete > integrated), dispatches a tiled SGEMM, compares vs CPU.
-//! Build: zig build-exe tools/gpu_spike/main.zig -lc -femit-bin=/tmp/gemm_spike
-//! Run:   /tmp/gemm_spike
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -317,7 +313,6 @@ const Built = struct {
 };
 
 fn findMemoryType(mem_props: []const u8, type_bits: u32, want: u32) u32 {
-    // VkPhysicalDeviceMemoryProperties: memoryTypeCount@0, memoryTypes@4 (8B each), heaps@260+.
     const type_count = std.mem.readInt(u32, mem_props[0..4], .little);
     var i: u32 = 0;
     while (i < type_count and i < 32) : (i += 1) {
@@ -340,7 +335,7 @@ pub fn main() !void {
         .application_version = 0,
         .p_engine_name = "zstt",
         .engine_version = 0,
-        .api_version = (1 << 22), // VK_API_VERSION_1_0
+        .api_version = (1 << 22),
     };
     var inst: VkInstance = undefined;
     const portability_ext: [*:0]const u8 = "VK_KHR_portability_enumeration";
@@ -348,14 +343,13 @@ pub fn main() !void {
     var ici = VkInstanceCreateInfo{
         .s_type = ST_INSTANCE_CREATE_INFO,
         .p_next = null,
-        .flags = 0x1, // ENUMERATE_PORTABILITY_BIT_KHR
+        .flags = 0x1,
         .p_application_info = &app_info,
         .enabled_layer_count = 0,
         .pp_enabled_layer_names = undefined,
         .enabled_extension_count = 1,
         .pp_enabled_extensions = &exts,
     };
-    // Bootstrap via vkGetInstanceProcAddr(NULL, ...) trampoline (standard loader practice).
     const create_via_trampoline: ?*const fn (*const VkInstanceCreateInfo, ?*anyopaque, *VkInstance) callconv(.c) VkResult = blk: {
         const p = vk.get_instance_proc(@ptrFromInt(0), "vkCreateInstance");
         break :blk @ptrCast(@alignCast(p));
@@ -363,7 +357,6 @@ pub fn main() !void {
     const create_fn: *const fn (*const VkInstanceCreateInfo, ?*anyopaque, *VkInstance) callconv(.c) VkResult = create_via_trampoline orelse vk.create_instance;
     var r = create_fn(&ici, null, &inst);
     if (r != VK_SUCCESS) {
-        // Retry without portability on systems without MoltenVK.
         ici.flags = 0;
         ici.enabled_extension_count = 0;
         ici.pp_enabled_extensions = undefined;
@@ -410,9 +403,9 @@ pub fn main() !void {
             }
         }
         const score: i32 = switch (dev_type) {
-            2 => 3, // discrete
-            1 => 2, // integrated
-            3 => 1, // virtual
+            2 => 3,
+            1 => 2,
+            3 => 1,
             else => 0,
         };
         std.debug.print("  dev type={d} score={d} compute={} name={s}\n", .{ dev_type, score, found, name });
@@ -707,7 +700,7 @@ pub fn main() !void {
             .{ .s_type = ST_BUFFER_MEMORY_BARRIER, .p_next = null, .src_access_mask = ACCESS_HOST_WRITE, .dst_access_mask = ACCESS_SHADER_READ, .src_queue_family_index = 0xFFFFFFFF, .dst_queue_family_index = 0xFFFFFFFF, .buffer = bb.buffer, .offset = 0, .size = WHOLE_SIZE },
         };
         cmd_barrier(cmdbuf, STAGE_HOST, STAGE_COMPUTE_SHADER, 0, 0, undefined, 2, @ptrCast(&barriers), 0, undefined);
-        cmd_bind_pipeline(cmdbuf, 1, pipeline); // 1 = COMPUTE pipeline bind point
+        cmd_bind_pipeline(cmdbuf, 1, pipeline);
         cmd_bind_ds(cmdbuf, 1, layout, 0, 1, @ptrCast(&dset), 0, undefined);
         const pc = [_]u32{ @intCast(sh.m), @intCast(sh.n), @intCast(sh.k) };
         cmd_push(cmdbuf, layout, STAGE_COMPUTE, 0, 12, @ptrCast(&pc));
@@ -730,7 +723,6 @@ pub fn main() !void {
             .p_signal_semaphores = undefined,
         };
 
-        // CPU reference
         const t_cpu0 = std_test_now();
         for (0..sh.m) |i| {
             for (0..sh.n) |j| {
@@ -741,7 +733,6 @@ pub fn main() !void {
         }
         const cpu_ms = @as(f64, @floatFromInt(std_test_now() - t_cpu0)) / 1e6;
 
-        // GPU timed (submit + wait), median of 5 after warmup
         var gpu_ms_list: [5]f64 = undefined;
         for (0..5) |rep| {
             const t0 = std_test_now();
@@ -771,7 +762,6 @@ pub fn main() !void {
 }
 
 fn std_test_now() i64 {
-    // CLOCK_MONOTONIC = 1 on Linux/macOS (CLOCK_UPTIME_RAW on macOS is 8; use 1 = REALTIME fallback monotonic-ish for timing deltas is fine on macOS? use mach via clock_gettime(1) which on macOS is CLOCK_MONOTONIC? macOS CLOCK_MONOTONIC=6.)
     var ts: std.c.timespec = undefined;
     if (comptime builtin.os.tag == .macos) {
         _ = std.c.clock_gettime(@enumFromInt(6), &ts);

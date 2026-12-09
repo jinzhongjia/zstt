@@ -1,5 +1,3 @@
-//! Whisper 前向（配置驱动，tiny/base/large-v3/large-v3-turbo 同一路径）。
-//! 与 HF transformers 参考实现的对齐点见 docs/DESIGN.md §6。
 const std = @import("std");
 const dt = @import("../loader/dtype.zig");
 const st = @import("../loader/safetensors.zig");
@@ -24,7 +22,6 @@ const Attn = struct {
 };
 
 const Layer = struct {
-    // encoder
     self_attn: Attn,
     ln1_w: []const f32,
     ln1_b: []const f32,
@@ -34,7 +31,6 @@ const Layer = struct {
     fc1_b: []const f32,
     fc2_w: dt.TensorView,
     fc2_b: []const f32,
-    // decoder 追加
     cross_attn: ?Attn = null,
     ln_cross_w: []const f32 = &.{},
     ln_cross_b: []const f32 = &.{},
@@ -42,7 +38,6 @@ const Layer = struct {
 
 pub const WhisperModel = struct {
     cfg: Cfg,
-    // conv（已展开 f32）
     conv1_w: []const f32,
     conv1_b: []const f32,
     conv2_w: []const f32,
@@ -55,7 +50,7 @@ pub const WhisperModel = struct {
     dec_layers: []const Layer,
     dec_ln_w: []const f32,
     dec_ln_b: []const f32,
-    embed: dt.TensorView, // [vocab][d]
+    embed: dt.TensorView,
     lm_head: ?dt.TensorView,
 
     pub fn dFF(self: WhisperModel) usize {
@@ -101,7 +96,6 @@ fn loadLayer(alloc: std.mem.Allocator, table: st.TensorTable, base: []const u8, 
 }
 
 pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError!WhisperModel {
-    // 形状与 config 一致性校验：畸形（但 safetensors 结构合法）权重不得让前向越界。
     {
         const c1 = try common.loadF32(table, alloc, "model.encoder.conv1.weight");
         if (c1.len != @as(usize, cfg.d_model) * cfg.n_mels * 3) return error.DimensionMismatch;
@@ -162,7 +156,6 @@ fn dumpStats(tag: []const u8, x: []const f32) void {
 fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, threads: u32, debug_dump: bool) LoadError!EncOut {
     const d: usize = self.cfg.d_model;
     const t_in = mel.frames;
-    // mel [T][n_mels] → [n_mels][T]
     const in_ch = try alloc.alloc(f32, @as(usize, self.cfg.n_mels) * t_in);
     for (0..t_in) |t| {
         for (0..self.cfg.n_mels) |m| in_ch[m * t_in + t] = mel.data[t * mel.n_mels + m];
@@ -174,12 +167,10 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
     const c2 = try alloc.alloc(f32, d * t2);
     try dispatch.conv1dGEMM(alloc, c2, c1, self.conv2_w, d, d, t_in, 3, 2, 1, self.conv2_b, t2, threads);
     dispatch.geluInPlace(c2);
-    // [d][T] → [T][d]
     var x = try alloc.alloc(f32, t2 * d);
     for (0..t2) |t| {
         for (0..d) |j| x[t * d + j] = c2[j * t2 + t];
     }
-    // 位置编码：有权重用之（HF 为可学习嵌入），否则正弦回退
     if (self.enc_pos) |pos_w| {
         if (pos_w.dtype == .q8_0 or pos_w.dtype == .q4_0 or pos_w.dtype == .q4_k) return error.UnsupportedDtype;
         for (0..t2) |t| {
@@ -214,12 +205,10 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
     const fbuf = try alloc.alloc(f32, t2 * ff);
     if (debug_dump) dumpStats("enc.conv+pos", x);
     for (self.enc_layers, 0..) |*layer, li| {
-        // self-attn（Pre-LN），投影批处理为整体 matmul
         dispatch.layerNormRows(hbuf, x, layer.ln1_w, layer.ln1_b, 1e-5, d, threads);
         dispatch.matMulPar(hbuf, d, d, layer.self_attn.q_w, layer.self_attn.q_b, qbuf, threads);
         dispatch.matMulPar(hbuf, d, d, layer.self_attn.k_w, layer.self_attn.k_b, kbuf, threads);
         dispatch.matMulPar(hbuf, d, d, layer.self_attn.v_w, layer.self_attn.v_b, vbuf, threads);
-        // 注意力经逐头 GEMM：scores = Qh·Kh^T（Q 预缩放），out = scores·Vh^T
         {
             const dh2: usize = d / self.cfg.encoder_heads;
             const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dh2)));
@@ -235,7 +224,6 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
                 const kview = dt.TensorView{ .bytes = std.mem.sliceAsBytes(kh), .dtype = .f32, .shape = .{ t2, dh2, 0, 0 }, .ndim = 2 };
                 dispatch.matMulPar(qpack[h * t2 * dh2 ..][0..t2 * dh2], dh2, t2, kview, null, scores_h, threads);
                 dispatch.softmaxRowsPar(scores_h, t2, threads);
-                // V 转置为 [dh][t2] 供 GEMM（out = scores · V^T）
                 for (0..t2) |t| {
                     for (0..dh2) |j| vt[j * t2 + t] = vpack[(h * t2 + t) * dh2 + j];
                 }
@@ -248,7 +236,6 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
         }
         dispatch.matMulPar(abuf, d, d, layer.self_attn.o_w, layer.self_attn.o_b, tmp_all, threads);
         dispatch.addInPlace(x, tmp_all);
-        // MLP（Pre-LN：final_layer_norm 在 MLP 前，HF 命名）
         dispatch.layerNormRows(hbuf, x, layer.ln2_w, layer.ln2_b, 1e-5, d, threads);
         dispatch.matMulPar(hbuf, d, ff, layer.fc1_w, layer.fc1_b, fbuf, threads);
         dispatch.geluInPlace(fbuf);
@@ -312,7 +299,6 @@ fn decStep(
     const layer_d = d;
     _ = layer_d;
     for (self.dec_layers, 0..) |*layer, li| {
-        // --- self attn ---
         dispatch.layerNorm(h, x, layer.ln1_w, layer.ln1_b, 1e-5);
         common.linearCached(layer.self_attn.q_w, layer.self_attn.q_b, h, q, threads);
         common.linearCached(layer.self_attn.k_w, layer.self_attn.k_b, h, kk, threads);
@@ -322,11 +308,9 @@ fn decStep(
         const tk = pos + 1;
         const sk = stt.self_k[li * self.cfg.max_target_positions * d ..][0..tk * d];
         const sv = stt.self_v[li * self.cfg.max_target_positions * d ..][0..tk * d];
-        // 单 query 多头：tq=1
         common.attention(att, q, sk, sv, 1, tk, d, self.cfg.decoder_heads, true, pos, scores);
         common.linearCached(layer.self_attn.o_w, layer.self_attn.o_b, att, tmp, threads);
         dispatch.addInPlace(x, tmp);
-        // --- cross attn ---
         if (layer.cross_attn) |*ca| {
             dispatch.layerNorm(h, x, layer.ln_cross_w, layer.ln_cross_b, 1e-5);
             common.linearCached(ca.q_w, ca.q_b, h, q, threads);
@@ -336,7 +320,6 @@ fn decStep(
             common.linearCached(ca.o_w, ca.o_b, att, tmp, threads);
             dispatch.addInPlace(x, tmp);
         }
-        // --- mlp ---
         dispatch.layerNorm(h, x, layer.ln2_w, layer.ln2_b, 1e-5);
         common.linearCached(layer.fc1_w, layer.fc1_b, h, fbuf, threads);
         dispatch.geluInPlace(fbuf);
@@ -349,7 +332,6 @@ fn decStep(
     stt.pos = pos + 1;
 }
 
-/// 构造 prompt（特殊 token 全部按名查表）。lang_id_override 用于 auto 检测结果。
 pub fn buildPrompt(tok: *tokenizer_mod.Tokenizer, lang: []const u8) LoadError![]const u32 {
     var lang_id: ?u32 = null;
     if (!std.mem.eql(u8, lang, "auto") and lang.len > 0) {
@@ -371,7 +353,6 @@ fn buildPromptWithLang(tok: *tokenizer_mod.Tokenizer, lang_id: ?u32) LoadError![
     return ids.toOwnedSlice(alloc) catch return error.OutOfMemory;
 }
 
-/// 从 sot 步的 logits 中选语言 token（形如 <|xx|> 的特殊 token 中 logit 最高者）。
 fn detectLanguage(tok: *tokenizer_mod.Tokenizer, logits: []const f32) ?u32 {
     var best: ?u32 = null;
     var best_v: f32 = -std.math.inf(f32);
@@ -408,7 +389,6 @@ pub fn transcribe(
         .cross_k = try alloc.alloc(f32, @as(usize, self.cfg.decoder_layers) * enc.len * d),
         .cross_v = try alloc.alloc(f32, @as(usize, self.cfg.decoder_layers) * enc.len * d),
     };
-    // 预计算 cross KV：K/V 直接由 encoder 输出投影（encoder_attn_layer_norm 只作用于 decoder 状态的 Q 路径）。
     for (self.dec_layers, 0..) |*layer, li| {
         const ca = layer.cross_attn orelse continue;
         const ck_slice = stt.cross_k[li * enc.len * d ..][0..enc.len * d];
@@ -420,8 +400,6 @@ pub fn transcribe(
     const logits = try alloc.alloc(f32, vocab);
     var prompt: []const u32 = undefined;
     if (std.mem.eql(u8, lang, "auto") or lang.len == 0) {
-        // 自检测：仅 sot 步进，取语言 token 最高 logit，再重置状态正式解码
-        // （与 HF forced_decoder_ids 的位置约定一致）。
         try decStep(self, alloc, &stt, enc, try tok.findSpecial("<|startoftranscript|>"), logits, params.threads);
         const detected = detectLanguage(tok, logits);
         if (params.debug_dump) common.dbgPrint("[dump] detected lang id={?d}\n", .{detected});
@@ -440,7 +418,6 @@ pub fn transcribe(
     }.f;
     var t_prev: i128 = 0;
     if (params.debug_dump and params.io != null) t_prev = nowNs(params.io.?);
-    // prefill prompt（最后一次前向的 logits 已对应下一 token）
     for (prompt) |pid| try decStep(self, alloc, &stt, enc, pid, logits, params.threads);
     if (params.debug_dump and params.io != null) {
         const tn = nowNs(params.io.?);
@@ -456,7 +433,6 @@ pub fn transcribe(
         common.applyNoRepeatNgram(logits, history.items, params.no_repeat_ngram);
         const next = common.argmaxPenalty(logits, history.items, params.repetition_penalty);
         if (params.debug_dump and step < 10) {
-            // top-5（抑制后）
             var top_ids: [5]u32 = .{ 0, 0, 0, 0, 0 };
             var top_vals: [5]f32 = .{ -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
             for (logits, 0..) |lv, i| {
@@ -473,7 +449,6 @@ pub fn transcribe(
             common.dbgPrint("[dump] step={d} next={d} top5={d}:{d:.3} {d}:{d:.3} {d}:{d:.3} {d}:{d:.3} {d}:{d:.3}\n", .{ step, next, top_ids[0], top_vals[0], top_ids[1], top_vals[1], top_ids[2], top_vals[2], top_ids[3], top_vals[3], top_ids[4], top_vals[4] });
         }
         if (common.isEos(params.eos_ids, next)) break;
-        // EOS 也可能仅靠 50257（endoftext）表达：由 engine 传入 generation_config 的 eos 集合决定。
         try out_ids.append(alloc, next);
         try history.append(alloc, next);
         try decStep(self, alloc, &stt, enc, next, logits, params.threads);

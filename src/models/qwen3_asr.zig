@@ -1,7 +1,3 @@
-//! Qwen3-ASR（0.6B/1.7B 同路径）：AuT 音频编码器 + Qwen3 LLM 解码器。
-//! 三个易错点严格实现：逐 100 帧块 Conv2D(3×3,s2,p1,480,GELU)×3 → flatten 7680 → 无 bias conv_out；
-//! 正弦位置编码每块从 0 重置；104-token 窗口注意力。LLM 侧 Q/K 逐头 RMSNorm 后 NeoX split-half RoPE。
-//! 权重名后缀探测解析；缺失返回 MissingTensor（见 DESIGN §6 未验证标注）。
 const std = @import("std");
 const dt = @import("../loader/dtype.zig");
 const st = @import("../loader/safetensors.zig");
@@ -70,12 +66,11 @@ const LlmLayer = struct {
 
 pub const QwenModel = struct {
     cfg: Cfg,
-    // AuT conv（3 层，展开 f32 权重 + bias）
     conv_w: [3][]const f32,
     conv_b: [3][]const f32,
     conv_in_channels: [3]usize,
     conv_out_channels: [3]usize,
-    conv_out_w: dt.TensorView, // 无 bias，[d_model][7680]
+    conv_out_w: dt.TensorView,
     enc_layers: []const AutLayer,
     ln_post_w: []const f32,
     ln_post_b: []const f32,
@@ -121,7 +116,6 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         const cb = try tryConvNames(table, alloc, s);
         conv_w[s] = cb.w;
         conv_b[s] = cb.b;
-        // 由权重形状回推通道（权重 [cout][cin][3][3]）
         if (optSuffix(table, try fmtAlloc(alloc, ".conv2d{d}.weight", .{s + 1}))) |v| {
             if (v.ndim == 4) {
                 conv_out[s] = v.dim(0);
@@ -131,7 +125,6 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
     }
     const enc = try alloc.alloc(AutLayer, cfg.audio_layers);
     for (0..cfg.audio_layers) |i| {
-        // 精确前缀优先（thinker.audio_tower.layers.*），避免与 LLM 层同后缀歧义。
         const exact = try fmtAlloc(alloc, "thinker.audio_tower.layers.{d}.", .{i});
         const sfx = try fmtAlloc(alloc, ".audio_tower.layers.{d}.", .{i});
         const alt = try fmtAlloc(alloc, ".layers.{d}.", .{i});
@@ -201,7 +194,6 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
 }
 
 fn sinusoidAdd(dst: []f32, d: usize, pos_in_chunk: usize) void {
-    // HF SinusoidsPositionEmbedding：前半 sin、后半 cos，freq_j = 10000^(-j/(half-1))。
     const half = d / 2;
     for (0..half) |j| {
         const freq = std.math.pow(f64, 10000.0, -@as(f64, @floatFromInt(j)) / @as(f64, @floatFromInt(@max(half - 1, 1))));
@@ -211,7 +203,6 @@ fn sinusoidAdd(dst: []f32, d: usize, pos_in_chunk: usize) void {
     }
 }
 
-/// AuT：逐块（chunk_frames=100）Conv2D → flatten → conv_out → 逐块正弦位置 → 窗口注意力编码器 → proj。
 pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod.Mel, threads: u32) LoadError!struct { data: []const f32, len: usize } {
     const n_mels = mel.n_mels;
     const chunk: usize = self.cfg.chunk_frames;
@@ -221,7 +212,6 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
     var chunk_start: usize = 0;
     while (chunk_start < mel.frames) {
         const chunk_len = @min(chunk, mel.frames - chunk_start);
-        // 输入 [1][n_mels][chunk_len]
         var cur = try alloc.alloc(f32, n_mels * chunk_len);
         for (0..chunk_len) |t| {
             for (0..n_mels) |m| cur[m * chunk_len + t] = mel.data[(chunk_start + t) * n_mels + m];
@@ -241,7 +231,6 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
             cur_h = h_out;
             cur_w = w_out;
         }
-        // flatten [C][H][W] → per-token [W][C*H]，再 conv_out 投影到 d_audio
         const flat_dim = cur_cin * cur_h;
         const ntok = cur_w;
         for (0..ntok) |t| {
@@ -251,7 +240,6 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
             }
             const proj = try alloc.alloc(f32, d_audio);
             dispatch.matVec(self.conv_out_w, flat, null, proj, threads);
-            // 逐块位置编码（从 0 重置）——易错点 2
             sinusoidAdd(proj, d_audio, t);
             try all_tokens.appendSlice(alloc, proj);
         }
@@ -259,7 +247,6 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
     }
     const ntok_total = @divTrunc(all_tokens.items.len, d_audio);
     var x = try all_tokens.toOwnedSlice(alloc);
-    // 窗口注意力 Transformer（window=104，窗口间不可见 —— 易错点 3）
     const heads: usize = if (self.cfg.audio_heads != 0) self.cfg.audio_heads else 1;
     const dh = d_audio / heads;
     _ = dh;
@@ -280,7 +267,6 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
             common.linearCached(layer.k_w, layer.k_b, hbuf[t * d_audio ..][0..d_audio], kbuf[t * d_audio ..][0..d_audio], threads);
             common.linearCached(layer.v_w, layer.v_b, hbuf[t * d_audio ..][0..d_audio], vbuf[t * d_audio ..][0..d_audio], threads);
         }
-        // 窗口注意力：逐窗口调用非因果注意力
         var ws: usize = 0;
         while (ws < ntok_total) {
             const we = @min(ws + win, ntok_total);
@@ -300,7 +286,6 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
             dispatch.addInPlace(x[t * d_audio ..][0..d_audio], tmp);
         }
     }
-    // ln_post → proj1(GELU) → proj2
     const out_d: usize = self.cfg.hidden_size;
     const out = try alloc.alloc(f32, ntok_total * out_d);
     const mid = try alloc.alloc(f32, self.proj1_w.dim(0));
@@ -314,7 +299,6 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
     return .{ .data = out, .len = ntok_total };
 }
 
-/// 构造 prompt token 序列的一部分（文本部分由 engine 编码；此处仅负责特殊 token 查找）。
 pub fn audioPadId(tok: *tokenizer_mod.Tokenizer) LoadError!u32 {
     return tok.findSpecial("<|audio_pad|>");
 }
@@ -326,8 +310,6 @@ const LlmState = struct {
     max_pos: usize = 4096,
 };
 
-/// 单步 LLM 前向：x 为已嵌入的向量（engine 在 audio_pad 位置替换为 AuT 输出）。
-/// Q/K 逐头 RMSNorm 后 NeoX RoPE。返回 logits 存入 out_logits。
 pub fn llmStep(
     self: *const QwenModel,
     alloc: std.mem.Allocator,
@@ -363,7 +345,6 @@ pub fn llmStep(
         dispatch.matVec(layer.q_w, h, null, q, threads);
         dispatch.matVec(layer.k_w, h, null, kk, threads);
         dispatch.matVec(layer.v_w, h, null, vv, threads);
-        // Q/K 逐头 RMSNorm（在 RoPE 之前 —— 易错点）
         {
             const tbuf = try alloc.alloc(f32, hd);
             for (0..q_heads) |hh| {
@@ -377,7 +358,6 @@ pub fn llmStep(
                 @memcpy(kh, tbuf);
             }
         }
-        // NeoX split-half RoPE
         for (0..q_heads) |hh| ropeNeox(q[hh * hd ..][0..hd], cs, sn);
         for (0..kv_heads) |hh| ropeNeox(kk[hh * hd ..][0..hd], cs, sn);
         @memcpy(stt.self_k[(li * stt.max_pos + pos) * kv_heads * hd ..][0..kv_heads * hd], kk);

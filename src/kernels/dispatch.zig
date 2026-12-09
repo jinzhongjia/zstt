@@ -1,7 +1,3 @@
-//! 运行时分派：同一 kernels 模块内含标量与向量双实现，
-//! dispatch 按平台 CPU 特性（CPUID+XGETBV / builtin 特性 / wasm simd128）选实现。
-//! Zig 不允许同一文件属于两个 module（0.17 实测），故按架构分别编译的
-//! scalar/simd 对象文件由 build.zig 产出供检查，运行时热路径走本模块双实现。
 const std = @import("std");
 const builtin = @import("builtin");
 const kern = @import("kernels.zig");
@@ -21,7 +17,7 @@ pub fn selectedName() []const u8 {
     return if (useSimd()) "simd" else "scalar";
 }
 
-var simd_state = std.atomic.Value(u8).init(0); // 0=未定 1=否 2=是
+var simd_state = std.atomic.Value(u8).init(0);
 
 pub fn useSimd() bool {
     const s = simd_state.load(.acquire);
@@ -31,7 +27,7 @@ pub fn useSimd() bool {
         const f = cpu.detect();
         r = switch (builtin.cpu.arch) {
             .x86_64 => f.avx2_fma,
-            .aarch64 => true, // neon 为 aarch64 基线；dotprod 仅在编译特性含 dotprod 时由编译器决定
+            .aarch64 => true,
             .wasm32 => f.simd128,
             else => false,
         };
@@ -66,8 +62,6 @@ fn matVecRowFn(ctx: *MatVecCtx, row: usize) void {
     }
 }
 
-/// out = W·x + bias，行级并行（threads=0 自动）。结果与 threads 无关。
-/// 工作量较小时顺序执行：逐 token 的小 matVec 反复 spawn 线程的开销远超计算本身。
 pub fn matVec(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: []f32, threads: usize) void {
     var ctx = MatVecCtx{ .w = w, .x = x, .bias = bias, .out = out };
     const work = @as(u128, w.dim(0)) * @as(u128, w.dim(1));
@@ -97,8 +91,6 @@ fn matMulColFn(ctx: *MatMulCtx, j: usize) void {
     }
 }
 
-/// Batched matmul out[M×N] = A[M×K]·W^T + bias，输出列并行（线程数不改变结果）。
-/// Large f32 problems may offload to Vulkan GPU when available (CPU fallback otherwise).
 pub fn matMulPar(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, threads: usize) void {
     const rows0 = @divTrunc(out.len, n);
     if (w.dtype == .f32 and vulkan.shouldUse(rows0, k, n)) {
@@ -213,7 +205,6 @@ fn softmaxRowFn(ctx: *SoftmaxRowsCtx, r: usize) void {
     kern.softmaxInPlace(ctx.data[r * ctx.cols ..][0..ctx.cols]);
 }
 
-/// 按行并行 softmax（每行独立，结果与线程数无关）。
 pub fn softmaxRowsPar(data: []f32, cols: usize, threads: usize) void {
     const rows = @divTrunc(data.len, cols);
     var ctx = SoftmaxRowsCtx{ .data = data, .cols = cols };
@@ -224,7 +215,6 @@ pub fn softmaxRowsPar(data: []f32, cols: usize, threads: usize) void {
     pool.parRows(SoftmaxRowsCtx, &ctx, rows, threads, softmaxRowFn);
 }
 
-/// Conv1d 经 im2col + GEMM：out[Cout][T]，权重 [Cout][Cin*K] 行主序 f32 切片。
 pub fn conv1dGEMM(alloc: std.mem.Allocator, out: []f32, inp: []const f32, w: []const f32, cin: usize, cout: usize, t_in: usize, kernel: usize, stride: usize, pad: usize, bias: ?[]const f32, t_out: usize, threads: usize) !void {
     const kk = cin * kernel;
     const col = try alloc.alloc(f32, t_out * kk);
@@ -240,7 +230,6 @@ pub fn conv1dGEMM(alloc: std.mem.Allocator, out: []f32, inp: []const f32, w: []c
         }
     }
     const wview = dt.TensorView{ .bytes = std.mem.sliceAsBytes(w), .dtype = .f32, .shape = .{ cout, kk, 0, 0 }, .ndim = 2 };
-    // GEMM 结果布局 [T][Cout]，转置写入 [Cout][T]
     const gemm_out = try alloc.alloc(f32, t_out * cout);
     matMulPar(col, kk, cout, wview, bias, gemm_out, threads);
     for (0..cout) |oc| {
@@ -261,7 +250,6 @@ fn lnRowFn(ctx: *LnRowsCtx, r: usize) void {
     kern.layerNorm(ctx.out[r * ctx.dim ..][0..ctx.dim], ctx.inp[r * ctx.dim ..][0..ctx.dim], ctx.weight, ctx.bias, ctx.eps);
 }
 
-/// 多行 LayerNorm 按行并行（每行独立计算，结果与线程数无关）。
 pub fn layerNormRows(out: []f32, inp: []const f32, weight: []const f32, bias: ?[]const f32, eps: f32, dim: usize, threads: usize) void {
     const rows = @divTrunc(inp.len, dim);
     var ctx = LnRowsCtx{ .out = out, .inp = inp, .weight = weight, .bias = bias, .eps = eps, .dim = dim };

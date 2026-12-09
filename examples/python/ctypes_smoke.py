@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""zstt C ABI 的 Python ctypes 消费者示例（无需编译绑定）。
-
-用法: python3 examples/python/ctypes_smoke.py [zig-out/lib 路径]
-"""
+"""Python ctypes consumer smoke test for the zstt C ABI."""
 import ctypes
 import os
 import sys

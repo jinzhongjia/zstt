@@ -1,4 +1,3 @@
-//! dtype 枚举、半精度转换、量化块反量化与张量视图（loader 与 kernels 共用）。
 const std = @import("std");
 
 pub const LoadError = error{
@@ -24,7 +23,6 @@ pub const DType = enum {
     q4_k,
     unknown,
 
-    /// safetensors 名称 → dtype（仅推理需要的浮点类型；整数类型返回 unknown 并在加载时拒绝）。
     pub fn fromSafetensors(name: []const u8) DType {
         if (std.mem.eql(u8, name, "F32")) return .f32;
         if (std.mem.eql(u8, name, "F16")) return .f16;
@@ -35,13 +33,12 @@ pub const DType = enum {
         return switch (dt) {
             .f32 => 4,
             .f16, .bf16 => 2,
-            .q8_0 => null, // 按块（32 元素/34 字节）
-            .q4_0 => null, // 按块（32 元素/18 字节）
-            .q4_k => null, // 按块（256 元素/144 字节）
+            .q8_0 => null,
+            .q4_0 => null,
+            .q4_k => null,
             .unknown => null,
         };
     }
-    /// 量化块的元素个数与字节数。
     pub fn blockInfo(dt: DType) ?struct { elems: usize, bytes: usize } {
         return switch (dt) {
             .q8_0 => .{ .elems = 32, .bytes = 34 },
@@ -72,7 +69,6 @@ pub const TensorView = struct {
     pub fn dim(self: TensorView, i: usize) usize {
         return if (i < self.ndim) self.shape[i] else 1;
     }
-    /// 校验字节长度与 dtype/shape 一致（量化按块向上取整到块边界由调用方保证整行对齐）。
     pub fn validate(self: TensorView) LoadError!void {
         const n = try self.numel();
         if (self.dtype.blockInfo()) |bi| {
@@ -88,7 +84,6 @@ pub const TensorView = struct {
         if (need[1] != 0) return error.ShapeOverflow;
         if (self.bytes.len != need[0]) return error.OffsetOutOfBounds;
     }
-    /// 标量张量（0 维/1 元素）读 f32。
     pub fn scalarF32(self: TensorView) ?f32 {
         if (self.bytes.len == 0) return null;
         return switch (self.dtype) {
@@ -98,7 +93,6 @@ pub const TensorView = struct {
             else => null,
         };
     }
-    /// 按扁平索引读浮点值（f32/f16/bf16；量化类型返回 0，量化路径走 kernels 块解包）。
     pub fn valueAtF32(self: TensorView, idx: usize) f32 {
         return switch (self.dtype) {
             .f32 => @as(f32, @bitCast(readU32(self.bytes[idx * 4 ..]))),
@@ -107,7 +101,6 @@ pub const TensorView = struct {
             else => 0,
         };
     }
-    /// 小张量展开为 f32 切片（norm/bias 等）；大矩阵不要用（matmul 内核直读源 dtype）。
     pub fn materializeF32(self: TensorView, alloc: std.mem.Allocator) LoadError![]f32 {
         const n = try self.numel();
         if (self.dtype == .f32) {
@@ -140,7 +133,6 @@ pub fn readI64(b: []const u8) i64 {
     return std.mem.readInt(i64, b[0..8], .little);
 }
 
-/// IEEE754 half → f32（标准位运算，无查表）。
 pub fn f16ToF32(h: u16) f32 {
     const sign: u32 = @as(u32, h & 0x8000) << 16;
     const exp = (h >> 10) & 0x1F;
@@ -150,7 +142,6 @@ pub fn f16ToF32(h: u16) f32 {
         if (frac == 0) {
             bits = sign;
         } else {
-            // 次正规数：归一化
             var e: i32 = -1;
             var f: u32 = frac;
             while ((f & 0x0400) == 0) {
@@ -178,7 +169,6 @@ pub fn f32ToF16(f: f32) u16 {
         if (exp < -10) return sign;
         var m = frac | 0x800000;
         const shift: u5 = @intCast(14 - exp);
-        // round to nearest even
         const lsb = (m >> shift) & 1;
         const rem = m & ((@as(u32, 1) << shift) - 1);
         const half: u32 = @as(u32, 1) << (shift - 1);
@@ -186,12 +176,10 @@ pub fn f32ToF16(f: f32) u16 {
         if (rem > half or (rem == half and lsb != 0)) m += 1;
         return sign | @as(u16, @intCast(m));
     }
-    // normal: round to nearest even on low 13 bits
     var m = frac >> 13;
     const rem = frac & 0x1FFF;
     if (rem > 0x1000 or (rem == 0x1000 and (m & 1) != 0)) m += 1;
     if (m >= 0x400) {
-        // 溢出到下一指数
         if (exp + 1 >= 31) return sign | 0x7C00;
         return sign | @as(u16, @intCast(@as(u16, @intCast(exp + 1)) << 10));
     }
@@ -207,7 +195,6 @@ pub fn f32ToBf16(f: f32) u16 {
     return @intCast((bits +% round) >> 16);
 }
 
-/// Q8_0 块解包到 out（32 个值），块长 34 字节。
 pub fn dequantQ8_0(block: []const u8, out: []f32) void {
     const scale = f16ToF32(readU16(block));
     for (0..32) |i| {
@@ -215,7 +202,6 @@ pub fn dequantQ8_0(block: []const u8, out: []f32) void {
         out[i] = scale * @as(f32, @floatFromInt(v));
     }
 }
-/// Q4_0 块（32 元素/18 字节）：前 2 字节 scale，其后每字节低/高半字各一值，值域 [-8,7]。
 pub fn dequantQ4_0(block: []const u8, out: []f32) void {
     const scale = f16ToF32(readU16(block));
     for (0..16) |i| {
@@ -226,7 +212,6 @@ pub fn dequantQ4_0(block: []const u8, out: []f32) void {
         out[i * 2 + 1] = scale * @as(f32, @floatFromInt(hi - 8));
     }
 }
-/// Q4_K 超块（256 元素/144 字节）：d(f16)、dmin(f16)、scales[12] 6bit 打包、qs[128] 4bit。
 pub fn dequantQ4K(block: []const u8, out: []f32) void {
     const d = f16ToF32(readU16(block[0..2]));
     const dmin = f16ToF32(readU16(block[2..4]));
@@ -234,7 +219,6 @@ pub fn dequantQ4K(block: []const u8, out: []f32) void {
     const qs = block[16..144];
     var sc: [8]f32 = undefined;
     var mn: [8]f32 = undefined;
-    // 每组 32 元素。scale/min 由 scales[12] 以 6bit 小端序编码，依次解出 16 个 6bit 值。
     var vals: [16]u6 = undefined;
     const pk: u96 = @as(u96, @bitCast(@as([12]u8, scales_bytes.*)));
     for (0..16) |i| {
@@ -244,7 +228,6 @@ pub fn dequantQ4K(block: []const u8, out: []f32) void {
         sc[g] = @as(f32, @floatFromInt(vals[g])) * d;
         mn[g] = @as(f32, @floatFromInt(vals[g + 8])) * dmin;
     }
-    // qs 打包顺序：元素 idx 取 byte idx/2 的低/高半字（见上方说明与 DESIGN 的未验证标注）。
     for (0..256) |idx| {
         const byte_idx = idx / 2;
         const byte = qs[byte_idx];
@@ -263,7 +246,6 @@ test "half roundtrip" {
     try std.testing.expectEqual(@as(f32, -2.0), f16ToF32(0xC000));
     try std.testing.expectEqual(@as(f32, 0.5), bf16ToF32(0x3F00));
     try std.testing.expectEqual(bf16ToF32(f32ToBf16(1.5)), @as(f32, 1.5));
-    // Q8_0 块
     var blk: [34]u8 = undefined;
     @memset(&blk, 0);
     std.mem.writeInt(u16, blk[0..2], f32ToF16(0.5), .little);

@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Qwen3-ASR 配置/前端对照（纯标准库）。
-
-验证：config 家族识别（qwen3_asr）、128 mel 且丢弃末帧不补齐 3000 的帧数口径。
-逐块 Conv2D / 104 窗口注意力 / QK RMSNorm+NeoX RoPE 的逐层数值 parity 需要真实
-Qwen3-ASR-0.6B 权重与 torch 环境，本脚本不宣称该项（见 DESIGN §10）。
-
-用法: python3 tools/parity_qwen_asr.py [zstt 二进制路径]
-"""
+"""Qwen3-ASR config/frontend check (stdlib only)."""
 import json
 import math
 import os

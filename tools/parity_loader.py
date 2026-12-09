@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""加载器对照（纯标准库）：生成玩具 safetensors 目录，检查 `zstt inspect` 的家族识别与超参。
-
-用法: python3 tools/parity_loader.py [zstt 二进制路径]
-"""
+"""Loader check: toy safetensors dir + zstt inspect (stdlib only)."""
 import json
 import os
 import struct
@@ -50,8 +47,6 @@ def main():
         assert "family: whisper" in out, out
         assert "d_model=384" in out and "n_mels=80" in out and "vocab=51865" in out, out
 
-        # 畸形 config.json 应报错而不是崩溃（inspect 只读配置；权重头校验在加载路径，
-        # 由单测的截断/头长上限用例与 tests/integration.zig 变异测试覆盖）
         with open(os.path.join(model_dir, "config.json"), "w") as f:
             f.write("{not json")
         proc = subprocess.run([exe, "inspect", "--model", model_dir], capture_output=True, text=True, timeout=60)

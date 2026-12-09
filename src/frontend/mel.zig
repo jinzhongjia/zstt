@@ -1,8 +1,3 @@
-//! Slaney 风格 log-mel 前端（Whisper / Cohere / Qwen3-ASR 共用参数化实现）。
-//! Framing：两端零填充 n_fft/2（center），周期 Hann 窗，未归一化 FFT，功率谱 |X|²，
-//! log10(max(·,1e-10))（与 HF 一致，不乘 10），动态范围 max(x, max−8)，归一化 (x+4)/4（可关）。
-//! Whisper 目标帧数在调用方以 target_frames=3000 请求；Qwen 以 drop_last_frame 请求；
-//! Cohere 自然帧数。口径与 tools/parity_mel.py 一致。
 const std = @import("std");
 const fft = @import("fft.zig");
 
@@ -15,15 +10,15 @@ pub const Params = struct {
     n_mels: u32 = 80,
     fmin: f32 = 0,
     fmax: f32 = 8000,
-    target_frames: u32 = 0, // 0 = 自然帧数；>0 补零/截断到该帧数
+    target_frames: u32 = 0,
     drop_last_frame: bool = false,
-    normalize: bool = true, // 动态范围 +(x+4)/4；某些前端（Cohere）构造时可关（仍执行 log10）
-    pad_mode: PadMode = .zero, // whisper=reflect_start（pad_or_trim 后左 reflect）、qwen=reflect_both、cohere=zero
-    win_length: u32 = 0, // 0 = n_fft；Cohere 为 400（n_fft=512）
-    window_periodic: bool = true, // false = 对称窗（Cohere）
-    preemphasis: f32 = 0, // Cohere 0.97
-    log_kind: LogKind = .log10, // Cohere 用自然对数 + 2^-24 守护
-    per_bin_normalize: bool = false, // Cohere：逐 bin 时间均值/方差归一化（掩码最后一帧）
+    normalize: bool = true,
+    pad_mode: PadMode = .zero,
+    win_length: u32 = 0,
+    window_periodic: bool = true,
+    preemphasis: f32 = 0,
+    log_kind: LogKind = .log10,
+    per_bin_normalize: bool = false,
 };
 
 pub const LogKind = enum { log10, ln };
@@ -38,12 +33,11 @@ fn reflectIndex(idx: i64, len: usize) usize {
 }
 
 pub const Mel = struct {
-    data: []const f32, // 行主序 [frames][n_mels]
+    data: []const f32,
     frames: usize,
     n_mels: usize,
 };
 
-/// Slaney：1000 Hz 以下线性（mel = f·3/200），以上对数段。
 pub fn hzToMel(f: f32) f32 {
     if (f < 1000.0) return f * (3.0 / 200.0);
     return 15.0 + 27.0 * @log(f / 1000.0) / @log(@as(f32, 6.4));
@@ -53,7 +47,6 @@ pub fn melToHz(m: f32) f32 {
     return 1000.0 * std.math.pow(f32, 6.4, (m - 15.0) / 27.0);
 }
 
-/// 构建滤波器组 [n_mels][n_fft/2+1]（Slaney 面积归一，与 librosa 一致）。
 pub fn buildFilterbank(alloc: std.mem.Allocator, p: Params) error{OutOfMemory}![]f32 {
     const n_freqs: usize = @as(usize, p.n_fft) / 2 + 1;
     const fb = try alloc.alloc(f32, @as(usize, p.n_mels) * n_freqs);
@@ -88,7 +81,6 @@ pub fn buildFilterbank(alloc: std.mem.Allocator, p: Params) error{OutOfMemory}![
 }
 
 pub fn naturalFrames(sample_count: usize, p: Params) usize {
-    // center 零填充后：1 + floor(len / hop)
     return 1 + sample_count / @as(usize, p.hop);
 }
 
@@ -102,7 +94,6 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
     const fb = try buildFilterbank(alloc, p);
     defer alloc.free(fb);
     const win_len: usize = if (p.win_length == 0) n_fft else p.win_length;
-    // 预加重（Cohere）：y[0]=x[0]，y[n]=x[n]-a·x[n-1]。
     var src_samples = samples;
     var emphasized: ?[]f32 = null;
     if (p.preemphasis != 0) {
@@ -127,7 +118,6 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
     const win = try alloc.alloc(f32, win_len);
     defer alloc.free(win);
     for (0..win_len) |i| {
-        // Hann：周期（whisper/qwen）或对称（cohere, periodic=False）
         const denom: f32 = if (p.window_periodic) @floatFromInt(win_len) else @floatFromInt(@max(win_len - 1, 1));
         win[i] = 0.5 - 0.5 * @cos(2.0 * std.math.pi * @as(f32, @floatFromInt(i)) / denom);
     }
@@ -144,7 +134,6 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
         .ln => @log(@as(f32, 5.9604645e-8)),
     };
     for (0..frames) |t| {
-        // 窗口与信号区间无交集且填充模式不会映回信号时整帧为零：直接填 log 地板值。
         const win_start: i64 = @as(i64, @intCast(t * hop)) - @as(i64, @intCast(half_win));
         const win_end: i64 = win_start + @as(i64, @intCast(win_len));
         const fully_outside = (win_end <= 0 or win_start >= len_i64);
@@ -187,8 +176,6 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
         }
     }
     if (p.per_bin_normalize and data.len > 0) {
-        // 与 CohereAsrFeatureExtractor 一致：有效帧数 = floor(len/hop)（最后一帧被掩码清零），
-        // 逐 bin 计算均值与方差（分母 T-1），y=(x-mean)/(std+1e-5)，掩码外帧置 0。
         const valid: usize = if (p.target_frames > 0) frames else @min(frames, src_samples.len / @max(hop, 1));
         if (valid > 1) {
             for (0..p.n_mels) |m| {
@@ -228,7 +215,6 @@ test "mel long signal burst frame" {
     }
     const mel = try computeLogMel(a, samples, .{ .n_mels = 80, .normalize = false });
     defer a.free(mel.data);
-    // 160Hz 正弦突发在 bin4 的 log10 mel 应约 log10(26.9)=1.43（防 ×10 回归）。
     try std.testing.expectApproxEqAbs(@as(f32, 1.43), mel.data[3 * 80 + 4], 0.15);
     var mx: f32 = -1e30;
     for (mel.data) |v| mx = @max(mx, v);
@@ -240,7 +226,6 @@ test "mel frames and filterbank" {
     try std.testing.expectEqual(@as(usize, 101), naturalFrames(16000, Params{}));
     const fb = try buildFilterbank(a, Params{ .n_mels = 80 });
     defer a.free(fb);
-    // 首个滤波器峰值应在低频，末个在高频（峰位单调递增的大致检查）
     const n_freqs: usize = 201;
     var prev_peak: usize = 0;
     var ok = true;
@@ -262,13 +247,11 @@ test "mel frames and filterbank" {
     const mel = try computeLogMel(a, samples, .{ .n_mels = 80, .target_frames = 300, .drop_last_frame = false });
     defer a.free(mel.data);
     try std.testing.expectEqual(@as(usize, 300), mel.frames);
-    // 440Hz 能量应集中在低 mel 段（bin < 30 有明显高于高频段的值）
     var lo: f32 = 0;
     var hi: f32 = 0;
     for (0..30) |m| lo = @max(lo, mel.data[10 * 80 + m]);
     for (60..80) |m| hi = @max(hi, mel.data[10 * 80 + m]);
     try std.testing.expect(lo > hi);
-    // Qwen 口径：丢末帧 => 100 帧/秒
     const q = try computeLogMel(a, samples, .{ .n_mels = 128, .drop_last_frame = true });
     defer a.free(q.data);
     try std.testing.expectEqual(@as(usize, 100), q.frames);

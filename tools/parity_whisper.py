@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""Whisper 玩具权重端到端对照（纯标准库）。
-
-生成与 tests/integration.zig 同构的 tiny 配置玩具目录（合成权重），用 CLI 转写
-1 秒 440Hz 正弦波两次（threads=1 / threads=4），断言退出码 0 且输出逐字一致。
-注意：玩具权重验证的是代码路径与确定性，不是与官方权重的数值 parity
-（官方 parity 需要真实 whisper-tiny 权重与 torch 环境，见 DESIGN §9-10）。
-
-用法: python3 tools/parity_whisper.py [zstt 二进制路径]
-"""
+"""Whisper toy-weight end-to-end check: thread-count determinism (stdlib only)."""
 import json
 import math
 import os

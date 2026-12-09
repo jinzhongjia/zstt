@@ -1,8 +1,3 @@
-// zstt C ABI 的 Go (cgo) 消费者示例。
-//
-// 运行: zig build -Doptimize=ReleaseFast && \
-//   CGO_LDFLAGS="-L../../zig-out/lib -lzstt -Wl,-rpath,$PWD/../../zig-out/lib" \
-//   CGO_CFLAGS="-I../../include" go run main.go
 package main
 
 /*

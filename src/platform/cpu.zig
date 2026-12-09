@@ -1,6 +1,3 @@
-//! 运行时 CPU 特性检测（dispatch 选表用）：x86_64 用 CPUID + XGETBV；
-//! aarch64 用 builtin.cpu.features（链接 libc 时 Linux 可读 AT_HWCAP）；
-//! wasm32 看编译进 SIMD 模块的特性。检测失败一律回退基线标量。
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -60,7 +57,7 @@ fn detectX86() Features {
             : "memory"
         );
         const xcr0_val: u64 = (@as(u64, hi) << 32) | lo;
-        ymm_ok = (xcr0_val & 0x6) == 0x6; // XMM+YMM 状态
+        ymm_ok = (xcr0_val & 0x6) == 0x6;
     }
     const l7 = cpuid(7, 0);
     const avx2 = (l7.ebx >> 5) & 1 != 0;
@@ -113,7 +110,6 @@ fn detectUncached() Features {
     }
 }
 
-/// 每进程只检测一次并缓存（热路径高频调用；无锁快路径读原子位图）。
 pub fn detect() Features {
     if (detect_ready.load(.acquire)) return decodeFeatures(detect_bits.load(.monotonic));
     while (detect_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {

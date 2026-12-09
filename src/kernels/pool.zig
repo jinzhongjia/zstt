@@ -1,5 +1,3 @@
-//! 行级并行助手：按行区间切分，每行内部顺序固定 → 与线程数无关的确定性。
-//! 不支持线程的目标（freestanding / wasi 单线程 / spawn 失败）自动退化顺序执行。
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -29,7 +27,6 @@ fn Worker(comptime Ctx: type) type {
     };
 }
 
-/// 对 0..n 行并行调用 row_fn(ctx, row)。线程数由调用方传入（0 = 自动）。
 pub fn parRows(comptime Ctx: type, ctx: *Ctx, n: usize, threads: usize, comptime row_fn: anytype) void {
     var want = threads;
     if (want == 0) want = cpuCount();
@@ -45,7 +42,6 @@ pub fn parRows(comptime Ctx: type, ctx: *Ctx, n: usize, threads: usize, comptime
     var handles: std.ArrayList(std.Thread) = .empty;
     defer handles.deinit(std.heap.page_allocator);
     const chunk = (n + want - 1) / want;
-    // 预留容量：防止 append 重分配使已启动线程持有的 Worker 指针失效。
     workers.ensureTotalCapacity(std.heap.page_allocator, want) catch {
         for (0..n) |i| row_fn(ctx, i);
         return;
@@ -80,7 +76,6 @@ pub fn parRows(comptime Ctx: type, ctx: *Ctx, n: usize, threads: usize, comptime
     }
     for (handles.items) |h| h.join();
     if (!spawned_all) {
-        // spawn 中途失败：未覆盖行顺序补算（已启动行不重算）。
         var i = done_up_to;
         while (i < n) : (i += 1) row_fn(ctx, i);
     }

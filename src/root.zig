@@ -1,4 +1,3 @@
-//! zstt 公共 API 与 C ABI 导出（见 include/zstt.h、docs/DESIGN.md）。
 const std = @import("std");
 const build_options = @import("build_options");
 
@@ -19,7 +18,6 @@ pub const mel = @import("frontend/mel.zig");
 pub const tokenizer_mod = @import("tokenizer/tokenizer.zig");
 pub const predict = engine.predict;
 
-// ---- C ABI ----
 
 export fn zstt_version() [*:0]const u8 {
     const s: [*:0]const u8 = "0.1.0";

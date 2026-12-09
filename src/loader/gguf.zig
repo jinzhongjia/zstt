@@ -1,6 +1,3 @@
-//! 标准 GGUF v2/v3 解析与写出（纯 Zig）。解析全校验：魔数/版本、KV 数与字符串长上限、
-//! 元数据类型、张量名/维数/ne 溢出、块对齐后偏移边界。写出仅产出 F32 与 Q8_0，
-//! 供 `zstt quantize` 使用（见 docs/DESIGN.md）。
 const std = @import("std");
 const dt = @import("dtype.zig");
 const st = @import("safetensors.zig");
@@ -57,7 +54,6 @@ pub const MetaValue = union(enum) {
     pub const ArrayVal = struct {
         elem_type: u32,
         count: u64,
-        /// string 数组的字符串切片（仅 string 元素时非空，其余为数值摘要）。
         strings: []const []const u8 = &.{},
         first_int: i64 = 0,
         first_float: f64 = 0,
@@ -173,7 +169,6 @@ fn readMetaValue(r: *Reader, alloc: std.mem.Allocator) LoadError!MetaValue {
                 for (0..@as(usize, @intCast(cnt))) |i| arr[i] = try r.str();
                 strings = arr;
             } else {
-                // 跳过数值数组，仅记录首元素摘要。
                 var i: u64 = 0;
                 while (i < cnt) : (i += 1) {
                     const before = r.pos;
@@ -210,7 +205,6 @@ fn readMetaValue(r: *Reader, alloc: std.mem.Allocator) LoadError!MetaValue {
     };
 }
 
-/// 解析 GGUF 头+KV+张量信息到表；TensorView.bytes 指向数据区（按块校验长度）。
 pub fn loadGguf(alloc: std.mem.Allocator, file_bytes: []const u8, table: *st.TensorTable, out: *Parsed) LoadError!void {
     if (file_bytes.len < 24) return error.Truncated;
     if (!std.mem.eql(u8, file_bytes[0..4], "GGUF")) return error.InvalidHeader;
@@ -229,7 +223,6 @@ pub fn loadGguf(alloc: std.mem.Allocator, file_bytes: []const u8, table: *st.Ten
     while (i < n_kv) : (i += 1) {
         const key = try r.str();
         const val = try readMetaValue(&r, alloc);
-        // 键是 file_bytes 切片（随映射存活），不复制。
         meta.put(key, val) catch return error.OutOfMemory;
     }
     var alignment: u64 = 32;
@@ -255,7 +248,6 @@ pub fn loadGguf(alloc: std.mem.Allocator, file_bytes: []const u8, table: *st.Ten
         const offset = try r.u64v();
         infos[@intCast(i)] = .{ .name = name, .ne = ne, .n_dims = n_dims, .ty = ty, .offset = offset };
     }
-    // 数据起点对齐
     const data_start_raw = r.pos;
     const aligned64 = ( @as(u64, @intCast(data_start_raw)) + alignment - 1) / alignment * alignment;
     if (aligned64 > file_bytes.len) return error.Truncated;
@@ -266,7 +258,6 @@ pub fn loadGguf(alloc: std.mem.Allocator, file_bytes: []const u8, table: *st.Ten
         const info = infos[ti];
         const gtype: GgmlType = std.enums.fromInt(GgmlType, @as(u32, @intCast(info.ty))) orelse return error.UnsupportedDtype;
         const dtype = gtype.toDType() orelse return error.UnsupportedDtype;
-        // GGUF ne 为逆序：逻辑 shape = 反转 ne[0..n_dims]
         var shape: [4]usize = .{ 0, 0, 0, 0 };
         var d: u32 = 0;
         while (d < info.n_dims) : (d += 1) {
@@ -299,13 +290,10 @@ pub fn loadGguf(alloc: std.mem.Allocator, file_bytes: []const u8, table: *st.Ten
     out.* = .{ .meta = meta, .alignment = alignment, .data_start = aligned, .version = version };
 }
 
-// ---------- 写出（quantize） ----------
 
 pub const WriteEntry = struct {
     name: []const u8,
-    /// 逻辑 shape（与 safetensors 语义一致）；写出时反转为 ne。
     shape: []const usize,
-    /// F32 数据（行主序，最后一维最内）。
     data: []const f32,
     quantize_q8_0: bool,
 };
@@ -313,7 +301,6 @@ pub const WriteEntry = struct {
 pub const MetaKV = struct { k: []const u8, v: i64 };
 pub const MetaStrArray = struct { k: []const u8, values: []const []const u8 };
 
-/// 写出 GGUF v3：元数据含 general.architecture 与调用方键，2D 且内维%32==0 的张量可 Q8_0。
 pub fn writeGguf(alloc: std.mem.Allocator, architecture: []const u8, extra_meta: []const MetaKV, entries: []const WriteEntry) LoadError![]u8 {
     return writeGgufMeta(alloc, architecture, extra_meta, &.{}, entries);
 }
@@ -324,28 +311,26 @@ pub fn writeGgufMeta(alloc: std.mem.Allocator, architecture: []const u8, extra_m
     const w = &out_list;
     w.appendSlice(alloc, "GGUF") catch return error.OutOfMemory;
     putU32(alloc, w, 3);
-    // kv 数量：architecture(str) + alignment(u32) + extra(i64) + 字符串数组
     putU64(alloc, w, @intCast(2 + extra_meta.len + str_arrays.len));
     putU64(alloc, w, @intCast(entries.len));
     putStr(alloc, w, "general.architecture");
-    putU32(alloc, w, 8); // string
+    putU32(alloc, w, 8);
     putStr(alloc, w, architecture);
     putStr(alloc, w, "general.alignment");
-    putU32(alloc, w, 4); // uint32
+    putU32(alloc, w, 4);
     putU32(alloc, w, 32);
     for (extra_meta) |m| {
         putStr(alloc, w, m.k);
-        putU32(alloc, w, 5); // int32 域内以 i64 写入需匹配类型：用 int32 并断言范围
+        putU32(alloc, w, 5);
         putU32(alloc, w, @bitCast(@as(i32, @intCast(m.v))));
     }
     for (str_arrays) |sa| {
         putStr(alloc, w, sa.k);
-        putU32(alloc, w, 9); // array
-        putU32(alloc, w, 8); // elem string
+        putU32(alloc, w, 9);
+        putU32(alloc, w, 8);
         putU64(alloc, w, @intCast(sa.values.len));
         for (sa.values) |s| putStr(alloc, w, s);
     }
-    // 张量信息
     var offset: u64 = 0;
     const offsets = alloc.alloc(u64, entries.len) catch return error.OutOfMemory;
     defer alloc.free(offsets);
@@ -365,9 +350,6 @@ pub fn writeGgufMeta(alloc: std.mem.Allocator, architecture: []const u8, extra_m
         putU32(alloc, w, if (e.quantize_q8_0 and e.shape.len == 2) 8 else 0);
         putU64(alloc, w, offsets[eidx]);
     }
-    // 对齐到 32 后写偏移——注意偏移须在写信息时已知，上面按对齐后累计，
-    // 但文件当前 pos 的实际起点要同样对齐：先对齐填充再写数据。
-    // 注：偏移变量在信息之后添加了对齐，数据区起始亦对齐到 32，因此相对偏移一致。
     while (out_list.items.len % 32 != 0) w.append(alloc, 0) catch return error.OutOfMemory;
     for (entries, 0..) |e, idx| {
         while (out_list.items.len % 32 != 0 and idx > 0) w.append(alloc, 0) catch return error.OutOfMemory;
@@ -382,8 +364,6 @@ pub fn writeGgufMeta(alloc: std.mem.Allocator, architecture: []const u8, extra_m
             }
         }
     }
-    // 修正：张量信息中的偏移必须与实际写入时的对齐一致。
-    // 由于条目顺序写出且每个 Q8 条目后对齐，与 offsets 计算一致（首条目偏移 0）。
     return w.toOwnedSlice(alloc) catch return error.OutOfMemory;
 }
 
@@ -412,7 +392,6 @@ fn putStr(alloc: std.mem.Allocator, w: *std.ArrayList(u8), s: []const u8) void {
     w.appendSlice(alloc, s) catch unreachable;
 }
 fn writeQ8_0(alloc: std.mem.Allocator, w: *std.ArrayList(u8), e: WriteEntry) void {
-    // 内维 %32 已在调用方保证
     var i: usize = 0;
     while (i < e.data.len) : (i += 32) {
         var mx: f32 = 0;
@@ -464,7 +443,6 @@ test "gguf roundtrip f32 and q8" {
     const wv = t2.getRequired("w") catch unreachable;
     try std.testing.expectEqual(dt.DType.q8_0, wv.dtype);
     try std.testing.expectEqual(@as(usize, 68), wv.bytes.len);
-    // 畸形魔数
     var bad = try a.dupe(u8, b2);
     defer a.free(bad);
     bad[0] = 'X';

@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Cohere Transcribe 2.0 配置/前端对照（纯标准库）。
-
-验证：config 家族识别（cohere_asr_v2）、128 mel 前端帧数口径。
-FastConformer 编码器/解码器逐层数值 parity 需要真实 cohere-transcribe-2.0-nano
-权重与 torch 环境，本脚本不宣称该项（见 DESIGN §10）。
-
-用法: python3 tools/parity_cohere.py [zstt 二进制路径]
-"""
+"""Cohere config/frontend check (stdlib only)."""
 import json
 import math
 import os
@@ -47,7 +40,6 @@ def main():
                               capture_output=True, text=True, timeout=120)
         first = proc.stdout.splitlines()[0] if proc.stdout else ""
         print(first)
-        # mel-dump 固定 drop-last: 1 秒音频自然帧 101 -> 100
         assert "frames=100" in first and "n_mels=128" in first, first
     print("parity_cohere OK (config/frontend only; encoder/decoder layer parity needs real weights)")
 
