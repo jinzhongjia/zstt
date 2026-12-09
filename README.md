@@ -24,7 +24,8 @@ Targets: `x86_64-windows-gnu`, `aarch64-macos`, `x86_64-macos`,
 
 Options: `-Doptimize`, `-Dbuild-lib`, `-Denable-avxvnni`, `-Denable-vulkan`,
 `-Dwasm-threads`. CLI: `--threads N`, `--lang auto|xx`, `--max-tokens N`,
-`--full-padding`, `--no-gpu`, `--debug`.
+`--trim-padding` (Whisper: encode only the real audio frames; faster but
+prone to repetition, default is standard 30 s padding), `--no-gpu`, `--debug`.
 
 ## C ABI
 
