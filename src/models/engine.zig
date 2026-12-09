@@ -181,7 +181,12 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
         } else |_| {}
     }
     try loadDirWeights(io, alloc, path, &table, &mapped);
+    const tok_t0 = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
     const tok = try loadTokenizerForDir(io, alloc, path);
+    if (options.debug_dump) {
+        const t1 = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
+        std.debug.print("[timing] tokenizer load {d:.1}ms\n", .{@as(f64, @floatFromInt(t1 - tok_t0)) / 1e6});
+    }
     var eng = Engine{
         .io = io,
         .alloc = alloc,

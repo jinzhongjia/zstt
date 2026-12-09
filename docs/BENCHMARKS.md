@@ -88,6 +88,21 @@ Notes:
 - Outputs on all 28 FLEURS clips are byte-identical before/after for
   Whisper and Cohere (CPU and GPU).
 
+## A/B: Linux-side optimization series vs 310fb8d (this machine, 4 threads, best of 2)
+
+| Workload | 310fb8d | HEAD | Delta |
+|---|---|---|---|
+| whisper en, `--full-padding` | 0.29 s | 0.21 s | 1.4x |
+| whisper en, default | 0.14 s (trim) | 0.22 s (full-pad default) | semantic change, still < sherpa 0.29 s |
+| cohere en | 1.27 s | 0.71 s | 1.8x |
+| qwen en | 5.56 s | 2.70 s | 2.1x |
+
+Changes: dynamic-block thread pool, register-blocked CPU GEMM (f32/bf16),
+vectorized attention/transcendentals, batched Qwen prefill, 2-row GPU GEMM
+shader (K-tile 32), whisper default back to exact 3000-frame padding with
+chunked long audio in both modes. No regressions under equal settings;
+tokenizer load measured at ~18 ms (not a bottleneck).
+
 ## Real-weight validation
 
 - whisper-tiny: English transcript exact (auto and `--lang en`); encoder/decoder match independent NumPy references layer by layer. Frontend matches torchaudio slaney at 2.4e-05 max.
