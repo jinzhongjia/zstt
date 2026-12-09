@@ -371,6 +371,68 @@ pub fn llmStep(
     stt.pos = pos + 1;
 }
 
+pub fn llmPrefill(
+    self: *const QwenModel,
+    alloc: std.mem.Allocator,
+    stt: *LlmState,
+    x: []f32,
+    threads: u32,
+) LoadError!void {
+    const cfg = self.cfg;
+    const d: usize = cfg.hidden_size;
+    const q_heads: usize = cfg.text_heads;
+    const kv_heads: usize = cfg.text_kv_heads;
+    const hd: usize = if (cfg.head_dim != 0) cfg.head_dim else d / q_heads;
+    const eps: f32 = @floatCast(cfg.rms_eps);
+    if (d == 0 or x.len % d != 0) return error.DimensionMismatch;
+    const seq_len = x.len / d;
+    if (seq_len == 0 or stt.pos != 0 or seq_len > stt.max_pos) return error.DimensionMismatch;
+    const kv_dim = kv_heads * hd;
+    const q_dim = q_heads * hd;
+    const scores = try alloc.alloc(f32, seq_len);
+    const cos_sin = try alloc.alloc(f32, hd);
+    for (self.llm_layers, 0..) |*layer, li| {
+        const hbuf = try alloc.alloc(f32, x.len);
+        dispatch.rmsNormRows(hbuf, x, layer.input_ln_w, eps, d, threads);
+        const qbuf = try alloc.alloc(f32, seq_len * q_dim);
+        const kbuf = try alloc.alloc(f32, seq_len * kv_dim);
+        const vbuf = try alloc.alloc(f32, seq_len * kv_dim);
+        dispatch.matMulPar(hbuf, d, q_dim, layer.q_w, null, qbuf, threads);
+        dispatch.matMulPar(hbuf, d, kv_dim, layer.k_w, null, kbuf, threads);
+        dispatch.matMulPar(hbuf, d, kv_dim, layer.v_w, null, vbuf, threads);
+        dispatch.rmsNormRows(qbuf, qbuf, layer.q_norm_w, eps, hd, threads);
+        dispatch.rmsNormRows(kbuf, kbuf, layer.k_norm_w, eps, hd, threads);
+        for (0..seq_len) |pos| {
+            ropeTable(pos, hd, cfg.rope_theta, cos_sin[0 .. hd / 2], cos_sin[hd / 2 ..][0 .. hd / 2]);
+            const cs = cos_sin[0 .. hd / 2];
+            const sn = cos_sin[hd / 2 ..][0 .. hd / 2];
+            for (0..q_heads) |hh| ropeNeox(qbuf[(pos * q_heads + hh) * hd ..][0..hd], cs, sn);
+            for (0..kv_heads) |hh| ropeNeox(kbuf[(pos * kv_heads + hh) * hd ..][0..hd], cs, sn);
+        }
+        const cache_base = li * stt.max_pos * kv_dim;
+        @memcpy(stt.self_k[cache_base..][0..seq_len * kv_dim], kbuf);
+        @memcpy(stt.self_v[cache_base..][0..seq_len * kv_dim], vbuf);
+        const sk = stt.self_k[cache_base..][0..seq_len * kv_dim];
+        const sv = stt.self_v[cache_base..][0..seq_len * kv_dim];
+        const att = try alloc.alloc(f32, seq_len * q_dim);
+        attentionGQA(att, qbuf, sk, sv, seq_len, seq_len, q_heads, kv_heads, hd, true, 0, scores);
+        const tmp = try alloc.alloc(f32, x.len);
+        dispatch.matMulPar(att, q_dim, d, layer.o_w, null, tmp, threads);
+        dispatch.addInPlace(x, tmp);
+        dispatch.rmsNormRows(hbuf, x, layer.post_ln_w, eps, d, threads);
+        const ff: usize = layer.gate_w.dim(0);
+        const gate = try alloc.alloc(f32, seq_len * ff);
+        const up = try alloc.alloc(f32, seq_len * ff);
+        const act = try alloc.alloc(f32, seq_len * ff);
+        dispatch.matMulPar(hbuf, d, ff, layer.gate_w, null, gate, threads);
+        dispatch.matMulPar(hbuf, d, ff, layer.up_w, null, up, threads);
+        dispatch.swiglu(act, gate, up);
+        dispatch.matMulPar(act, ff, d, layer.down_w, null, tmp, threads);
+        dispatch.addInPlace(x, tmp);
+    }
+    stt.pos = seq_len;
+}
+
 fn ropeTable(pos: usize, head_dim: usize, theta: f64, cos_out: []f32, sin_out: []f32) void {
     const half = head_dim / 2;
     for (0..half) |i| {
@@ -400,16 +462,17 @@ fn attentionGQA(out: []f32, q: []const f32, kk: []const f32, vv: []const f32, tq
         for (0..q_heads) |h| {
             const kvh = @min(h / group, kv_heads - 1);
             const sc = scores[0..allowed];
+            const qseg = q[t * q_heads * head_dim + h * head_dim ..][0..head_dim];
             for (0..allowed) |s| {
-                var acc: f32 = 0;
-                for (0..head_dim) |j| acc += q[t * q_heads * head_dim + h * head_dim + j] * kk[s * kv_heads * head_dim + kvh * head_dim + j];
-                sc[s] = acc * scale;
+                sc[s] = dispatch.dotF32(qseg, kk[s * kv_heads * head_dim + kvh * head_dim ..][0..head_dim]) * scale;
             }
             dispatch.softmaxInPlace(sc);
-            for (0..head_dim) |j| {
-                var acc: f32 = 0;
-                for (0..allowed) |s| acc += sc[s] * vv[s * kv_heads * head_dim + kvh * head_dim + j];
-                out[t * q_heads * head_dim + h * head_dim + j] = acc;
+            const out_seg = out[t * q_heads * head_dim + h * head_dim ..][0..head_dim];
+            @memset(out_seg, 0);
+            for (0..allowed) |s| {
+                const w = sc[s];
+                const vs = vv[s * kv_heads * head_dim + kvh * head_dim ..][0..head_dim];
+                for (0..head_dim) |j| out_seg[j] += w * vs[j];
             }
         }
     }
