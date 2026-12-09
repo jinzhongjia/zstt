@@ -313,8 +313,16 @@ fn melParamsFor(self: *Engine) melmod.Params {
             p.pad_mode = .reflect_start;
         },
         .cohere_asr_v2 => {
+            // Kaldi 风格：512 FFT / 400 窗（对称）/ 预加重 0.97 / ln(mel+2^-24)，无归一化。
             p.n_mels = self.config.cohere.n_mels;
             p.pad_mode = .zero;
+            p.n_fft = 512;
+            p.win_length = 400;
+            p.window_periodic = false;
+            p.preemphasis = 0.97;
+            p.log_kind = .ln;
+            p.normalize = false;
+            p.per_bin_normalize = true;
         },
         .qwen3_asr => {
             p.n_mels = 128;
@@ -399,12 +407,12 @@ fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize)
     while (start < samples.len) {
         var end = @min(start + max_len, samples.len);
         if (end < samples.len) {
-            // 在 end 之后 5s 窗口内找最低 RMS 的 100ms 边界点
-            const search_end = @min(end + 5 * 16000, samples.len);
+            // 与处理器一致：在 [end-5s, end] 内找最低 RMS 的 100ms 窗口起点。
+            const search_start = @max(start + 1, end -| 5 * 16000);
             var best = end;
             var best_rms: f32 = std.math.inf(f32);
-            var pos = end;
-            while (pos + 1600 <= search_end) : (pos += 1600) {
+            var pos = search_start;
+            while (pos + 1600 <= end) : (pos += 1600) {
                 var ss: f32 = 0;
                 for (samples[pos .. pos + 1600]) |v| ss += v * v;
                 const rms = @sqrt(ss / 1600.0);
@@ -413,7 +421,7 @@ fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize)
                     best = pos;
                 }
             }
-            end = best;
+            end = @max(best, start + 1);
         }
         try ranges.append(alloc, .{ .start = start, .end = end });
         start = end;
@@ -437,18 +445,57 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
             const m = &(self.cohere_model orelse return error.UnsupportedFormat);
             ids = try cohere.transcribe(m, alloc, mel, &self.tokenizer, lang, params);
             const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
-            return try trimText(self.alloc, text);
+            // SentencePiece 风格空格标记 ▁(U+2581) → 空格，并去掉开头的空格（Strip start=1）。
+            var cleaned: std.ArrayList(u8) = .empty;
+            defer cleaned.deinit(alloc);
+            var i: usize = 0;
+            while (i < text.len) {
+                if (i + 2 < text.len and text[i] == 0xE2 and text[i + 1] == 0x96 and text[i + 2] == 0x81) {
+                    try cleaned.append(alloc, ' ');
+                    i += 3;
+                } else {
+                    try cleaned.append(alloc, text[i]);
+                    i += 1;
+                }
+            }
+            var trimmed = cleaned.items;
+            while (trimmed.len > 0 and trimmed[0] == ' ') trimmed = trimmed[1..];
+            return try trimText(self.alloc, trimmed);
         },
         .qwen3_asr => {
             const m = &(self.qwen_model orelse return error.UnsupportedFormat);
-            const text = try transcribeQwen(self, alloc, m, mel, params);
+            const text = try transcribeQwen(self, alloc, m, mel, lang, params);
             return try trimText(self.alloc, text);
         },
         .unknown => return error.UnsupportedFormat,
     }
 }
 
-fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenModel, mel: melmod.Mel, params: common.DecodeParams) ![]const u8 {
+fn qwenLangName(code: []const u8) []const u8 {
+    const table = [_]struct { code: []const u8, name: []const u8 }{
+        .{ .code = "en", .name = "English" },   .{ .code = "zh", .name = "Chinese" },
+        .{ .code = "yue", .name = "Cantonese" }, .{ .code = "ar", .name = "Arabic" },
+        .{ .code = "de", .name = "German" },    .{ .code = "fr", .name = "French" },
+        .{ .code = "es", .name = "Spanish" },   .{ .code = "pt", .name = "Portuguese" },
+        .{ .code = "id", .name = "Indonesian" }, .{ .code = "it", .name = "Italian" },
+        .{ .code = "ko", .name = "Korean" },    .{ .code = "ru", .name = "Russian" },
+        .{ .code = "th", .name = "Thai" },      .{ .code = "vi", .name = "Vietnamese" },
+        .{ .code = "ja", .name = "Japanese" },  .{ .code = "tr", .name = "Turkish" },
+        .{ .code = "hi", .name = "Hindi" },     .{ .code = "ms", .name = "Malay" },
+        .{ .code = "nl", .name = "Dutch" },     .{ .code = "sv", .name = "Swedish" },
+        .{ .code = "da", .name = "Danish" },    .{ .code = "fi", .name = "Finnish" },
+        .{ .code = "pl", .name = "Polish" },    .{ .code = "cs", .name = "Czech" },
+        .{ .code = "fil", .name = "Filipino" }, .{ .code = "fa", .name = "Persian" },
+        .{ .code = "el", .name = "Greek" },     .{ .code = "ro", .name = "Romanian" },
+        .{ .code = "hu", .name = "Hungarian" }, .{ .code = "mk", .name = "Macedonian" },
+    };
+    for (table) |row| {
+        if (std.mem.eql(u8, code, row.code)) return row.name;
+    }
+    return code;
+}
+
+fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenModel, mel: melmod.Mel, lang: []const u8, params: common.DecodeParams) ![]const u8 {
     const tok = &self.tokenizer;
     const enc = try qwen.encodeAudio(m, alloc, mel, params.threads);
     const hidden: usize = self.config.qwen.hidden_size;
@@ -469,28 +516,33 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
             if (t.findSpecialOpt(name)) |id| try list.append(a, id);
         }
     }.f;
+    // HF chat_template 精确拼装（无 system 文本）：
+    // <|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|><|audio_pad|>×N<|audio_end|><|im_end|>\n<|im_start|>assistant\n
     try pushSpecial(&seq, tok, alloc, "<|im_start|>");
-    try pushText(&seq, tok, alloc, "system\nYou are a helpful assistant.\n");
+    try pushText(&seq, tok, alloc, "system\n");
     try pushSpecial(&seq, tok, alloc, "<|im_end|>");
     try pushText(&seq, tok, alloc, "\n");
     try pushSpecial(&seq, tok, alloc, "<|im_start|>");
     try pushText(&seq, tok, alloc, "user\n");
     try pushSpecial(&seq, tok, alloc, "<|audio_start|>");
-    var pad_pos: usize = seq.items.len;
-    _ = &pad_pos;
     var pi: usize = 0;
     while (pi < enc.len) : (pi += 1) try seq.append(alloc, pad_id);
     try pushSpecial(&seq, tok, alloc, "<|audio_end|>");
+    try pushSpecial(&seq, tok, alloc, "<|im_end|>");
     try pushText(&seq, tok, alloc, "\n");
     try pushSpecial(&seq, tok, alloc, "<|im_start|>");
     try pushText(&seq, tok, alloc, "assistant\n");
-    // <asr_text>：有则特殊 token，否则普通文本编码（解码后仍能按字面切分）
-    if (tok.findSpecialOpt("<asr_text>")) |aid| {
-        try seq.append(alloc, aid);
-    } else {
-        try pushText(&seq, tok, alloc, "<asr_text>");
+    // 强制语种时 prefill "language <NAME><asr_text>"；auto 时模型自行输出该前缀。
+    if (!std.mem.eql(u8, lang, "auto") and lang.len > 0) {
+        var lang_buf: [256]u8 = undefined;
+        const prefill = std.fmt.bufPrint(&lang_buf, "language {s}", .{qwenLangName(lang)}) catch return error.InvalidConfig;
+        try pushText(&seq, tok, alloc, prefill);
+        if (tok.findSpecialOpt("<asr_text>")) |aid| {
+            try seq.append(alloc, aid);
+        } else {
+            try pushText(&seq, tok, alloc, "<asr_text>");
+        }
     }
-    pad_pos = seq.items.len - enc.len - 1;
     // AuT 输出个数须与 pad 占位数一致（构造时即按 enc.len 填充）
     const max_pos: usize = @max(4096, seq.items.len + params.max_new_tokens + 16);
     var stt = try qwen.newState(alloc, self.config.qwen, max_pos);

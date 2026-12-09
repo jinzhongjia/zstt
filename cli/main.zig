@@ -66,6 +66,7 @@ const Opts = struct {
     f32_only: bool = false,
     debug: bool = false,
     no_normalize: bool = false,
+    cohere: bool = false,
     positional: std.ArrayList([]const u8) = .empty,
 };
 
@@ -90,6 +91,8 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
             i += 1; o.n_mels = std.fmt.parseInt(u32, args[i], 10) catch 80;
         } else if (std.mem.eql(u8, a, "--expect-frames") and i + 1 < args.len) {
             i += 1; o.expect_frames = std.fmt.parseInt(u32, args[i], 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--cohere")) {
+            o.cohere = true;
         } else if (std.mem.eql(u8, a, "--no-normalize")) {
             o.no_normalize = true;
         } else if (std.mem.eql(u8, a, "--debug")) {
@@ -201,7 +204,18 @@ fn cmdMelDump(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
         for (pcm.samples[0..@min(8, pcm.samples.len)]) |v| std.debug.print("{d:.4} ", .{v});
         std.debug.print("\n", .{});
     }
-    const mel = try zstt.mel.computeLogMel(alloc, pcm.samples, .{
+    const mel = try zstt.mel.computeLogMel(alloc, pcm.samples, if (opts.cohere) .{
+        .n_mels = 128,
+        .n_fft = 512,
+        .win_length = 400,
+        .window_periodic = false,
+        .preemphasis = 0.97,
+        .log_kind = .ln,
+        .normalize = false,
+        .per_bin_normalize = true,
+        .pad_mode = .zero,
+        .target_frames = opts.expect_frames,
+    } else .{
         .n_mels = opts.n_mels,
         .target_frames = opts.expect_frames,
         .drop_last_frame = true,
