@@ -38,7 +38,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn printHelp(out: *std.Io.Writer) !void {
     try out.writeAll(
-        \\zstt - pure-Zig offline speech-to-text (Whisper / Cohere Transcribe 2.0 / Qwen3-ASR / SenseVoice)
+        \\zstt - pure-Zig offline speech-to-text (Whisper / Cohere Transcribe 2.0 / Qwen3-ASR / Nemotron 3.5 ASR / SenseVoice)
         \\
         \\Usage:
         \\  zstt transcribe --model <HF-dir|.gguf> --audio <wav> [--lang auto|xx] [--threads N] [--max-tokens N]
@@ -65,6 +65,7 @@ const Opts = struct {
     debug: bool = false,
     no_normalize: bool = false,
     cohere: bool = false,
+    nemotron: bool = false,
     sensevoice: bool = false,
     full_padding: bool = false,
     trim_padding: bool = false,
@@ -101,6 +102,8 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
             o.trim_padding = true;
         } else if (std.mem.eql(u8, a, "--cohere")) {
             o.cohere = true;
+        } else if (std.mem.eql(u8, a, "--nemotron")) {
+            o.nemotron = true;
         } else if (std.mem.eql(u8, a, "--sensevoice")) {
             o.sensevoice = true;
         } else if (std.mem.eql(u8, a, "--no-normalize")) {
@@ -238,6 +241,17 @@ fn cmdMelDump(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
         .input_scale = 32768.0,
         .log_kind = .ln_clamp,
         .normalize = false,
+        .pad_mode = .zero,
+        .target_frames = opts.expect_frames,
+    } else if (opts.nemotron) .{
+        .n_mels = 128,
+        .n_fft = 512,
+        .win_length = 400,
+        .window_periodic = false,
+        .preemphasis = 0.97,
+        .log_kind = .ln,
+        .normalize = false,
+        .drop_last_frame = true,
         .pad_mode = .zero,
         .target_frames = opts.expect_frames,
     } else if (opts.cohere) .{

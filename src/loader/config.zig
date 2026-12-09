@@ -4,7 +4,7 @@ const dt = @import("dtype.zig");
 
 pub const LoadError = dt.LoadError;
 
-pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, sensevoice, unknown };
+pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, nemotron_asr, sensevoice, unknown };
 
 pub const FrontendCfg = struct {
     sample_rate: u32 = 16000,
@@ -69,6 +69,33 @@ pub const QwenCfg = struct {
     rms_eps: f64 = 1e-6,
 };
 
+pub const PromptEntry = struct { code: []const u8, id: u32 };
+
+pub const NemotronCfg = struct {
+    d_model: u32 = 0,
+    encoder_layers: u32 = 0,
+    encoder_heads: u32 = 0,
+    encoder_kv_heads: u32 = 0,
+    intermediate: u32 = 0,
+    conv_kernel: u32 = 9,
+    subsample_channels: u32 = 256,
+    subsample_kernel: u32 = 3,
+    subsample_stride: u32 = 2,
+    subsampling_factor: u32 = 8,
+    n_mels: u32 = 128,
+    vocab_size: u32 = 0,
+    blank_id: u32 = 0,
+    decoder_hidden: u32 = 0,
+    decoder_layers: u32 = 0,
+    max_symbols_per_step: u32 = 10,
+    num_prompts: u32 = 128,
+    prompt_intermediate: u32 = 0,
+    default_prompt_id: u32 = 101,
+    sliding_window: u32 = 57,
+    default_lookahead: u32 = 3,
+    prompt_dict: []const PromptEntry = &.{},
+};
+
 pub const SenseCfg = struct {
     input_size: u32 = 560,
     output_size: u32 = 512,
@@ -92,6 +119,7 @@ pub const ModelConfig = struct {
     whisper: WhisperCfg = undefined,
     cohere: CohereCfg = .{},
     qwen: QwenCfg = .{},
+    nemotron: NemotronCfg = .{},
     sensevoice: SenseCfg = .{},
     eos_ids: []const u32 = &.{},
     suppress_ids: []const u32 = &.{},
@@ -135,6 +163,7 @@ pub fn detectFamily(root: json.Value) Family {
         if (std.mem.eql(u8, s, "whisper")) return .whisper;
         if (std.mem.indexOf(u8, s, "cohere") != null) return .cohere_asr_v2;
         if (std.mem.indexOf(u8, s, "qwen3_asr") != null or std.mem.indexOf(u8, s, "Qwen3ASR") != null) return .qwen3_asr;
+        if (std.mem.indexOf(u8, s, "nemotron") != null) return .nemotron_asr;
         if (std.mem.eql(u8, s, "sensevoice")) return .sensevoice;
     }
     if (root.get("architectures")) |arch| {
@@ -144,6 +173,7 @@ pub fn detectFamily(root: json.Value) Family {
                     if (std.mem.indexOf(u8, s, "Whisper") != null) return .whisper;
                     if (std.mem.indexOf(u8, s, "Cohere") != null or std.mem.indexOf(u8, s, "cohere") != null) return .cohere_asr_v2;
                     if (std.mem.indexOf(u8, s, "Qwen3ASR") != null) return .qwen3_asr;
+                    if (std.mem.indexOf(u8, s, "Nemotron") != null) return .nemotron_asr;
                 }
             }
         }
@@ -263,6 +293,34 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             cfg.qwen.chunk_frames = try uintAny(ac, &.{"n_window"}, 50) * 2;
             cfg.frontend.n_mels = try uintAny(ac, &.{"num_mel_bins"}, 128);
         },
+        .nemotron_asr => {
+            const ec = subObj(root, "encoder_config") orelse root;
+            cfg.nemotron = .{
+                .d_model = try uintAny(ec, &.{ "hidden_size", "d_model" }, 0),
+                .encoder_layers = try uintAny(ec, &.{ "num_hidden_layers", "encoder_layers", "num_layers" }, 0),
+                .encoder_heads = try uintAny(ec, &.{ "num_attention_heads", "encoder_attention_heads" }, 0),
+                .encoder_kv_heads = try uintAny(ec, &.{"num_key_value_heads"}, 0),
+                .intermediate = try uintAny(ec, &.{"intermediate_size"}, 0),
+                .conv_kernel = try uintAny(ec, &.{"conv_kernel_size"}, 9),
+                .subsample_channels = try uintAny(ec, &.{"subsampling_conv_channels"}, 256),
+                .subsample_kernel = try uintAny(ec, &.{"subsampling_conv_kernel_size"}, 3),
+                .subsample_stride = try uintAny(ec, &.{"subsampling_conv_stride"}, 2),
+                .subsampling_factor = try uintAny(ec, &.{"subsampling_factor"}, 8),
+                .n_mels = try uintAny(ec, &.{"num_mel_bins"}, 128),
+                .vocab_size = try uintField(root, "vocab_size", 0),
+                .blank_id = try uintField(root, "blank_token_id", 0),
+                .decoder_hidden = try uintField(root, "decoder_hidden_size", 0),
+                .decoder_layers = try uintField(root, "num_decoder_layers", 0),
+                .max_symbols_per_step = try uintField(root, "max_symbols_per_step", 10),
+                .num_prompts = try uintField(root, "num_prompts", 128),
+                .prompt_intermediate = try uintField(root, "prompt_intermediate_size", 0),
+                .default_prompt_id = try uintField(root, "default_prompt_id", 101),
+                .sliding_window = try uintAny(ec, &.{"sliding_window"}, 57),
+                .default_lookahead = try uintAny(ec, &.{"default_num_lookahead_tokens"}, 3),
+            };
+            if (cfg.nemotron.d_model == 0 or cfg.nemotron.encoder_layers == 0 or cfg.nemotron.vocab_size == 0 or cfg.nemotron.decoder_hidden == 0) return error.InvalidConfig;
+            cfg.frontend.n_mels = cfg.nemotron.n_mels;
+        },
         .sensevoice => {
             const sc = subObj(root, "sensevoice_config") orelse root;
             cfg.sensevoice = .{
@@ -359,6 +417,53 @@ pub fn parseGenerationLists(alloc: std.mem.Allocator, src: []const u8) LoadError
     return out;
 }
 
+pub fn parsePromptDictionary(alloc: std.mem.Allocator, src: []const u8) LoadError![]const PromptEntry {
+    const root = json.parse(alloc, src) catch |e| switch (e) {
+        error.InvalidJson => return error.InvalidHeader,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    const dict = root.get("prompt_dictionary") orelse return &.{};
+    if (dict.* != .object) return &.{};
+    var list: std.ArrayList(PromptEntry) = .empty;
+    errdefer list.deinit(alloc);
+    for (dict.object) |f| {
+        const idv = f.value.asInt() orelse continue;
+        if (idv < 0) continue;
+        const code = json.decodeString(alloc, f.key) catch |e| switch (e) {
+            error.InvalidJson => return error.InvalidHeader,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        list.append(alloc, .{ .code = code, .id = @intCast(idv) }) catch return error.OutOfMemory;
+    }
+    return list.toOwnedSlice(alloc) catch return error.OutOfMemory;
+}
+
+pub fn promptIdFor(cfg: NemotronCfg, lang: []const u8) u32 {
+    if (std.mem.eql(u8, lang, "auto") or lang.len == 0) return cfg.default_prompt_id;
+    for (cfg.prompt_dict) |e| {
+        if (std.mem.eql(u8, e.code, lang)) return e.id;
+    }
+    // Bare-code fallback against a few locale spellings present in the dictionary.
+    var buf1: [16]u8 = undefined;
+    var buf2: [16]u8 = undefined;
+    if (std.mem.indexOfScalar(u8, lang, '-') == null and lang.len <= 6) {
+        var up_buf: [8]u8 = undefined;
+        for (lang, 0..) |c, idx| up_buf[idx] = std.ascii.toUpper(c);
+        const up = up_buf[0..lang.len];
+        if (std.fmt.bufPrint(&buf1, "{s}-{s}", .{ lang, up })) |cand| {
+            for (cfg.prompt_dict) |e| {
+                if (std.mem.eql(u8, e.code, cand)) return e.id;
+            }
+        } else |_| {}
+        if (std.fmt.bufPrint(&buf2, "{s}-EN", .{lang})) |cand| {
+            for (cfg.prompt_dict) |e| {
+                if (std.mem.eql(u8, e.code, cand)) return e.id;
+            }
+        } else |_| {}
+    }
+    return cfg.default_prompt_id;
+}
+
 /// Minimal parser for the subset of FunASR `config.yaml` used by
 /// SenseVoiceSmall checkpoints (`encoder_conf` / `frontend_conf` / `model_conf`
 /// scalar `key: value` lines). Unknown keys are ignored.
@@ -448,10 +553,25 @@ test "no_repeat_ngram parsing" {
     try std.testing.expectEqual(@as(u32, 5), q.no_repeat_ngram);
 }
 
-test "sensevoice config parsing" {
+test "nemotron and sensevoice config parsing" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const n = try parseConfig(a,
+        \\{"model_type":"nemotron3_5_asr","vocab_size":13088,"blank_token_id":13087,"decoder_hidden_size":640,"num_decoder_layers":2,"max_symbols_per_step":10,"num_prompts":128,"prompt_intermediate_size":2048,"default_prompt_id":101,"encoder_config":{"hidden_size":1024,"num_hidden_layers":24,"num_attention_heads":8,"num_mel_bins":128,"sliding_window":57,"default_num_lookahead_tokens":3}}
+    );
+    try std.testing.expectEqual(Family.nemotron_asr, n.family);
+    try std.testing.expectEqual(@as(u32, 1024), n.nemotron.d_model);
+    try std.testing.expectEqual(@as(u32, 13087), n.nemotron.blank_id);
+    try std.testing.expectEqual(@as(u32, 640), n.nemotron.decoder_hidden);
+    try std.testing.expectEqual(@as(u32, 101), promptIdFor(n.nemotron, "auto"));
+    const dict = try parsePromptDictionary(a, "{\"prompt_dictionary\":{\"en-US\":0,\"de\":9,\"zh-ZH\":4,\"auto\":101}}");
+    var n2 = n;
+    n2.nemotron.prompt_dict = dict;
+    try std.testing.expectEqual(@as(u32, 0), promptIdFor(n2.nemotron, "en-US"));
+    try std.testing.expectEqual(@as(u32, 9), promptIdFor(n2.nemotron, "de"));
+    try std.testing.expectEqual(@as(u32, 4), promptIdFor(n2.nemotron, "zh"));
+    try std.testing.expectEqual(@as(u32, 101), promptIdFor(n2.nemotron, "xx"));
     const sv = try parseConfig(a,
         \\{"model_type":"sensevoice","input_size":560,"output_size":512,"attention_heads":4,"linear_units":2048,"num_blocks":50,"tp_blocks":20,"kernel_size":11,"n_mels":80,"lfr_m":7,"lfr_n":6,"vocab_size":25055}
     );
