@@ -14,6 +14,77 @@ pub fn cpuCount() usize {
     return std.Thread.getCpuCount() catch 1;
 }
 
+pub fn pcoreCountForFreqs(freqs: []const u32, logical: usize) usize {
+    if (logical == 0 or freqs.len != logical) return logical;
+    var max_f: u32 = 0;
+    for (freqs) |f| max_f = @max(max_f, f);
+    if (max_f == 0) return logical;
+    var top: usize = 0;
+    var second: u32 = 0;
+    var distinct: usize = 0;
+    for (freqs) |f| {
+        if (f == max_f) {
+            top += 1;
+        } else if (f > second) {
+            second = f;
+        }
+    }
+    var seen: [64]u32 = undefined;
+    var n_seen: usize = 0;
+    for (freqs) |f| {
+        var found = false;
+        for (seen[0..n_seen]) |s| if (s == f) {
+            found = true;
+            break;
+        };
+        if (!found and n_seen < seen.len) {
+            seen[n_seen] = f;
+            n_seen += 1;
+        }
+    }
+    distinct = n_seen;
+    if (top < 4 or top >= logical) return logical;
+    if (distinct >= 3) return top;
+    if (second > 0 and @as(u64, second) * 10 <= @as(u64, max_f) * 9) return top;
+    return logical;
+}
+
+var dt_state = std.atomic.Value(u8).init(0);
+var dt_value = std.atomic.Value(usize).init(0);
+
+pub fn defaultThreads() usize {
+    if (dt_state.load(.acquire) == 1) return dt_value.load(.monotonic);
+    const v = computeDefaultThreads();
+    dt_value.store(v, .monotonic);
+    dt_state.store(1, .release);
+    return v;
+}
+
+fn computeDefaultThreads() usize {
+    const logical = cpuCount();
+    if (comptime builtin.os.tag != .linux) return logical;
+    if (logical < 4 or logical > 1024) return logical;
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var freqs_buf: [1024]u32 = undefined;
+    var n: usize = 0;
+    while (n < logical) : (n += 1) {
+        var path_buf: [80]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "/sys/devices/system/cpu/cpu{d}/cpufreq/cpuinfo_max_freq", .{n}) catch return logical;
+        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return logical;
+        var buf: [32]u8 = undefined;
+        const nr = file.readPositionalAll(io, &buf, 0) catch {
+            file.close(io);
+            return logical;
+        };
+        file.close(io);
+        if (nr == 0) return logical;
+        freqs_buf[n] = std.fmt.parseInt(u32, std.mem.trim(u8, buf[0..nr], " \t\r\n"), 10) catch return logical;
+    }
+    return pcoreCountForFreqs(freqs_buf[0..logical], logical);
+}
+
 fn Worker(comptime Ctx: type) type {
     return struct {
         ctx: *Ctx,
@@ -35,7 +106,7 @@ fn Worker(comptime Ctx: type) type {
 
 pub fn parRows(comptime Ctx: type, ctx: *Ctx, n: usize, threads: usize, comptime row_fn: anytype) void {
     var want = threads;
-    if (want == 0) want = cpuCount();
+    if (want == 0) want = defaultThreads();
     if (!supports_threads or want <= 1 or n == 0) {
         for (0..n) |i| row_fn(ctx, i);
         return;
@@ -70,6 +141,16 @@ pub fn parRows(comptime Ctx: type, ctx: *Ctx, n: usize, threads: usize, comptime
     }
     w.run();
     for (handles.items) |h| h.join();
+}
+
+test "pcoreCountForFreqs" {
+    try std.testing.expectEqual(@as(usize, 8), pcoreCountForFreqs(&.{ 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000 }, 8));
+    try std.testing.expectEqual(@as(usize, 8), pcoreCountForFreqs(&.{ 5800, 5800, 5600, 5600, 5600, 5600, 5600, 5600 }, 8));
+    try std.testing.expectEqual(@as(usize, 6), pcoreCountForFreqs(&.{ 6500, 6500, 6500, 6500, 6500, 6500, 6200, 6200, 6200, 6200, 6200, 6200, 6200, 6200, 2500, 2500 }, 16));
+    try std.testing.expectEqual(@as(usize, 6), pcoreCountForFreqs(&.{ 5100, 5100, 5100, 5100, 5100, 5100, 3900, 3900, 3900, 3900, 3900, 3900, 3900, 3900, 3900, 3900 }, 16));
+    try std.testing.expectEqual(@as(usize, 16), pcoreCountForFreqs(&.{ 6500, 6500, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000 }, 16));
+    try std.testing.expectEqual(@as(usize, 3), pcoreCountForFreqs(&.{ 6500, 6500 }, 3));
+    try std.testing.expectEqual(@as(usize, 4), pcoreCountForFreqs(&.{ 6500, 6500, 6500 }, 4));
 }
 
 test "parRows determinism" {

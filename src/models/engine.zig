@@ -455,8 +455,7 @@ const ChunkCtx = struct {
 fn totalThreads(self: *Engine) u32 {
     if (self.options.threads != 0) return self.options.threads;
     if (comptime @import("builtin").cpu.arch == .wasm32) return 1;
-    const n = std.Thread.getCpuCount() catch 1;
-    return @intCast(@max(n, 1));
+    return @intCast(@max(pool.defaultThreads(), 1));
 }
 
 fn transcribeChunksParallel(self: *Engine, alloc: std.mem.Allocator, samples: []const f32, ranges: []const Range, lang: []const u8) ![]const u8 {

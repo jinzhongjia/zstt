@@ -154,7 +154,7 @@ pub fn attentionPar(
     scores_all: []f32,
 ) void {
     var want: usize = threads;
-    if (want == 0) want = @import("../kernels/pool.zig").cpuCount();
+    if (want == 0) want = @import("../kernels/pool.zig").defaultThreads();
     if (want > tq) want = @max(tq, 1);
     const chunk = (tq + want - 1) / @max(want, 1);
     var ctx = AttnParCtx{
