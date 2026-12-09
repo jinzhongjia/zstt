@@ -1,0 +1,553 @@
+//! GPT-2 字节级 BPE 分词器 + UTF-8 byte-fallback。
+//! 支持 tokenizer.json（model.vocab/model.merges/added_tokens_decoder）与
+//! vocab.json + merges.txt。特殊 token 按字符串名查表，源码零硬编码模型 token ID。
+const std = @import("std");
+const json = @import("../loader/json.zig");
+const dt = @import("../loader/dtype.zig");
+
+pub const LoadError = dt.LoadError;
+
+fn decStr(alloc: std.mem.Allocator, raw: []const u8) LoadError![]const u8 {
+    return json.decodeString(alloc, raw) catch |e| switch (e) {
+        error.InvalidJson => return error.InvalidHeader,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+}
+
+pub const Tokenizer = struct {
+    alloc: std.mem.Allocator,
+    /// 普通词表：token 字符串（GPT-2 字节映射后的 unicode 文本）→ id
+    vocab: std.StringHashMap(u32),
+    /// id → token 字符串（可能有空洞以 null 占位）
+    tokens_by_id: []?[]const u8,
+    /// added/special token：字面量字符串 → id
+    specials: std.StringHashMap(u32),
+    /// 合并规则 rank：key = left ++ 0x00 ++ right（均为字节映射文本）
+    merges: std.StringHashMap(u32),
+    byte_encoder: [256][]const u8,
+    byte_decoder: std.AutoHashMap(u21, u8),
+
+    pub fn deinit(self: *Tokenizer) void {
+        self.vocab.deinit();
+        self.specials.deinit();
+        self.merges.deinit();
+        self.byte_decoder.deinit();
+    }
+
+    pub fn vocabSize(self: Tokenizer) usize {
+        return self.tokens_by_id.len;
+    }
+
+    pub fn findSpecial(self: Tokenizer, name: []const u8) LoadError!u32 {
+        if (self.specials.get(name)) |id| return id;
+        if (self.vocab.get(name)) |id| return id;
+        return error.MissingSpecialToken;
+    }
+    pub fn findSpecialOpt(self: Tokenizer, name: []const u8) ?u32 {
+        return self.specials.get(name) orelse self.vocab.get(name);
+    }
+    pub fn isSpecial(self: Tokenizer, id: u32) bool {
+        if (id >= self.tokens_by_id.len) return false;
+        const t = self.tokens_by_id[id] orelse return false;
+        return self.specials.contains(t);
+    }
+    fn tokenOf(self: Tokenizer, id: u32) ?[]const u8 {
+        if (id >= self.tokens_by_id.len) return null;
+        return self.tokens_by_id[id];
+    }
+
+    /// 预分词 + BPE。文本按 UTF-8 切分；未登录词回退为逐字节映射 token。
+    pub fn encode(self: *Tokenizer, text: []const u8) LoadError![]const u32 {
+        var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(self.alloc);
+        const chunks = try pretokenize(self.alloc, text);
+        defer {
+            for (chunks) |c| self.alloc.free(c);
+            self.alloc.free(chunks);
+        }
+        for (chunks) |chunk| {
+            const ids = try self.encodeChunk(chunk);
+            defer self.alloc.free(ids);
+            try out.appendSlice(self.alloc, ids);
+        }
+        return out.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+    }
+
+    fn encodeChunk(self: *Tokenizer, chunk: []const u8) LoadError![]u32 {
+        // 字节映射：每个 UTF-8 字节 → byte_encoder[byte]
+        var mapped: std.ArrayList([]const u8) = .empty;
+        defer mapped.deinit(self.alloc);
+        var i: usize = 0;
+        while (i < chunk.len) : (i += 1) {
+            mapped.append(self.alloc, self.byte_encoder[chunk[i]]) catch return error.OutOfMemory;
+        }
+        if (mapped.items.len == 0) return self.alloc.alloc(u32, 0) catch return error.OutOfMemory;
+        // BPE 合并循环（rank 最小者先合并）
+        while (mapped.items.len > 1) {
+            var best_rank: u32 = std.math.maxInt(u32);
+            var best_idx: usize = 0;
+            var found = false;
+            for (0..mapped.items.len - 1) |j| {
+                const key = try self.pairKey(mapped.items[j], mapped.items[j + 1]);
+                defer self.alloc.free(key);
+                if (self.merges.get(key)) |rank| {
+                    if (rank < best_rank) {
+                        best_rank = rank;
+                        best_idx = j;
+                        found = true;
+                    }
+                }
+            }
+            if (!found) break;
+            const merged = try self.alloc.alloc(u8, mapped.items[best_idx].len + mapped.items[best_idx + 1].len);
+            @memcpy(merged[0..mapped.items[best_idx].len], mapped.items[best_idx]);
+            @memcpy(merged[mapped.items[best_idx].len..], mapped.items[best_idx + 1]);
+            mapped.items[best_idx] = merged;
+            const removed = mapped.orderedRemove(best_idx + 1);
+            _ = removed;
+        }
+        var ids = self.alloc.alloc(u32, mapped.items.len) catch return error.OutOfMemory;
+        errdefer self.alloc.free(ids);
+        for (mapped.items, 0..) |tok, idx| {
+            if (self.vocab.get(tok)) |id| {
+                ids[idx] = id;
+            } else {
+                // 未登录合并结果：整块逐字节回退（简单可靠，罕见路径）。
+                const char_ids = try self.encodeChunkChars(chunk);
+                self.alloc.free(ids);
+                return char_ids;
+            }
+        }
+        return ids;
+    }
+
+    fn encodeChunkChars(self: *Tokenizer, chunk: []const u8) LoadError![]u32 {
+        var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(self.alloc);
+        for (chunk) |byte| {
+            const tok = self.byte_encoder[byte];
+            const id = self.vocab.get(tok) orelse return error.MissingSpecialToken;
+            out.append(self.alloc, id) catch return error.OutOfMemory;
+        }
+        return out.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+    }
+
+    fn pairKey(self: *Tokenizer, a: []const u8, b: []const u8) LoadError![]u8 {
+        const key = self.alloc.alloc(u8, a.len + 1 + b.len) catch return error.OutOfMemory;
+        @memcpy(key[0..a.len], a);
+        key[a.len] = 0;
+        @memcpy(key[a.len + 1 ..], b);
+        return key;
+    }
+
+    /// 解码 token ids → UTF-8 文本（byte-fallback 与 GPT-2 字节映射均在此还原）。
+    pub fn decode(self: *Tokenizer, ids: []const u32) LoadError![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.alloc);
+        for (ids) |id| {
+            const tok = self.tokenOf(id) orelse return error.MissingSpecialToken;
+            if (parseByteFallback(tok)) |byte| {
+                out.append(self.alloc, byte) catch return error.OutOfMemory;
+                continue;
+            }
+            if (self.specials.contains(tok)) {
+                try out.appendSlice(self.alloc, tok);
+                continue;
+            }
+            // GPT-2 字节映射文本 → 原始字节
+            var rest = tok;
+            while (rest.len > 0) {
+                const decoded = std.unicode.utf8Decode(rest[0..@min(utf8Len(rest[0]), rest.len)]) catch {
+                    out.append(self.alloc, rest[0]) catch return error.OutOfMemory;
+                    rest = rest[1..];
+                    continue;
+                };
+                const clen = @min(utf8Len(rest[0]), rest.len);
+                if (self.byte_decoder.get(decoded)) |byte| {
+                    out.append(self.alloc, byte) catch return error.OutOfMemory;
+                } else {
+                    // 非映射字符（多为多字节原文）原样输出
+                    out.appendSlice(self.alloc, rest[0..clen]) catch return error.OutOfMemory;
+                }
+                rest = rest[clen..];
+            }
+        }
+        return out.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+    }
+};
+
+pub fn parseByteFallback(tok: []const u8) ?u8 {
+    // <0xXX>
+    if (tok.len != 6) return null;
+    if (tok[0] != '<' or tok[1] != '0' or tok[2] != 'x' or tok[5] != '>') return null;
+    const hex = tok[3..5];
+    const hi = hexDigit(hex[0]) orelse return null;
+    const lo = hexDigit(hex[1]) orelse return null;
+    return @as(u8, hi) * 16 + lo;
+}
+fn hexDigit(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+pub fn utf8Len(first: u8) usize {
+    if (first < 0x80) return 1;
+    if (first & 0xE0 == 0xC0) return 2;
+    if (first & 0xF0 == 0xE0) return 3;
+    if (first & 0xF8 == 0xF0) return 4;
+    return 1;
+}
+
+// ---------- GPT-2 byte ↔ unicode 映射（构造算法，非硬编码词表） ----------
+
+fn buildByteEncoder(alloc: std.mem.Allocator) LoadError![256][]const u8 {
+    var encoder: [256][]const u8 = undefined;
+    var direct: [256]u21 = undefined;
+    var n: u32 = 0;
+    for (0..256) |b| {
+        const byte: u8 = @intCast(b);
+        direct[b] = byte;
+        const printable = (byte >= 33 and byte <= 126) or (byte >= 161 and byte <= 172) or (byte >= 174 and byte <= 255);
+        if (!printable) {
+            direct[b] = @intCast(256 + n);
+            n += 1;
+        }
+    }
+    for (0..256) |b| {
+        var buf: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(direct[b], &buf) catch return error.MissingSpecialToken;
+        encoder[b] = alloc.dupe(u8, buf[0..len]) catch return error.OutOfMemory;
+    }
+    return encoder;
+}
+
+// ---------- 预分词（GPT-2 pattern 的手写等价扫描） ----------
+
+const CharKind = enum { letter, digit, space, other };
+
+fn classify(cp: u21) CharKind {
+    if (cp == ' ' or cp == '\t' or cp == '\n' or cp == '\r' or cp == 0x0B or cp == 0x0C) return .space;
+    if (cp >= '0' and cp <= '9') return .digit;
+    if ((cp >= 'A' and cp <= 'Z') or (cp >= 'a' and cp <= 'z')) return .letter;
+    // 非 ASCII：CJK 等记为 letter；全角数字记为 digit；其余标点记为 other。
+    if (cp >= 0x80) {
+        if (cp >= 0xFF10 and cp <= 0xFF19) return .digit;
+        if ((cp >= 0x3000 and cp <= 0x30FF) or (cp >= 0x4E00 and cp <= 0x9FFF) or (cp >= 0xAC00 and cp <= 0xD7AF)) return .letter;
+        if (cp >= 0x00C0 and cp <= 0x024F) return .letter;
+        return .other;
+    }
+    return .other;
+}
+
+fn nextCp(text: []const u8, pos: usize) struct { cp: u21, len: usize } {
+    const l = @min(utf8Len(text[pos]), text.len - pos);
+    const cp = std.unicode.utf8Decode(text[pos..][0..l]) catch @as(u21, text[pos]);
+    return .{ .cp = cp, .len = l };
+}
+
+/// 等价于 GPT-2 正则 `'s|'t|'re|'ve|'m|'ll|'d | ?\p{L}+ | ?\p{N}+ | ?[^\s\p{L}\p{N}]+ | \s+(?!\S) | \s+`
+/// 的手写扫描（大小写不敏感收缩词，Unicode 类别近似见 classify）。
+pub fn pretokenize(alloc: std.mem.Allocator, text: []const u8) LoadError![][]u8 {
+    var chunks: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (chunks.items) |c| alloc.free(c);
+        chunks.deinit(alloc);
+    }
+    var i: usize = 0;
+    while (i < text.len) {
+        const start = i;
+        // 1) 收缩词
+        if (text[i] == '\'' and i + 1 < text.len) {
+            const rest_len = text.len - (i + 1);
+            const tails = [_][]const u8{ "re", "ve", "ll", "s", "t", "m", "d" };
+            var matched: usize = 0;
+            for (tails) |t| {
+                if (rest_len >= t.len and std.ascii.eqlIgnoreCase(text[i + 1 ..][0..t.len], t)) {
+                    // 词边界：单字母尾巴后不能接字母（粗略等价于正则的贪心选择）
+                    matched = t.len;
+                    break;
+                }
+            }
+            if (matched > 0) {
+                try chunks.append(alloc, try alloc.dupe(u8, text[start .. i + 1 + matched]));
+                i = i + 1 + matched;
+                continue;
+            }
+        }
+        // 2) 可选前导空格 + 字母/数字/其他串
+        var j = i;
+        if (text[j] == ' ' and j + 1 < text.len) {
+            const nx = nextCp(text, j + 1);
+            if (nx.cp != ' ' and nx.cp != '\t' and nx.cp != '\n' and nx.cp != '\r') {
+                j += 1;
+            }
+        }
+        const first = nextCp(text, j);
+        if (first.cp == ' ' or first.cp == '\t' or first.cp == '\n' or first.cp == '\r' or first.cp == 0x0B or first.cp == 0x0C) {
+            // 空白运行：按 \s+(?!\S) 语义——除最后一个空格外成块，最后一个空格留给下一词
+            var k = j;
+            while (k < text.len) {
+                const c = nextCp(text, k);
+                if (classify(c.cp) != .space) break;
+                k += c.len;
+            }
+            const has_next_word = k < text.len;
+            const end = if (has_next_word and k > j + 1) k - 1 else k;
+            try chunks.append(alloc, try alloc.dupe(u8, text[start..end]));
+            i = end;
+            continue;
+        }
+        const kind = classify(first.cp);
+        var k = j;
+        while (k < text.len) {
+            const c = nextCp(text, k);
+            var ck = classify(c.cp);
+            if (ck == .other and c.cp > 0x7F) ck = .other;
+            if (ck != kind) break;
+            k += c.len;
+        }
+        try chunks.append(alloc, try alloc.dupe(u8, text[start..k]));
+        i = k;
+    }
+    return chunks.toOwnedSlice(alloc) catch return error.OutOfMemory;
+}
+
+// ---------- 加载 ----------
+
+fn emptyTokenizer(alloc: std.mem.Allocator) LoadError!Tokenizer {
+    const enc = try buildByteEncoder(alloc);
+    var dec = std.AutoHashMap(u21, u8).init(alloc);
+    errdefer dec.deinit();
+    for (0..256) |b| {
+        const s = enc[b];
+        const cp = std.unicode.utf8Decode(s) catch return error.MissingSpecialToken;
+        dec.put(cp, @intCast(b)) catch return error.OutOfMemory;
+    }
+    return .{
+        .alloc = alloc,
+        .vocab = std.StringHashMap(u32).init(alloc),
+        .tokens_by_id = &.{},
+        .specials = std.StringHashMap(u32).init(alloc),
+        .merges = std.StringHashMap(u32).init(alloc),
+        .byte_encoder = enc,
+        .byte_decoder = dec,
+    };
+}
+
+fn finishByIdTable(alloc: std.mem.Allocator, tok: *Tokenizer, vocab: std.StringHashMap(u32)) LoadError!void {
+    var max_id_plus: usize = 0;
+    var it = vocab.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.* + 1 > max_id_plus) max_id_plus = e.value_ptr.* + 1;
+    }
+    var sit = tok.specials.iterator();
+    while (sit.next()) |e| {
+        if (e.value_ptr.* + 1 > max_id_plus) max_id_plus = e.value_ptr.* + 1;
+    }
+    const by_id = alloc.alloc(?[]const u8, max_id_plus) catch return error.OutOfMemory;
+    for (by_id) |*slot| slot.* = null;
+    it = vocab.iterator();
+    while (it.next()) |e| by_id[e.value_ptr.*] = e.key_ptr.*;
+    sit = tok.specials.iterator();
+    while (sit.next()) |e| by_id[e.value_ptr.*] = e.key_ptr.*;
+    tok.tokens_by_id = by_id;
+}
+
+/// 从 token 列表（id = 下标）与 "a b" 形式 merges 构建（GGUF 元数据词表路径）。
+pub fn fromTokenList(alloc: std.mem.Allocator, tokens: []const []const u8, merges_strs: []const []const u8) LoadError!Tokenizer {
+    var tok = try emptyTokenizer(alloc);
+    errdefer tok.deinit();
+    for (tokens, 0..) |t, idx| {
+        const copy = try alloc.dupe(u8, t);
+        tok.vocab.put(copy, @intCast(idx)) catch return error.OutOfMemory;
+    }
+    for (merges_strs, 0..) |m, idx| {
+        const sp = std.mem.indexOfScalar(u8, m, ' ') orelse continue;
+        const key = try tok.pairKey(m[0..sp], std.mem.trim(u8, m[sp + 1 ..], " "));
+        tok.merges.put(key, @intCast(idx)) catch return error.OutOfMemory;
+    }
+    // GGUF whisper 词表把特殊 token 也放在 tokens 数组里：以 <|...|> 形态登记为 special。
+    var it = tok.vocab.iterator();
+    while (it.next()) |e| {
+        const t = e.key_ptr.*;
+        if (t.len >= 3 and t[0] == '<' and t[1] == '|') {
+            tok.specials.put(t, e.value_ptr.*) catch return error.OutOfMemory;
+        }
+    }
+    try finishByIdTable(alloc, &tok, tok.vocab);
+    return tok;
+}
+
+pub fn loadTokenizerJson(alloc: std.mem.Allocator, src: []const u8) LoadError!Tokenizer {
+    const root = json.parse(alloc, src) catch |e| switch (e) {
+        error.InvalidJson => return error.InvalidHeader,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    if (root != .object) return error.InvalidHeader;
+    var tok = try emptyTokenizer(alloc);
+    errdefer tok.deinit();
+
+    const model = root.get("model") orelse return error.InvalidHeader;
+    const vocab_obj = model.get("vocab") orelse return error.InvalidHeader;
+    if (vocab_obj.* != .object) return error.InvalidHeader;
+    for (vocab_obj.object) |f| {
+        const idv = f.value.asInt() orelse return error.InvalidHeader;
+        if (idv < 0) return error.InvalidHeader;
+        const name = try decStr(alloc, f.key);
+        tok.vocab.put(name, @intCast(idv)) catch return error.OutOfMemory;
+    }
+    if (model.get("merges")) |merges| {
+        if (merges.* == .array) {
+            for (merges.array, 0..) |m, idx| {
+                var a_str: []const u8 = "";
+                var b_str: []const u8 = "";
+                if (m.asString()) |s| {
+                    const sp = std.mem.indexOfScalar(u8, s, ' ') orelse return error.InvalidHeader;
+                    a_str = s[0..sp];
+                    b_str = s[sp + 1 ..];
+                } else if (m == .array and m.array.len == 2) {
+                    a_str = m.array[0].asString() orelse return error.InvalidHeader;
+                    b_str = m.array[1].asString() orelse return error.InvalidHeader;
+                } else return error.InvalidHeader;
+                const key = try tok.pairKey(a_str, b_str);
+                tok.merges.put(key, @intCast(idx)) catch return error.OutOfMemory;
+            }
+        }
+    }
+    if (root.get("added_tokens_decoder")) |atd| {
+        if (atd.* == .object) {
+            for (atd.object) |f| {
+                const idv = f.value.asInt() orelse continue;
+                if (idv < 0) continue;
+                const name = try decStr(alloc, f.key);
+                tok.specials.put(name, @intCast(idv)) catch return error.OutOfMemory;
+            }
+        }
+    }
+    // 部分 tokenizer 把特殊 token 放在 added_tokens（数组）里，补读。
+    if (root.get("added_tokens")) |at| {
+        if (at.* == .array) {
+            for (at.array) |e| {
+                if (e.get("content")) |c| {
+                    const name = c.asString() orelse continue;
+                    const idv = e.get("id");
+                    if (idv != null and idv.?.asInt() != null and idv.?.asInt().? >= 0) {
+                        const ncopy = try alloc.dupe(u8, name);
+                        tok.specials.put(ncopy, @intCast(idv.?.asInt().?)) catch return error.OutOfMemory;
+                    }
+                }
+            }
+        }
+    }
+    try finishByIdTable(alloc, &tok, tok.vocab);
+    return tok;
+}
+
+pub fn loadVocabMerges(alloc: std.mem.Allocator, vocab_src: []const u8, merges_src: []const u8) LoadError!Tokenizer {
+    const root = json.parse(alloc, vocab_src) catch |e| switch (e) {
+        error.InvalidJson => return error.InvalidHeader,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    if (root != .object) return error.InvalidHeader;
+    var tok = try emptyTokenizer(alloc);
+    errdefer tok.deinit();
+    for (root.object) |f| {
+        const idv = f.value.asInt() orelse return error.InvalidHeader;
+        if (idv < 0) return error.InvalidHeader;
+        const name = try decStr(alloc, f.key);
+        tok.vocab.put(name, @intCast(idv)) catch return error.OutOfMemory;
+    }
+    var rank: u32 = 0;
+    var lines = std.mem.splitScalar(u8, merges_src, '\n');
+    while (lines.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, " \t\r");
+        if (line.len == 0 or std.mem.startsWith(u8, line, "#")) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+        const a_str = line[0..sp];
+        const b_str = std.mem.trim(u8, line[sp + 1 ..], " ");
+        const key = try tok.pairKey(a_str, b_str);
+        tok.merges.put(key, rank) catch return error.OutOfMemory;
+        rank += 1;
+    }
+    try finishByIdTable(alloc, &tok, tok.vocab);
+    return tok;
+}
+
+/// tokenizer_config.json 中的 added_tokens_decoder 也可能单独存在，合并进现有分词器。
+pub fn mergeAddedTokens(self: *Tokenizer, config_src: []const u8) LoadError!void {
+    const root = json.parse(self.alloc, config_src) catch |e| switch (e) {
+        error.InvalidJson => return error.InvalidHeader,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    if (root.get("added_tokens_decoder")) |atd| {
+        if (atd.* == .object) {
+            for (atd.object) |f| {
+                if (f.value.asInt()) |idv| {
+                    if (idv < 0) continue;
+                    const name = try decStr(self.alloc, f.key);
+                    self.specials.put(name, @intCast(idv)) catch return error.OutOfMemory;
+                }
+            }
+        }
+    }
+    if (root.get("added_tokens_decoder")) |_| {
+        // 已合并 specialties 后重建 id 表（special 可能超出原 vocab 范围）
+        const vocab_copy = self.vocab;
+        _ = vocab_copy;
+        // finishByIdTable 需要 vocab map 的拷贝视图，直接以当前 vocab 重建
+        var max_id_plus: usize = self.tokens_by_id.len;
+        var sit = self.specials.iterator();
+        while (sit.next()) |e| if (e.value_ptr.* + 1 > max_id_plus) {
+            max_id_plus = e.value_ptr.* + 1;
+        };
+        if (max_id_plus > self.tokens_by_id.len) {
+            const by_id = self.alloc.alloc(?[]const u8, max_id_plus) catch return error.OutOfMemory;
+            for (by_id) |*slot| slot.* = null;
+            @memcpy(by_id[0..self.tokens_by_id.len], self.tokens_by_id);
+            self.alloc.free(self.tokens_by_id);
+            self.tokens_by_id = by_id;
+            sit = self.specials.iterator();
+            while (sit.next()) |e| self.tokens_by_id[e.value_ptr.*] = e.key_ptr.*;
+        }
+    }
+}
+
+test "bpe byte roundtrip" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // 玩具词表：字节映射字符 'â' = 'a' 的映射等由算法生成，此处用小写字母原型查表构造。
+    var tok = try emptyTokenizer(alloc);
+    // 加入单字符 token（映射后的字符）与一个合并词
+    const letters = "abcdefghijklmnopqrstuvwxyz ";
+    for (letters) |c| {
+        const mapped = tok.byte_encoder[c];
+        try tok.vocab.put(mapped, @intCast(tok.vocab.count()));
+    }
+    // 逐步合并：w+o=wo, wo+r=wor, wor+l=worl, worl+d=world, Ġ+world=Ġworld
+    try tok.vocab.put("wo", 27);
+    try tok.vocab.put("wor", 28);
+    try tok.vocab.put("worl", 29);
+    try tok.vocab.put("world", 30);
+    try tok.vocab.put("Ġworld", 100);
+    const merge_pairs = [_][2][]const u8{ .{ "w", "o" }, .{ "wo", "r" }, .{ "wor", "l" }, .{ "worl", "d" }, .{ "Ġ", "world" } };
+    for (merge_pairs, 0..) |pr, idx| {
+        const key = try tok.pairKey(pr[0], pr[1]);
+        try tok.merges.put(key, @intCast(idx));
+    }
+    try finishByIdTable(alloc, &tok, tok.vocab);
+    const enc = try tok.encode("hello world");
+    // hello 逐字节（5） + " world" 合并为一个 token = 6
+    try std.testing.expectEqual(@as(usize, 6), enc.len);
+    try std.testing.expectEqual(@as(u32, 100), enc[5]);
+    const dec = try tok.decode(enc);
+    try std.testing.expectEqualStrings("hello world", dec);
+    // byte-fallback 解析
+    try std.testing.expectEqual(@as(u8, 0xE4), parseByteFallback("<0xe4>").?);
+    try std.testing.expect(parseByteFallback("<|x|>") == null);
+}
