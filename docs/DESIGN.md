@@ -45,7 +45,8 @@ matrices are read in their source dtype by the kernels.
 One `kernels.zig` compiled by `build.zig` as scalar and SIMD object files;
 the module contains scalar and vector implementations. `dispatch` picks by
 runtime CPU features (CPUID+XGETBV on x86_64, feature bitsets on aarch64,
-simd128 compile-time on wasm), cached after first detection. Parallel rows
+simd128 compile-time on wasm), cached after first detection. When touching
+that inline assembly, follow `docs/INLINE_ASM.md`. Parallel rows
 are claimed from a shared atomic counter in blocks (the calling thread
 participates, so hybrid CPUs self-balance): each output element is
 computed by exactly one task with a fixed reduction order, so results are
