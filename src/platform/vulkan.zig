@@ -753,6 +753,7 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
 }
 
 fn getGpu(alloc: std.mem.Allocator) ?*Gpu {
+    _ = alloc;
     if (!supported or !gpu_enabled) return null;
     if (gpu_state == .ready) return &gpu.?;
     if (gpu_state == .unavailable) return null;
@@ -760,7 +761,7 @@ fn getGpu(alloc: std.mem.Allocator) ?*Gpu {
     defer unlockGpu();
     if (gpu_state == .ready) return &gpu.?;
     if (gpu_state == .unavailable) return null;
-    gpu = initGpu(alloc);
+    gpu = initGpu(std.heap.page_allocator);
     gpu_state = if (gpu != null) .ready else .unavailable;
     return if (gpu) |*g| g else null;
 }
@@ -821,8 +822,8 @@ pub fn gemm(alloc: std.mem.Allocator, a: []const align(1) f32, b: []const align(
     lockGpu();
     defer unlockGpu();
     if (g.bt_scratch.len < k * n) {
-        const grown = alloc.alloc(f32, k * n) catch return false;
-        if (g.bt_scratch.len > 0) alloc.free(g.bt_scratch);
+        const grown = std.heap.page_allocator.alloc(f32, k * n) catch return false;
+        if (g.bt_scratch.len > 0) std.heap.page_allocator.free(g.bt_scratch);
         g.bt_scratch = grown;
     }
     const bt = g.bt_scratch[0..k * n];
