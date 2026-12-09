@@ -86,6 +86,7 @@ pub const QwenModel = struct {
     llm_layers: []const LlmLayer,
     llm_final_w: []const f32,
     embed: dt.TensorView,
+    lm_head: ?dt.TensorView,
 };
 
 fn tryConvNames(table: st.TensorTable, alloc: std.mem.Allocator, stage: usize) LoadError!struct { w: []const f32, b: []const f32 } {
@@ -130,9 +131,11 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
     }
     const enc = try alloc.alloc(AutLayer, cfg.audio_layers);
     for (0..cfg.audio_layers) |i| {
-        const pfx = try fmtAlloc(alloc, ".audio_encoder.layers.{d}.", .{i});
+        // 精确前缀优先（thinker.audio_tower.layers.*），避免与 LLM 层同后缀歧义。
+        const exact = try fmtAlloc(alloc, "thinker.audio_tower.layers.{d}.", .{i});
+        const sfx = try fmtAlloc(alloc, ".audio_tower.layers.{d}.", .{i});
         const alt = try fmtAlloc(alloc, ".layers.{d}.", .{i});
-        const base = if (optSuffix(table, try fmtAlloc(alloc, "{s}self_attn.q_proj.weight", .{pfx})) != null) pfx else alt;
+        const base = if (table.get(try fmtAlloc(alloc, "{s}self_attn.q_proj.weight", .{exact})) != null) exact else if (optSuffix(table, try fmtAlloc(alloc, "{s}self_attn.q_proj.weight", .{sfx})) != null) sfx else alt;
         enc[i] = .{
             .ln1_w = try loadF32Suffix(table, alloc, try fmtAlloc(alloc, "{s}self_attn_layer_norm.weight", .{base})),
             .ln1_b = try loadF32Suffix(table, alloc, try fmtAlloc(alloc, "{s}self_attn_layer_norm.bias", .{base})),
@@ -154,9 +157,10 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
     }
     const llm = try alloc.alloc(LlmLayer, cfg.text_layers);
     for (0..cfg.text_layers) |i| {
-        const pfx1 = try fmtAlloc(alloc, ".language_model.layers.{d}.", .{i});
+        const exact = try fmtAlloc(alloc, "thinker.model.layers.{d}.", .{i});
+        const pfx1 = try fmtAlloc(alloc, ".model.layers.{d}.", .{i});
         const pfx2 = try fmtAlloc(alloc, ".layers.{d}.", .{i});
-        const base = if (optSuffix(table, try fmtAlloc(alloc, "{s}self_attn.q_proj.weight", .{pfx1})) != null) pfx1 else pfx2;
+        const base = if (table.get(try fmtAlloc(alloc, "{s}self_attn.q_proj.weight", .{exact})) != null) exact else if (optSuffix(table, try fmtAlloc(alloc, "{s}self_attn.q_proj.weight", .{pfx1})) != null) pfx1 else pfx2;
         llm[i] = .{
             .input_ln_w = try loadF32Suffix(table, alloc, try fmtAlloc(alloc, "{s}input_layernorm.weight", .{base})),
             .q_w = try reqSuffix(table, try fmtAlloc(alloc, "{s}self_attn.q_proj.weight", .{base})),
@@ -187,19 +191,23 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         .proj2_b = try loadF32SuffixOpt(table, alloc, "proj2.bias"),
         .llm_layers = llm,
         .llm_final_w = blk: {
+            if (table.get("thinker.model.norm.weight")) |v| break :blk try v.materializeF32(alloc);
             if (optSuffix(table, "language_model.norm.weight")) |v| break :blk try v.materializeF32(alloc);
             break :blk try loadF32Suffix(table, alloc, ".norm.weight");
         },
         .embed = try reqSuffix(table, "embed_tokens.weight"),
+        .lm_head = optSuffix(table, "lm_head.weight"),
     };
 }
 
 fn sinusoidAdd(dst: []f32, d: usize, pos_in_chunk: usize) void {
-    for (0..d) |j| {
-        const i: usize = j / 2;
-        const freq = std.math.pow(f64, 10000.0, -2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(d)));
+    // HF SinusoidsPositionEmbedding：前半 sin、后半 cos，freq_j = 10000^(-j/(half-1))。
+    const half = d / 2;
+    for (0..half) |j| {
+        const freq = std.math.pow(f64, 10000.0, -@as(f64, @floatFromInt(j)) / @as(f64, @floatFromInt(@max(half - 1, 1))));
         const ang = @as(f64, @floatFromInt(pos_in_chunk)) * freq;
-        dst[j] += if (j % 2 == 0) @floatCast(@sin(ang)) else @floatCast(@cos(ang));
+        dst[j] += @floatCast(@sin(ang));
+        dst[j + half] += @floatCast(@cos(ang));
     }
 }
 
@@ -387,7 +395,7 @@ pub fn llmStep(
         dispatch.addInPlace(x, tmp);
     }
     dispatch.rmsNorm(h, x, self.llm_final_w, eps);
-    dispatch.matVec(self.embed, h, null, out_logits, threads);
+    dispatch.matVec(self.lm_head orelse self.embed, h, null, out_logits, threads);
     stt.pos = pos + 1;
 }
 
