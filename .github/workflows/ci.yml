@@ -16,13 +16,21 @@ jobs:
       - name: Install Zig 0.17.1
         shell: bash
         run: |
-          if ! command -v zig >/dev/null 2>&1; then
-            OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-            ARCH="$(uname -m)"
-            case "$ARCH" in arm64|aarch64) ARCH=aarch64 ;; x86_64) ARCH=x86_64 ;; esac
+          if [ "$(zig version 2>/dev/null || true)" != "0.17.1" ]; then
+            case "$(uname -s)" in
+              Linux) OS=linux ;;
+              Darwin) OS=macos ;;
+              *) echo "unsupported OS: $(uname -s)" >&2; exit 1 ;;
+            esac
+            case "$(uname -m)" in
+              arm64|aarch64) ARCH=aarch64 ;;
+              x86_64|amd64) ARCH=x86_64 ;;
+              *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
+            esac
             curl -fsSL "https://ziglang.org/download/0.17.1/zig-$ARCH-$OS-0.17.1.tar.xz" -o /tmp/zig.tar.xz
             tar -xf /tmp/zig.tar.xz -C /tmp
             echo "/tmp/zig-$ARCH-$OS-0.17.1" >> "$GITHUB_PATH"
+            export PATH="/tmp/zig-$ARCH-$OS-0.17.1:$PATH"
           fi
           zig version
       - name: Unit + integration tests
