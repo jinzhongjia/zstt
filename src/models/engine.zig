@@ -177,6 +177,7 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
             cfg.suppress_ids = gl.suppress;
             cfg.begin_suppress_ids = gl.begin_suppress;
             if (gl.max_new_tokens > 0) cfg.max_new_tokens = gl.max_new_tokens;
+            if (gl.no_repeat_ngram) |n| cfg.no_repeat_ngram = n;
         } else |_| {}
     }
     try loadDirWeights(io, alloc, path, &table, &mapped);
@@ -343,6 +344,7 @@ fn decodeParamsFor(self: *Engine) common.DecodeParams {
         .eos_ids = self.config.eos_ids,
         .suppress_ids = self.config.suppress_ids,
         .begin_suppress_ids = self.config.begin_suppress_ids,
+        .no_repeat_ngram = self.config.no_repeat_ngram,
         .repetition_penalty = self.options.repetition_penalty,
         .threads = self.options.threads,
         .debug_dump = self.options.debug_dump,

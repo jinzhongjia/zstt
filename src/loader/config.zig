@@ -79,6 +79,7 @@ pub const ModelConfig = struct {
     suppress_ids: []const u32 = &.{},
     begin_suppress_ids: []const u32 = &.{},
     max_new_tokens: u32 = 224,
+    no_repeat_ngram: u32 = 0,
     num_beams_note: u32 = 1,
 };
 
@@ -237,11 +238,17 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
                 break :blk floatField(tc, "rope_theta", 1000000);
             };
             cfg.qwen.rms_eps = floatField(tc, "rms_norm_eps", 1e-6);
+            if (intField(tc, "no_repeat_ngram_size")) |v| if (v >= 0) {
+                cfg.no_repeat_ngram = @intCast(v);
+            };
             cfg.qwen.chunk_frames = try uintAny(ac, &.{"n_window"}, 50) * 2;
             cfg.frontend.n_mels = try uintAny(ac, &.{"num_mel_bins"}, 128);
         },
         .unknown => unreachable,
     }
+    if (intField(root, "no_repeat_ngram_size")) |v| if (v >= 0) {
+        cfg.no_repeat_ngram = @intCast(v);
+    };
     _ = alloc;
     return cfg;
 }
@@ -274,6 +281,7 @@ pub const GenerationLists = struct {
     suppress: []const u32 = &.{},
     begin_suppress: []const u32 = &.{},
     max_new_tokens: u32 = 0,
+    no_repeat_ngram: ?u32 = null,
 };
 
 fn intListField(alloc: std.mem.Allocator, root: json.Value, key: []const u8) LoadError![]const u32 {
@@ -307,6 +315,9 @@ pub fn parseGenerationLists(alloc: std.mem.Allocator, src: []const u8) LoadError
     if (root.get("max_new_tokens")) |v| if (v.asInt()) |x| if (x > 0) {
         out.max_new_tokens = @intCast(x);
     };
+    if (root.get("no_repeat_ngram_size")) |v| if (v.asInt()) |x| if (x >= 0) {
+        out.no_repeat_ngram = @intCast(x);
+    };
     return out;
 }
 
@@ -326,4 +337,22 @@ test "detect families" {
     try std.testing.expectEqual(@as(u32, 896), q.qwen.audio_d_model);
     try std.testing.expectEqual(@as(u32, 151936), q.qwen.vocab_size);
     try std.testing.expectError(error.InvalidConfig, parseConfig(a, "{\"model_type\":\"whisper\",\"d_model\":100,\"encoder_attention_heads\":3,\"decoder_attention_heads\":3,\"vocab_size\":100}"));
+}
+
+test "no_repeat_ngram parsing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const gl = try parseGenerationLists(a, "{\"eos_token_id\":1,\"no_repeat_ngram_size\":3}");
+    try std.testing.expectEqual(@as(?u32, 3), gl.no_repeat_ngram);
+    const gl2 = try parseGenerationLists(a, "{\"eos_token_id\":[1,2]}");
+    try std.testing.expectEqual(@as(?u32, null), gl2.no_repeat_ngram);
+    const w = try parseConfig(a,
+        \\{"model_type":"whisper","d_model":384,"encoder_layers":6,"decoder_layers":6,"encoder_attention_heads":6,"decoder_attention_heads":6,"n_mels":80,"vocab_size":51865}
+    );
+    try std.testing.expectEqual(@as(u32, 0), w.no_repeat_ngram);
+    const q = try parseConfig(a,
+        \\{"model_type":"qwen3_asr","thinker_config":{"audio_config":{"d_model":896,"num_hidden_layers":18,"num_attention_heads":14},"text_config":{"hidden_size":1024,"num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"vocab_size":151936,"no_repeat_ngram_size":5}}}
+    );
+    try std.testing.expectEqual(@as(u32, 5), q.no_repeat_ngram);
 }
