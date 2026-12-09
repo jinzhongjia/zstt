@@ -450,6 +450,7 @@ pub fn transcribe(
         if (common.isEos(params.eos_ids, next)) break;
         try out_ids.append(alloc, next);
         try history.append(alloc, next);
+        if (common.isDegenerateLoop(history.items)) break;
         try decStep(self, alloc, &stt, enc, next, logits, params.threads);
         if (params.debug_dump and params.io != null and step < 6) {
             const tn = nowNs(params.io.?);
