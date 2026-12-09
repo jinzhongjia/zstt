@@ -34,14 +34,31 @@ pub fn dotF32Scalar(a: []const f32, b: []const f32) f32 {
 
 pub fn dotF32Vec(a: []const f32, b: []const f32) f32 {
     const V = @Vector(8, f32);
-    var acc: V = @splat(0);
+    var acc0: V = @splat(0);
+    var acc1: V = @splat(0);
+    var acc2: V = @splat(0);
+    var acc3: V = @splat(0);
     var i: usize = 0;
+    while (i + 32 <= a.len) : (i += 32) {
+        const a0: V = a[i..][0..8].*;
+        const a1: V = a[i + 8 ..][0..8].*;
+        const a2: V = a[i + 16 ..][0..8].*;
+        const a3: V = a[i + 24 ..][0..8].*;
+        const b0: V = b[i..][0..8].*;
+        const b1: V = b[i + 8 ..][0..8].*;
+        const b2: V = b[i + 16 ..][0..8].*;
+        const b3: V = b[i + 24 ..][0..8].*;
+        acc0 += a0 * b0;
+        acc1 += a1 * b1;
+        acc2 += a2 * b2;
+        acc3 += a3 * b3;
+    }
     while (i + 8 <= a.len) : (i += 8) {
         const va: V = a[i..][0..8].*;
         const vb: V = b[i..][0..8].*;
-        acc += va * vb;
+        acc0 += va * vb;
     }
-    var s: f32 = @reduce(.Add, acc);
+    var s: f32 = @reduce(.Add, acc0 + acc1 + acc2 + acc3);
     while (i < a.len) : (i += 1) s += a[i] * b[i];
     return s;
 }
@@ -139,24 +156,33 @@ fn dotRowPlainImpl(comptime vec: bool, w: dt.TensorView, row: usize, x: []const 
                 break :blk acc;
             }
             const V8 = @Vector(8, f32);
-            var vacc: V8 = @splat(0);
-            var j: usize = 0;
-            while (j + 8 <= k) : (j += 8) {
-                var raw_arr: [8]u16 = undefined;
-                for (0..8) |t| raw_arr[t] = std.mem.readInt(u16, w.bytes[off + (j + t) * 2 ..][0..2], .little);
-                const raw_vec: @Vector(8, u16) = raw_arr;
-                const wv: V8 = if (w.dtype == .bf16) convblk: {
-                    const widened: @Vector(8, u32) = @intCast(raw_vec);
-                    const shifted: @Vector(8, u32) = widened *% @as(@Vector(8, u32), @splat(65536));
-                    break :convblk @bitCast(shifted);
-                } else convblk2: {
+            const u16s: []const align(1) u16 = @ptrCast(w.bytes[off..][0 .. k * 2]);
+            const conv8 = struct {
+                fn f(wdtype: dt.DType, raw_vec: @Vector(8, u16)) V8 {
+                    if (wdtype == .bf16) {
+                        const widened: @Vector(8, u32) = @intCast(raw_vec);
+                        const shifted: @Vector(8, u32) = widened *% @as(@Vector(8, u32), @splat(65536));
+                        return @bitCast(shifted);
+                    }
                     const f16vec: @Vector(8, f16) = @bitCast(raw_vec);
-                    break :convblk2 @floatCast(f16vec);
-                };
-                const xv: V8 = x[j..][0..8].*;
-                vacc += wv * xv;
+                    return @floatCast(f16vec);
+                }
+            }.f;
+            var acc0: V8 = @splat(0);
+            var acc1: V8 = @splat(0);
+            var acc2: V8 = @splat(0);
+            var acc3: V8 = @splat(0);
+            var j: usize = 0;
+            while (j + 32 <= k) : (j += 32) {
+                acc0 += conv8(w.dtype, u16s[j..][0..8].*) * @as(V8, x[j..][0..8].*);
+                acc1 += conv8(w.dtype, u16s[j + 8 ..][0..8].*) * @as(V8, x[j + 8 ..][0..8].*);
+                acc2 += conv8(w.dtype, u16s[j + 16 ..][0..8].*) * @as(V8, x[j + 16 ..][0..8].*);
+                acc3 += conv8(w.dtype, u16s[j + 24 ..][0..8].*) * @as(V8, x[j + 24 ..][0..8].*);
             }
-            var acc: f32 = @reduce(.Add, vacc);
+            while (j + 8 <= k) : (j += 8) {
+                acc0 += conv8(w.dtype, u16s[j..][0..8].*) * @as(V8, x[j..][0..8].*);
+            }
+            var acc: f32 = @reduce(.Add, acc0 + acc1 + acc2 + acc3);
             while (j < k) : (j += 1) {
                 const u = std.mem.readInt(u16, w.bytes[off + j * 2 ..][0..2], .little);
                 const wv = if (w.dtype == .f16) dt.f16ToF32(u) else dt.bf16ToF32(u);
@@ -211,6 +237,103 @@ pub fn matMulImpl(comptime vec: bool, a: []const f32, k: usize, n: usize, w: dt.
         }
     }
 }
+fn loadWVecF32(wf: []const align(1) f32, idx: usize) @Vector(8, f32) {
+    return wf[idx..][0..8].*;
+}
+
+fn loadWVecBf16(wu: []const align(1) u16, idx: usize) @Vector(8, f32) {
+    const raw: @Vector(8, u16) = wu[idx..][0..8].*;
+    const widened: @Vector(8, u32) = @intCast(raw);
+    const shifted: @Vector(8, u32) = widened *% @as(@Vector(8, u32), @splat(65536));
+    return @bitCast(shifted);
+}
+
+fn matMulBlockImpl(comptime mode: enum { f32, bf16 }, a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, row_begin: usize, row_end: usize, col_begin: usize, col_end: usize) void {
+    const V = @Vector(8, f32);
+    const wf: []const align(1) f32 = if (mode == .f32) @ptrCast(w.bytes[0..n * k * 4]) else &.{};
+    const wu: []const align(1) u16 = if (mode == .bf16) @ptrCast(w.bytes[0..n * k * 2]) else &.{};
+    var r = row_begin;
+    while (r < row_end) : (r += 4) {
+        const rows_here = @min(4, row_end - r);
+        var c = col_begin;
+        while (c < col_end) : (c += 2) {
+            const cols_here = @min(2, col_end - c);
+            if (rows_here == 4 and cols_here == 2) {
+                var acc00: V = @splat(0);
+                var acc01: V = @splat(0);
+                var acc10: V = @splat(0);
+                var acc11: V = @splat(0);
+                var acc20: V = @splat(0);
+                var acc21: V = @splat(0);
+                var acc30: V = @splat(0);
+                var acc31: V = @splat(0);
+                var i: usize = 0;
+                while (i + 8 <= k) : (i += 8) {
+                    const a0: V = a[r * k + i ..][0..8].*;
+                    const a1: V = a[(r + 1) * k + i ..][0..8].*;
+                    const a2: V = a[(r + 2) * k + i ..][0..8].*;
+                    const a3: V = a[(r + 3) * k + i ..][0..8].*;
+                    const w0: V = if (mode == .f32) loadWVecF32(wf, c * k + i) else loadWVecBf16(wu, c * k + i);
+                    const w1: V = if (mode == .f32) loadWVecF32(wf, (c + 1) * k + i) else loadWVecBf16(wu, (c + 1) * k + i);
+                    acc00 += a0 * w0;
+                    acc01 += a0 * w1;
+                    acc10 += a1 * w0;
+                    acc11 += a1 * w1;
+                    acc20 += a2 * w0;
+                    acc21 += a2 * w1;
+                    acc30 += a3 * w0;
+                    acc31 += a3 * w1;
+                }
+                var t00: f32 = @reduce(.Add, acc00);
+                var t01: f32 = @reduce(.Add, acc01);
+                var t10: f32 = @reduce(.Add, acc10);
+                var t11: f32 = @reduce(.Add, acc11);
+                var t20: f32 = @reduce(.Add, acc20);
+                var t21: f32 = @reduce(.Add, acc21);
+                var t30: f32 = @reduce(.Add, acc30);
+                var t31: f32 = @reduce(.Add, acc31);
+                while (i < k) : (i += 1) {
+                    const w0: f32 = if (mode == .f32) wf[c * k + i] else dt.bf16ToF32(wu[c * k + i]);
+                    const w1: f32 = if (mode == .f32) wf[(c + 1) * k + i] else dt.bf16ToF32(wu[(c + 1) * k + i]);
+                    t00 += a[r * k + i] * w0;
+                    t01 += a[r * k + i] * w1;
+                    t10 += a[(r + 1) * k + i] * w0;
+                    t11 += a[(r + 1) * k + i] * w1;
+                    t20 += a[(r + 2) * k + i] * w0;
+                    t21 += a[(r + 2) * k + i] * w1;
+                    t30 += a[(r + 3) * k + i] * w0;
+                    t31 += a[(r + 3) * k + i] * w1;
+                }
+                const b0: f32 = if (bias) |b| b[c] else 0;
+                const b1: f32 = if (bias) |b| b[c + 1] else 0;
+                out[r * n + c] = t00 + b0;
+                out[r * n + c + 1] = t01 + b1;
+                out[(r + 1) * n + c] = t10 + b0;
+                out[(r + 1) * n + c + 1] = t11 + b1;
+                out[(r + 2) * n + c] = t20 + b0;
+                out[(r + 2) * n + c + 1] = t21 + b1;
+                out[(r + 3) * n + c] = t30 + b0;
+                out[(r + 3) * n + c + 1] = t31 + b1;
+            } else {
+                for (0..rows_here) |ri| {
+                    for (0..cols_here) |ci| {
+                        const bj: f32 = if (bias) |b| b[c + ci] else 0;
+                        out[(r + ri) * n + c + ci] = dotRowPlainImpl(true, w, c + ci, a[(r + ri) * k ..][0..k], k) + bj;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn matMulBlockF32(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, row_begin: usize, row_end: usize, col_begin: usize, col_end: usize) void {
+    matMulBlockImpl(.f32, a, k, n, w, bias, out, row_begin, row_end, col_begin, col_end);
+}
+
+pub fn matMulBlockBf16(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, row_begin: usize, row_end: usize, col_begin: usize, col_end: usize) void {
+    matMulBlockImpl(.bf16, a, k, n, w, bias, out, row_begin, row_end, col_begin, col_end);
+}
+
 pub fn matMul(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32) void {
     matMulImpl(use_vector, a, k, n, w, bias, out);
 }
@@ -263,28 +386,98 @@ pub fn gelu(x: f32) f32 {
     return 0.5 * x * (1.0 + erfApprox(x * 0.7071067811865476));
 }
 pub fn geluInPlace(x: []f32) void {
-    for (x) |*v| v.* = gelu(v.*);
+    const V = @Vector(8, f32);
+    var i: usize = 0;
+    const c0: f32 = 0.7071067811865476;
+    while (i + 8 <= x.len) : (i += 8) {
+        const v: V = x[i..][0..8].*;
+        const z = v * @as(V, @splat(c0));
+        const ax = @abs(z);
+        const t = @as(V, @splat(1.0)) / (@as(V, @splat(1.0)) + @as(V, @splat(0.3275911)) * ax);
+        var y: V = @as(V, @splat(1.061405429)) * t + @as(V, @splat(-1.453152027));
+        y = y * t + @as(V, @splat(1.421413741));
+        y = y * t + @as(V, @splat(-0.284496736));
+        y = y * t + @as(V, @splat(0.254829592));
+        y = y * t;
+        const e = expVec8(-ax * ax);
+        const signv: V = @select(f32, z < @as(V, @splat(0)), @as(V, @splat(-1.0)), @as(V, @splat(1.0)));
+        const erf = signv * (@as(V, @splat(1.0)) - y * e);
+        const outv = @as(V, @splat(0.5)) * v * (@as(V, @splat(1.0)) + erf);
+        x[i..][0..8].* = outv;
+    }
+    while (i < x.len) : (i += 1) x[i] = gelu(x[i]);
 }
 pub fn silu(x: f32) f32 {
     return x / (1.0 + @exp(-x));
 }
 pub fn siluInPlace(x: []f32) void {
-    for (x) |*v| v.* = silu(v.*);
+    const V = @Vector(8, f32);
+    var i: usize = 0;
+    while (i + 8 <= x.len) : (i += 8) {
+        const v: V = x[i..][0..8].*;
+        const outv = v / (@as(V, @splat(1.0)) + expVec8(-v));
+        x[i..][0..8].* = outv;
+    }
+    while (i < x.len) : (i += 1) x[i] = silu(x[i]);
+}
+
+fn expVec8(x: @Vector(8, f32)) @Vector(8, f32) {
+    const V = @Vector(8, f32);
+    const c87: V = @splat(87.0);
+    const xc = @min(@max(x, -c87), c87);
+    const log2e: V = @splat(1.4426950408889634);
+    const kf = @floor(xc * log2e + @as(V, @splat(0.5)));
+    const ln2: V = @splat(0.6931471805599453);
+    const r = xc - kf * ln2;
+    var p: V = @splat(1.0 / 720.0);
+    p = p * r + @as(V, @splat(1.0 / 120.0));
+    p = p * r + @as(V, @splat(1.0 / 24.0));
+    p = p * r + @as(V, @splat(1.0 / 6.0));
+    p = p * r + @as(V, @splat(0.5));
+    p = p * r + @as(V, @splat(1.0));
+    p = p * r + @as(V, @splat(1.0));
+    const Vi = @Vector(8, i32);
+    const ki: Vi = @intFromFloat(kf);
+    const bits: Vi = (ki + @as(Vi, @splat(127))) << @as(Vi, @splat(23));
+    const scale: V = @bitCast(bits);
+    return p * scale;
 }
 pub fn swiglu(out: []f32, gate: []const f32, up: []const f32) void {
     for (0..out.len) |i| out[i] = silu(gate[i]) * up[i];
 }
 pub fn softmaxInPlace(x: []f32) void {
     if (x.len == 0) return;
-    var mx = x[0];
-    for (x) |v| mx = @max(mx, v);
-    var sum: f32 = 0;
-    for (x) |*v| {
-        v.* = @exp(v.* - mx);
-        sum += v.*;
+    const V = @Vector(8, f32);
+    var i: usize = 0;
+    var vacc: V = @splat(-std.math.inf(f32));
+    while (i + 8 <= x.len) : (i += 8) {
+        const v: V = x[i..][0..8].*;
+        vacc = @max(vacc, v);
     }
-    const inv = 1.0 / sum;
-    for (x) |*v| v.* *= inv;
+    var mx: f32 = @reduce(.Max, vacc);
+    while (i < x.len) : (i += 1) mx = @max(mx, x[i]);
+    const mxv: V = @splat(mx);
+    var acc: V = @splat(0);
+    i = 0;
+    while (i + 8 <= x.len) : (i += 8) {
+        const v: V = x[i..][0..8].*;
+        const e = expVec8(v - mxv);
+        x[i..][0..8].* = e;
+        acc += e;
+    }
+    var sum: f32 = @reduce(.Add, acc);
+    while (i < x.len) : (i += 1) {
+        x[i] = @exp(x[i] - mx);
+        sum += x[i];
+    }
+    const inv: V = @splat(1.0 / sum);
+    i = 0;
+    while (i + 8 <= x.len) : (i += 8) {
+        const v: V = x[i..][0..8].*;
+        x[i..][0..8].* = v * inv;
+    }
+    const invs = 1.0 / sum;
+    while (i < x.len) : (i += 1) x[i] *= invs;
 }
 pub fn addInPlace(a: []f32, b: []const f32) void {
     for (0..a.len) |i| a[i] += b[i];
@@ -557,4 +750,41 @@ test "dot and norms" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.9258), out[1], 1e-3);
     try std.testing.expectApproxEqAbs(@as(f32, 0.8413), gelu(1.0), 1e-3);
     try std.testing.expectEqual(@as(f32, 0), gelu(0));
+}
+
+test "vector exp softmax gelu silu accuracy" {
+    const alloc = std.testing.allocator;
+    const n: usize = 103;
+    const xs = try alloc.alloc(f32, n);
+    defer alloc.free(xs);
+    for (xs, 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx)) * 1.7) * 9.0;
+    const sm = try alloc.dupe(f32, xs);
+    defer alloc.free(sm);
+    const ref = try alloc.alloc(f32, n);
+    defer alloc.free(ref);
+    {
+        var mx: f32 = -std.math.inf(f32);
+        for (xs) |v| mx = @max(mx, v);
+        var sum: f32 = 0;
+        for (ref, xs) |*rv, xv| {
+            rv.* = @exp(xv - mx);
+            sum += rv.*;
+        }
+        for (ref) |*rv| rv.* /= sum;
+    }
+    softmaxInPlace(sm);
+    for (ref, sm) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-6);
+    var ssum: f32 = 0;
+    for (sm) |v| ssum += v;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), ssum, 1e-5);
+
+    const gv = try alloc.dupe(f32, xs);
+    defer alloc.free(gv);
+    geluInPlace(gv);
+    for (gv, xs) |g, xv| try std.testing.expectApproxEqAbs(gelu(xv), g, 1e-5);
+
+    const sv2 = try alloc.dupe(f32, xs);
+    defer alloc.free(sv2);
+    siluInPlace(sv2);
+    for (sv2, xs) |g, xv| try std.testing.expectApproxEqAbs(silu(xv), g, 1e-5);
 }
