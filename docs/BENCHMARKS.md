@@ -67,25 +67,24 @@ host-cached Vulkan readback buffers.
 
 Notes:
 
-- Default thread count is the logical CPU count. On this hybrid chip
-  (6 P-cores + 8 E-cores + 2 LPE) 6 threads measured fastest; pass
-  `--threads` if that matters.
+- Default thread count is the logical CPU count, except on hybrid
+  Linux CPUs where cpufreq groups reveal a performance-core minority
+  (this machine: 6 P-cores), which is then the default. Explicit
+  `--threads` always wins.
 - The optimized full-padding default (0.69 s at default threads) now
   beats the pre-optimization trim mode (0.93 s), so the default stays
   exact HF padding. Trim-plus-silence experiments matched the
   full-padding output on only 4/28 FLEURS clips even with +12 s appended.
 - On this integrated GPU the Vulkan GEMM shader (~83 GFLOPS in the spike
-  benchmark) is slower than the multithreaded CPU kernels; GPU auto
-  still beats single-thread CPU. GPU readback now uses HOST_CACHED
-  buffers (the previous coherent buffers read back at ~220 MB/s on
-  Mesa/Intel and cost 1.46 s per long encode). A register-blocked
-  (2-row, K-tile 32) shader variant measured 113 GFLOPS in the spike on
-  this iGPU but is not adopted: untested on other GPUs, and discrete
-  GPUs are the primary target of the current shader.
+  benchmark; ~113 GFLOPS for the adopted 2-row K-tile-32 variant) is
+  slower than the multithreaded CPU kernels; GPU auto still beats
+  single-thread CPU. GPU readback now uses HOST_CACHED buffers (the
+  previous coherent buffers read back at ~220 MB/s on Mesa/Intel and
+  cost 1.46 s per long encode).
 - Cohere-transcribe-2.0-nano, same clip, 6 threads: CPU 1.78 s, GPU
-  auto 2.77 s. Qwen3-ASR-0.6B: CPU 16.2 s, GPU 17.2 s — the LLM prefill
-  steps one position at a time (streaming all weights per position), so
-  it is weight-bandwidth bound; batched prefill is future work.
+  auto 2.48 s. Qwen3-ASR-0.6B: CPU 6.0 s, GPU 7.4 s after batching the
+  LLM prefill into per-layer GEMMs (was 16.2 s / 17.2 s when prefill
+  stepped one position at a time and streamed all weights per token).
 - Outputs on all 28 FLEURS clips are byte-identical before/after for
   Whisper and Cohere (CPU and GPU).
 
