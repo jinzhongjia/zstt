@@ -277,7 +277,7 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
         while (ws < ntok_total) {
             const we = @min(ws + win, ntok_total);
             const wlen = we - ws;
-            common.attention(abuf[ws * d_audio ..], qbuf[ws * d_audio ..][0..wlen * d_audio], kbuf[ws * d_audio ..][0..wlen * d_audio], vbuf[ws * d_audio ..][0..wlen * d_audio], wlen, wlen, d_audio, heads, false, scores);
+            common.attention(abuf[ws * d_audio ..], qbuf[ws * d_audio ..][0..wlen * d_audio], kbuf[ws * d_audio ..][0..wlen * d_audio], vbuf[ws * d_audio ..][0..wlen * d_audio], wlen, wlen, d_audio, heads, false, 0, scores);
             ws = we;
         }
         for (0..ntok_total) |t| {
@@ -376,7 +376,7 @@ pub fn llmStep(
         @memcpy(stt.self_v[(li * stt.max_pos + pos) * kv_heads * hd ..][0..kv_heads * hd], vv);
         const sk = stt.self_k[li * stt.max_pos * kv_heads * hd ..][0..(pos + 1) * kv_heads * hd];
         const sv = stt.self_v[li * stt.max_pos * kv_heads * hd ..][0..(pos + 1) * kv_heads * hd];
-        attentionGQA(att, q, sk, sv, 1, pos + 1, q_heads, kv_heads, hd, true, scores);
+        attentionGQA(att, q, sk, sv, 1, pos + 1, q_heads, kv_heads, hd, true, pos, scores);
         dispatch.matVec(layer.o_w, att, null, tmp, threads);
         dispatch.addInPlace(x, tmp);
         dispatch.rmsNorm(h, x, layer.post_ln_w, eps);
@@ -412,11 +412,11 @@ fn ropeNeox(v: []f32, cos: []const f32, sin: []const f32) void {
     }
 }
 
-fn attentionGQA(out: []f32, q: []const f32, kk: []const f32, vv: []const f32, tq: usize, tk: usize, q_heads: usize, kv_heads: usize, head_dim: usize, causal: bool, scores: []f32) void {
+fn attentionGQA(out: []f32, q: []const f32, kk: []const f32, vv: []const f32, tq: usize, tk: usize, q_heads: usize, kv_heads: usize, head_dim: usize, causal: bool, q_offset: usize, scores: []f32) void {
     const group = q_heads / @max(kv_heads, 1);
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
     for (0..tq) |t| {
-        const allowed = if (causal) @min(t + 1, tk) else tk;
+        const allowed = if (causal) @min(q_offset + t + 1, tk) else tk;
         for (0..q_heads) |h| {
             const kvh = @min(h / group, kv_heads - 1);
             const sc = scores[0..allowed];

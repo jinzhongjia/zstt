@@ -58,8 +58,14 @@ fn matVecRowFn(ctx: *MatVecCtx, row: usize) void {
 }
 
 /// out = W·x + bias，行级并行（threads=0 自动）。结果与 threads 无关。
+/// 工作量较小时顺序执行：逐 token 的小 matVec 反复 spawn 线程的开销远超计算本身。
 pub fn matVec(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: []f32, threads: usize) void {
     var ctx = MatVecCtx{ .w = w, .x = x, .bias = bias, .out = out };
+    const work = @as(u128, w.dim(0)) * @as(u128, w.dim(1));
+    if (work < (1 << 21)) {
+        for (0..w.dim(0)) |r| matVecRowFn(&ctx, r);
+        return;
+    }
     pool.parRows(MatVecCtx, &ctx, w.dim(0), threads, matVecRowFn);
 }
 

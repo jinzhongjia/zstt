@@ -64,6 +64,8 @@ const Opts = struct {
     n_mels: u32 = 80,
     expect_frames: u32 = 0,
     f32_only: bool = false,
+    debug: bool = false,
+    no_normalize: bool = false,
     positional: std.ArrayList([]const u8) = .empty,
 };
 
@@ -88,6 +90,10 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
             i += 1; o.n_mels = std.fmt.parseInt(u32, args[i], 10) catch 80;
         } else if (std.mem.eql(u8, a, "--expect-frames") and i + 1 < args.len) {
             i += 1; o.expect_frames = std.fmt.parseInt(u32, args[i], 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--no-normalize")) {
+            o.no_normalize = true;
+        } else if (std.mem.eql(u8, a, "--debug")) {
+            o.debug = true;
         } else if (std.mem.eql(u8, a, "--f32")) {
             o.f32_only = true;
         } else if (std.mem.startsWith(u8, a, "--model=")) {
@@ -125,6 +131,7 @@ fn transcribeFile(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, wav_p
     var eng = try zstt.engine.loadFromPath(io, alloc, model_path, .{
         .threads = opts.threads,
         .max_new_tokens = opts.max_tokens,
+        .debug_dump = opts.debug,
     });
     const wav_bytes = try readWholeFile(io, gpa, wav_path);
     defer gpa.free(wav_bytes);
@@ -183,10 +190,23 @@ fn cmdMelDump(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
     defer arena.deinit();
     const alloc = arena.allocator();
     const pcm = try zstt.wav.decodeWav(alloc, wav_bytes);
+    if (opts.debug) {
+        var mn: f32 = 0;
+        var mx: f32 = 0;
+        for (pcm.samples) |v| {
+            mn = @min(mn, v);
+            mx = @max(mx, v);
+        }
+        std.debug.print("[wav] n={d} rate_in={d} min={d:.4} max={d:.4} first8=", .{ pcm.samples.len, pcm.sample_rate_in, mn, mx });
+        for (pcm.samples[0..@min(8, pcm.samples.len)]) |v| std.debug.print("{d:.4} ", .{v});
+        std.debug.print("\n", .{});
+    }
     const mel = try zstt.mel.computeLogMel(alloc, pcm.samples, .{
         .n_mels = opts.n_mels,
         .target_frames = opts.expect_frames,
         .drop_last_frame = true,
+        .normalize = !opts.no_normalize,
+        .pad_mode = .reflect_both,
     });
     try out.print("# frames={d} n_mels={d}\n", .{ mel.frames, mel.n_mels });
     for (0..mel.frames) |t| {

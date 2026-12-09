@@ -9,10 +9,25 @@ pub const LoadError = dt.LoadError;
 pub const DecodeParams = struct {
     max_new_tokens: u32 = 224,
     eos_ids: []const u32 = &.{},
+    suppress_ids: []const u32 = &.{},
+    begin_suppress_ids: []const u32 = &.{},
     repetition_penalty: f32 = 1.0,
     no_repeat_ngram: u32 = 3,
     threads: u32 = 0,
+    debug_dump: bool = false,
 };
+
+/// 按 suppress_tokens / begin_suppress_tokens（首 token）压制 logits。
+pub fn applySuppress(logits: []f32, params: DecodeParams, first_step: bool) void {
+    for (params.suppress_ids) |s| {
+        if (s < logits.len) logits[s] = -std.math.inf(f32);
+    }
+    if (first_step) {
+        for (params.begin_suppress_ids) |s| {
+            if (s < logits.len) logits[s] = -std.math.inf(f32);
+        }
+    }
+}
 
 pub fn getOpt(table: st.TensorTable, name: []const u8) ?dt.TensorView {
     return table.get(name);
@@ -52,8 +67,8 @@ pub fn linearCached(w: dt.TensorView, bias: ?[]const f32, x: []const f32, out: [
     dispatch.matVec(w, x, bias, out, threads);
 }
 
-/// 多头注意力（连续布局 [T][d]）。causal 时 query t 看 key ≤ t+kv_offset。
-/// q_off 为当前 query 在绝对位置序列中的起始偏移（解码单步时 = pos，tk = pos+1）。
+/// 多头注意力（连续布局 [T][d]）。causal 时绝对位置 q_offset+t 的 query 看 key ≤ q_offset+t。
+/// 解码单步时 q 长度为 1、q_offset = 当前绝对位置 pos，tk = pos+1（全部已缓存位置可见）。
 pub fn attention(
     out: []f32,
     q: []const f32,
@@ -64,13 +79,14 @@ pub fn attention(
     d: usize,
     heads: usize,
     causal: bool,
+    q_offset: usize,
     scores: []f32,
 ) void {
     const dh = d / heads;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dh)));
     for (0..heads) |h| {
         for (0..tq) |t| {
-            const allowed = if (causal) @min(t + 1, tk) else tk;
+            const allowed = if (causal) @min(q_offset + t + 1, tk) else tk;
             const sc = scores[0..allowed];
             for (0..allowed) |s| {
                 var acc: f32 = 0;

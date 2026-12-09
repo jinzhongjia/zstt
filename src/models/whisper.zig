@@ -148,7 +148,18 @@ fn sinusoid(dst: []f32, pos: usize, d: usize) void {
 
 const EncOut = struct { data: []const f32, len: usize };
 
-fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, threads: u32) LoadError!EncOut {
+fn dumpStats(tag: []const u8, x: []const f32) void {
+    if (x.len == 0) return;
+    var sum: f32 = 0;
+    var mx: f32 = 0;
+    for (x) |v| {
+        sum += v;
+        mx = @max(mx, @abs(v));
+    }
+    std.debug.print("[dump] {s} n={d} mean={d:.6} absmax={d:.6} first4={d:.4},{d:.4},{d:.4},{d:.4}\n", .{ tag, x.len, sum / @as(f32, @floatFromInt(x.len)), mx, x[0], x[@min(1, x.len - 1)], x[@min(2, x.len - 1)], x[@min(3, x.len - 1)] });
+}
+
+fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, threads: u32, debug_dump: bool) LoadError!EncOut {
     const d: usize = self.cfg.d_model;
     const t_in = mel.frames;
     // mel [T][n_mels] → [n_mels][T]
@@ -194,7 +205,8 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
     const tmp = try alloc.alloc(f32, d);
     const ff = self.dFF();
     const fbuf = try alloc.alloc(f32, ff);
-    for (self.enc_layers) |*layer| {
+    if (debug_dump) dumpStats("enc.conv+pos", x);
+    for (self.enc_layers, 0..) |*layer, li| {
         // self-attn（Pre-LN）
         for (0..t2) |t| {
             dispatch.layerNorm(tmp, x[t * d ..][0..d], layer.ln1_w, layer.ln1_b, 1e-5);
@@ -206,7 +218,7 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
             dispatch.matVec(layer.self_attn.k_w, row, layer.self_attn.k_b, kbuf[t * d ..][0..d], threads);
             dispatch.matVec(layer.self_attn.v_w, row, layer.self_attn.v_b, vbuf[t * d ..][0..d], threads);
         }
-        common.attention(abuf, qbuf, kbuf, vbuf, t2, t2, d, self.cfg.encoder_heads, false, scores);
+        common.attention(abuf, qbuf, kbuf, vbuf, t2, t2, d, self.cfg.encoder_heads, false, 0, scores);
         for (0..t2) |t| {
             dispatch.matVec(layer.self_attn.o_w, abuf[t * d ..][0..d], layer.self_attn.o_b, tmp, threads);
             dispatch.addInPlace(x[t * d ..][0..d], tmp);
@@ -222,11 +234,17 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
             dispatch.matVec(layer.fc2_w, fbuf, layer.fc2_b, tmp, threads);
             dispatch.addInPlace(x[t * d ..][0..d], tmp);
         }
+        if (debug_dump) {
+            var tag_buf: [32]u8 = undefined;
+            const tag = std.fmt.bufPrint(&tag_buf, "enc.layer{d}", .{li}) catch "enc.layer?";
+            dumpStats(tag, x);
+        }
     }
     for (0..t2) |t| {
         dispatch.layerNorm(tmp, x[t * d ..][0..d], self.enc_ln_w, self.enc_ln_b, 1e-5);
         @memcpy(x[t * d ..][0..d], tmp);
     }
+    if (debug_dump) dumpStats("enc.final", x);
     return .{ .data = x, .len = t2 };
 }
 
@@ -284,7 +302,7 @@ fn decStep(
         const sk = stt.self_k[li * self.cfg.max_target_positions * d ..][0..tk * d];
         const sv = stt.self_v[li * self.cfg.max_target_positions * d ..][0..tk * d];
         // 单 query 多头：tq=1
-        common.attention(att, q, sk, sv, 1, tk, d, self.cfg.decoder_heads, true, scores);
+        common.attention(att, q, sk, sv, 1, tk, d, self.cfg.decoder_heads, true, pos, scores);
         common.linearCached(layer.self_attn.o_w, layer.self_attn.o_b, att, tmp, threads);
         dispatch.addInPlace(x, tmp);
         // --- cross attn ---
@@ -293,7 +311,7 @@ fn decStep(
             common.linearCached(ca.q_w, ca.q_b, h, q, threads);
             const ck = stt.cross_k[li * enc.len * d ..][0..enc.len * d];
             const cv = stt.cross_v[li * enc.len * d ..][0..enc.len * d];
-            common.attention(att, q, ck, cv, 1, enc.len, d, self.cfg.decoder_heads, false, scores);
+            common.attention(att, q, ck, cv, 1, enc.len, d, self.cfg.decoder_heads, false, 0, scores);
             common.linearCached(ca.o_w, ca.o_b, att, tmp, threads);
             dispatch.addInPlace(x, tmp);
         }
@@ -310,20 +328,46 @@ fn decStep(
     stt.pos = pos + 1;
 }
 
-/// 构造 prompt（特殊 token 全部按名查表）。
+/// 构造 prompt（特殊 token 全部按名查表）。lang_id_override 用于 auto 检测结果。
 pub fn buildPrompt(tok: *tokenizer_mod.Tokenizer, lang: []const u8) LoadError![]const u32 {
+    var lang_id: ?u32 = null;
+    if (!std.mem.eql(u8, lang, "auto") and lang.len > 0) {
+        var buf: [64]u8 = undefined;
+        const name_str = std.fmt.bufPrint(&buf, "<|{s}|>", .{lang}) catch return error.MissingSpecialToken;
+        lang_id = tok.findSpecialOpt(name_str);
+    }
+    return buildPromptWithLang(tok, lang_id);
+}
+
+fn buildPromptWithLang(tok: *tokenizer_mod.Tokenizer, lang_id: ?u32) LoadError![]const u32 {
     const alloc = tok.alloc;
     var ids: std.ArrayList(u32) = .empty;
     errdefer ids.deinit(alloc);
     try ids.append(alloc, try tok.findSpecial("<|startoftranscript|>"));
-    if (!std.mem.eql(u8, lang, "auto") and lang.len > 0) {
-        var buf: [64]u8 = undefined;
-        const name_str = std.fmt.bufPrint(&buf, "<|{s}|>", .{lang}) catch return error.MissingSpecialToken;
-        if (tok.findSpecialOpt(name_str)) |lid| try ids.append(alloc, lid);
-    }
+    if (lang_id) |lid| try ids.append(alloc, lid);
     try ids.append(alloc, try tok.findSpecial("<|transcribe|>"));
     if (tok.findSpecialOpt("<|notimestamps|>")) |nt| try ids.append(alloc, nt);
     return ids.toOwnedSlice(alloc) catch return error.OutOfMemory;
+}
+
+/// 从 sot 步的 logits 中选语言 token（形如 <|xx|> 的特殊 token 中 logit 最高者）。
+fn detectLanguage(tok: *tokenizer_mod.Tokenizer, logits: []const f32) ?u32 {
+    var best: ?u32 = null;
+    var best_v: f32 = -std.math.inf(f32);
+    var it = tok.specials.iterator();
+    while (it.next()) |e| {
+        const tok_name = e.key_ptr.*;
+        if (tok_name.len != 6) continue;
+        if (tok_name[0] != '<' or tok_name[1] != '|' or tok_name[4] != '|' or tok_name[5] != '>') continue;
+        if (!std.ascii.isAlphabetic(tok_name[2]) or !std.ascii.isAlphabetic(tok_name[3])) continue;
+        const id = e.value_ptr.*;
+        if (id >= logits.len) continue;
+        if (logits[id] > best_v) {
+            best_v = logits[id];
+            best = id;
+        }
+    }
+    return best;
 }
 
 pub fn transcribe(
@@ -334,7 +378,7 @@ pub fn transcribe(
     lang: []const u8,
     params: common.DecodeParams,
 ) LoadError![]const u32 {
-    const enc = try encode(self, alloc, mel, params.threads);
+    const enc = try encode(self, alloc, mel, params.threads, params.debug_dump);
     const d: usize = self.cfg.d_model;
     const max_pos: usize = self.cfg.max_target_positions;
     var stt = DecState{
@@ -351,9 +395,20 @@ pub fn transcribe(
             common.linearCached(ca.v_w, ca.v_b, enc.data[t * d ..][0..d], stt.cross_v[(li * enc.len + t) * d ..][0..d], params.threads);
         }
     }
-    const prompt = try buildPrompt(tok, lang);
     const vocab: usize = self.cfg.vocab_size;
     const logits = try alloc.alloc(f32, vocab);
+    var prompt: []const u32 = undefined;
+    if (std.mem.eql(u8, lang, "auto") or lang.len == 0) {
+        // 自检测：仅 sot 步进，取语言 token 最高 logit，再重置状态正式解码
+        // （与 HF forced_decoder_ids 的位置约定一致）。
+        try decStep(self, alloc, &stt, enc, try tok.findSpecial("<|startoftranscript|>"), logits, params.threads);
+        const detected = detectLanguage(tok, logits);
+        if (params.debug_dump) std.debug.print("[dump] detected lang id={?d}\n", .{detected});
+        stt.pos = 0;
+        prompt = try buildPromptWithLang(tok, detected);
+    } else {
+        prompt = try buildPrompt(tok, lang);
+    }
     var history: std.ArrayList(u32) = .empty;
     errdefer history.deinit(alloc);
     try history.appendSlice(alloc, prompt);
@@ -364,8 +419,26 @@ pub fn transcribe(
     var step: u32 = 0;
     while (step < params.max_new_tokens) : (step += 1) {
         if (stt.pos >= max_pos) break;
+        common.applySuppress(logits, params, step == 0);
         common.applyNoRepeatNgram(logits, history.items, params.no_repeat_ngram);
         const next = common.argmaxPenalty(logits, history.items, params.repetition_penalty);
+        if (params.debug_dump and step < 10) {
+            // top-5（抑制后）
+            var top_ids: [5]u32 = .{ 0, 0, 0, 0, 0 };
+            var top_vals: [5]f32 = .{ -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
+            for (logits, 0..) |lv, i| {
+                if (lv > top_vals[4]) {
+                    top_ids[4] = @intCast(i);
+                    top_vals[4] = lv;
+                    var j: usize = 4;
+                    while (j > 0 and top_vals[j] > top_vals[j - 1]) : (j -= 1) {
+                        std.mem.swap(f32, &top_vals[j], &top_vals[j - 1]);
+                        std.mem.swap(u32, &top_ids[j], &top_ids[j - 1]);
+                    }
+                }
+            }
+            std.debug.print("[dump] step={d} next={d} top5={d}:{d:.3} {d}:{d:.3} {d}:{d:.3} {d}:{d:.3} {d}:{d:.3}\n", .{ step, next, top_ids[0], top_vals[0], top_ids[1], top_vals[1], top_ids[2], top_vals[2], top_ids[3], top_vals[3], top_ids[4], top_vals[4] });
+        }
         if (common.isEos(params.eos_ids, next)) break;
         // EOS 也可能仅靠 50257（endoftext）表达：由 engine 传入 generation_config 的 eos 集合决定。
         try out_ids.append(alloc, next);

@@ -70,6 +70,8 @@ pub const ModelConfig = struct {
     cohere: CohereCfg = .{},
     qwen: QwenCfg = .{},
     eos_ids: []const u32 = &.{},
+    suppress_ids: []const u32 = &.{},
+    begin_suppress_ids: []const u32 = &.{},
     max_new_tokens: u32 = 224,
     num_beams_note: u32 = 1,
 };
@@ -164,11 +166,11 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
                 .decoder_layers = try uintField(root, "decoder_layers", 0),
                 .encoder_heads = try uintField(root, "encoder_attention_heads", 0),
                 .decoder_heads = try uintField(root, "decoder_attention_heads", 0),
-                .n_mels = try uintField(root, "n_mels", 80),
+                .n_mels = try uintAny(root, &.{ "n_mels", "num_mel_bins" }, 80),
                 .vocab_size = try uintField(root, "vocab_size", 0),
                 .max_source_positions = try uintField(root, "max_source_positions", 1500),
                 .max_target_positions = try uintField(root, "max_target_positions", 448),
-                .d_ff = try uintField(root, "d_ff", 0),
+                .d_ff = try uintAny(root, &.{ "encoder_ffn_dim", "d_ff" }, 0),
             };
             if (cfg.whisper.encoder_heads == 0 or cfg.whisper.decoder_heads == 0 or cfg.whisper.vocab_size == 0) return error.InvalidConfig;
             if (d_model % cfg.whisper.encoder_heads != 0) return error.InvalidConfig;
@@ -238,6 +240,48 @@ pub fn parseGenerationEos(alloc: std.mem.Allocator, src: []const u8) LoadError![
         return list.toOwnedSlice(alloc) catch return error.OutOfMemory;
     }
     return &.{};
+}
+
+pub const GenerationLists = struct {
+    eos: []const u32 = &.{},
+    suppress: []const u32 = &.{},
+    begin_suppress: []const u32 = &.{},
+    max_new_tokens: u32 = 0,
+};
+
+fn intListField(alloc: std.mem.Allocator, root: json.Value, key: []const u8) LoadError![]const u32 {
+    const v = root.get(key) orelse return &.{};
+    if (v.asInt()) |one| {
+        if (one < 0) return &.{};
+        const out = alloc.alloc(u32, 1) catch return error.OutOfMemory;
+        out[0] = @intCast(one);
+        return out;
+    }
+    if (v.* == .array) {
+        var list: std.ArrayList(u32) = .empty;
+        errdefer list.deinit(alloc);
+        for (v.array) |e| {
+            if (e.asInt()) |x| if (x >= 0) list.append(alloc, @intCast(x)) catch return error.OutOfMemory;
+        }
+        return list.toOwnedSlice(alloc) catch return error.OutOfMemory;
+    }
+    return &.{};
+}
+
+/// generation_config.json 的 eos/suppress/begin_suppress/max_new_tokens 一次解析。
+pub fn parseGenerationLists(alloc: std.mem.Allocator, src: []const u8) LoadError!GenerationLists {
+    const root = json.parse(alloc, src) catch |e| switch (e) {
+        error.InvalidJson => return error.InvalidHeader,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    var out = GenerationLists{};
+    out.eos = try intListField(alloc, root, "eos_token_id");
+    out.suppress = try intListField(alloc, root, "suppress_tokens");
+    out.begin_suppress = try intListField(alloc, root, "begin_suppress_tokens");
+    if (root.get("max_new_tokens")) |v| if (v.asInt()) |x| if (x > 0) {
+        out.max_new_tokens = @intCast(x);
+    };
+    return out;
 }
 
 test "detect families" {

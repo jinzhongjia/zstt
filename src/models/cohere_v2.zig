@@ -262,7 +262,7 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
                 ropeOne(kbuf[i * d + hd * head_dim ..][0..head_dim], cs, sn);
             }
         }
-        common.attention(abuf, qbuf, kbuf, vbuf, t, t, d, heads, false, scores);
+        common.attention(abuf, qbuf, kbuf, vbuf, t, t, d, heads, false, 0, scores);
         for (0..t) |i| {
             dispatch.matVec(layer.o_w, abuf[i * d ..][0..d], null, tmp[i * d ..][0..d], threads);
         }
@@ -335,12 +335,13 @@ fn attentionGQA(
     kv_heads: usize,
     head_dim: usize,
     causal: bool,
+    q_offset: usize,
     scores: []f32,
 ) void {
     const group = q_heads / @max(kv_heads, 1);
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
     for (0..tq) |t| {
-        const allowed = if (causal) @min(t + 1, tk) else tk;
+        const allowed = if (causal) @min(q_offset + t + 1, tk) else tk;
         for (0..q_heads) |h| {
             const kvh = @min(h / group, kv_heads - 1);
             const sc = scores[0..allowed];
@@ -487,14 +488,14 @@ pub fn transcribe(
                 }
                 const sk = s.self_k[li * 1024 * s.kv_heads * s.head_dim ..][0..(p + 1) * s.kv_heads * s.head_dim];
                 const sv = s.self_v[li * 1024 * s.kv_heads * s.head_dim ..][0..(p + 1) * s.kv_heads * s.head_dim];
-                attentionGQA(att, q, sk, sv, 1, p + 1, s.q_heads, s.kv_heads, s.head_dim, true, scores);
+                attentionGQA(att, q, sk, sv, 1, p + 1, s.q_heads, s.kv_heads, s.head_dim, true, p, scores);
                 dispatch.matVec(layer.o_w, att, null, tmp, s.threads);
                 dispatch.addInPlace(x, tmp);
                 dispatch.rmsNorm(h, x, layer.ln_cross_w, layer.rms_eps);
                 dispatch.matVec(layer.cq_w, h, null, q, s.threads);
                 const ck = s.cross_k[li * s.enc.len * s.kv_heads * s.head_dim ..][0..s.enc.len * s.kv_heads * s.head_dim];
                 const cv = s.cross_v[li * s.enc.len * s.kv_heads * s.head_dim ..][0..s.enc.len * s.kv_heads * s.head_dim];
-                attentionGQA(att, q, ck, cv, 1, s.enc.len, s.q_heads, s.kv_heads, s.head_dim, false, scores);
+                attentionGQA(att, q, ck, cv, 1, s.enc.len, s.q_heads, s.kv_heads, s.head_dim, false, 0, scores);
                 dispatch.matVec(layer.co_w, att, null, tmp, s.threads);
                 dispatch.addInPlace(x, tmp);
                 dispatch.rmsNorm(h, x, layer.ln2_w, layer.rms_eps);
@@ -526,6 +527,7 @@ pub fn transcribe(
     errdefer out_ids.deinit(alloc);
     var step: u32 = 0;
     while (step < params.max_new_tokens and pos < max_pos) : (step += 1) {
+        common.applySuppress(logits, params, step == 0);
         common.applyNoRepeatNgram(logits, history.items, params.no_repeat_ngram);
         const next = common.argmaxPenalty(logits, history.items, params.repetition_penalty);
         if (common.isEos(params.eos_ids, next)) break;

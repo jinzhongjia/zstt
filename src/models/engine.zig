@@ -22,6 +22,7 @@ pub const Options = struct {
     threads: u32 = 0,
     max_new_tokens: i32 = 0, // ≤0 用模型默认
     repetition_penalty: f32 = 1.0,
+    debug_dump: bool = false,
 };
 
 pub const COptions = extern struct {
@@ -166,13 +167,12 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
     if (tryReadFile(io, alloc, pp_path)) |pp| applyPreprocessor(&cfg, pp, alloc);
     const gen_path = try pathJoin(alloc, path, "generation_config.json");
     if (tryReadFile(io, alloc, gen_path)) |gb| {
-        cfg.eos_ids = cfgmod.parseGenerationEos(alloc, gb) catch &.{};
-        const groot = json.parse(alloc, gb) catch null;
-        if (groot) |gr| {
-            if (gr.get("max_new_tokens")) |v| if (v.asInt()) |x| if (x > 0) {
-                cfg.max_new_tokens = @intCast(x);
-            };
-        }
+        if (cfgmod.parseGenerationLists(alloc, gb)) |gl| {
+            cfg.eos_ids = gl.eos;
+            cfg.suppress_ids = gl.suppress;
+            cfg.begin_suppress_ids = gl.begin_suppress;
+            if (gl.max_new_tokens > 0) cfg.max_new_tokens = gl.max_new_tokens;
+        } else |_| {}
     }
     try loadDirWeights(io, alloc, path, &table, &mapped);
     const tok = try loadTokenizerForDir(io, alloc, path);
@@ -310,13 +310,16 @@ fn melParamsFor(self: *Engine) melmod.Params {
         .whisper => {
             p.n_mels = self.config.whisper.n_mels;
             p.target_frames = 3000;
+            p.pad_mode = .reflect_start;
         },
         .cohere_asr_v2 => {
             p.n_mels = self.config.cohere.n_mels;
+            p.pad_mode = .zero;
         },
         .qwen3_asr => {
             p.n_mels = 128;
             p.drop_last_frame = true;
+            p.pad_mode = .reflect_both;
         },
         .unknown => {},
     }
@@ -329,8 +332,11 @@ fn decodeParamsFor(self: *Engine) common.DecodeParams {
     return .{
         .max_new_tokens = max_new,
         .eos_ids = self.config.eos_ids,
+        .suppress_ids = self.config.suppress_ids,
+        .begin_suppress_ids = self.config.begin_suppress_ids,
         .repetition_penalty = self.options.repetition_penalty,
         .threads = self.options.threads,
+        .debug_dump = self.options.debug_dump,
     };
 }
 
@@ -512,6 +518,7 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
     errdefer out_ids.deinit(alloc);
     var step: u32 = 0;
     while (step < params.max_new_tokens) : (step += 1) {
+        common.applySuppress(logits, params, step == 0);
         common.applyNoRepeatNgram(logits, history.items, params.no_repeat_ngram);
         const next = common.argmaxPenalty(logits, history.items, params.repetition_penalty);
         if (common.isEos(params.eos_ids, next)) break;
