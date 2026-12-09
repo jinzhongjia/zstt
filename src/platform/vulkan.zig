@@ -1,0 +1,818 @@
+//! Optional Vulkan compute SGEMM offload (dynamic loader, no link-time dependency).
+//! If libvulkan or a compute GPU is unavailable, every entry point reports
+//! unavailable and callers fall back to the CPU kernels. Buffers are
+//! host-visible/coherent; a small per-size cache reuses allocations.
+//! Shader: src/platform/gemm.comp -> gemm.spv (regenerate with
+//! `glslangValidator -V src/platform/gemm.comp -o src/platform/gemm.spv`).
+const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
+
+pub const supported: bool = build_options.enable_vulkan and blk: {
+    break :blk switch (builtin.os.tag) {
+        .linux, .macos, .windows => true,
+        else => false,
+    };
+};
+
+const VkResult = i32;
+const VkInstance = *allowzero opaque {};
+const VkPhysicalDevice = *allowzero opaque {};
+const VkDevice = *allowzero opaque {};
+const VkQueue = *allowzero opaque {};
+const VkBuffer = *allowzero opaque {};
+const VkDeviceMemory = *allowzero opaque {};
+const VkShaderModule = *allowzero opaque {};
+const VkPipeline = *allowzero opaque {};
+const VkPipelineLayout = *allowzero opaque {};
+const VkDescriptorSetLayout = *allowzero opaque {};
+const VkDescriptorSet = *allowzero opaque {};
+const VkDescriptorPool = *allowzero opaque {};
+const VkCommandPool = *allowzero opaque {};
+const VkCommandBuffer = *allowzero opaque {};
+
+const ST_APPLICATION_INFO: u32 = 0;
+const ST_INSTANCE_CREATE_INFO: u32 = 1;
+const ST_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
+const ST_DEVICE_CREATE_INFO: u32 = 3;
+const ST_SUBMIT_INFO: u32 = 4;
+const ST_MEMORY_ALLOCATE_INFO: u32 = 5;
+const ST_BUFFER_CREATE_INFO: u32 = 12;
+const ST_SHADER_MODULE_CREATE_INFO: u32 = 16;
+const ST_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
+const ST_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
+const ST_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
+const ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
+const ST_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
+const ST_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
+const ST_WRITE_DESCRIPTOR_SET: u32 = 35;
+const ST_COMMAND_POOL_CREATE_INFO: u32 = 39;
+const ST_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
+const ST_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
+const ST_BUFFER_MEMORY_BARRIER: u32 = 44;
+
+const VkApplicationInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    p_application_name: [*:0]const u8,
+    application_version: u32,
+    p_engine_name: [*:0]const u8,
+    engine_version: u32,
+    api_version: u32,
+};
+const VkInstanceCreateInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    flags: u32,
+    p_application_info: *const VkApplicationInfo,
+    enabled_layer_count: u32,
+    pp_enabled_layer_names: [*]const [*:0]const u8,
+    enabled_extension_count: u32,
+    pp_enabled_extensions: [*]const [*:0]const u8,
+};
+const VkDeviceQueueCreateInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    flags: u32,
+    queue_family_index: u32,
+    queue_count: u32,
+    p_queue_priorities: *const f32,
+};
+const VkDeviceCreateInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    flags: u32,
+    queue_create_info_count: u32,
+    p_queue_create_infos: *const VkDeviceQueueCreateInfo,
+    enabled_layer_count: u32,
+    pp_enabled_layer_names: [*]const [*:0]const u8,
+    enabled_extension_count: u32,
+    pp_enabled_extensions: [*]const [*:0]const u8,
+    p_enabled_features: ?*anyopaque,
+};
+const VkBufferCreateInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    flags: u32,
+    size: u64,
+    usage: u32,
+    sharing_mode: u32,
+    queue_family_index_count: u32,
+    p_queue_family_indices: [*]const u32,
+};
+const VkMemoryRequirements = extern struct {
+    size: u64,
+    alignment: u64,
+    memory_type_bits: u32,
+};
+const VkMemoryAllocateInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    allocation_size: u64,
+    memory_type_index: u32,
+};
+const VkShaderModuleCreateInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    flags: u32,
+    code_size: usize,
+    p_code: [*]const u32,
+};
+const VkDescriptorSetLayoutBinding = extern struct {
+    binding: u32,
+    descriptor_type: u32,
+    descriptor_count: u32,
+    stage_flags: u32,
+    p_immutable_samplers: ?*anyopaque,
+};
+const VkDescriptorSetLayoutCreateInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    flags: u32,
+    binding_count: u32,
+    p_bindings: *const VkDescriptorSetLayoutBinding,
+};
+const VkPushConstantRange = extern struct {
+    stage_flags: u32,
+    offset: u32,
+    size: u32,
+};
+const VkPipelineLayoutCreateInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    flags: u32,
+    set_layout_count: u32,
+    p_set_layouts: [*]const VkDescriptorSetLayout,
+    push_constant_range_count: u32,
+    p_push_constant_ranges: *const VkPushConstantRange,
+};
+const VkPipelineShaderStageCreateInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    flags: u32,
+    stage: u32,
+    module: VkShaderModule,
+    p_name: [*:0]const u8,
+    p_specialization_info: ?*anyopaque,
+};
+const VkComputePipelineCreateInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    flags: u32,
+    stage: VkPipelineShaderStageCreateInfo,
+    layout: VkPipelineLayout,
+    base_pipeline_handle: VkPipeline,
+    base_pipeline_index: i32,
+};
+const VkDescriptorPoolSize = extern struct {
+    ty: u32,
+    descriptor_count: u32,
+};
+const VkDescriptorPoolCreateInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    flags: u32,
+    max_sets: u32,
+    pool_size_count: u32,
+    p_pool_sizes: *const VkDescriptorPoolSize,
+};
+const VkDescriptorSetAllocateInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    descriptor_pool: VkDescriptorPool,
+    set_layout_count: u32,
+    p_set_layouts: *const VkDescriptorSetLayout,
+};
+const VkDescriptorBufferInfo = extern struct {
+    buffer: VkBuffer,
+    offset: u64,
+    range: u64,
+};
+const VkWriteDescriptorSet = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    dst_set: VkDescriptorSet,
+    dst_binding: u32,
+    dst_array_element: u32,
+    descriptor_count: u32,
+    descriptor_type: u32,
+    p_image_info: ?*anyopaque,
+    p_buffer_info: *const VkDescriptorBufferInfo,
+    p_texel_buffer_view: ?*anyopaque,
+};
+const VkCommandPoolCreateInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    flags: u32,
+    queue_family_index: u32,
+};
+const VkCommandBufferAllocateInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    command_pool: VkCommandPool,
+    level: u32,
+    command_buffer_count: u32,
+};
+const VkBufferMemoryBarrier = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    src_access_mask: u32,
+    dst_access_mask: u32,
+    src_queue_family_index: u32,
+    dst_queue_family_index: u32,
+    buffer: VkBuffer,
+    offset: u64,
+    size: u64,
+};
+const VkCommandBufferBeginInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    flags: u32,
+    p_inheritance_info: ?*anyopaque,
+};
+const VkSubmitInfo = extern struct {
+    s_type: u32,
+    p_next: ?*anyopaque,
+    wait_semaphore_count: u32,
+    p_wait_semaphores: [*]const VkQueue,
+    p_wait_dst_stage_mask: [*]const u32,
+    command_buffer_count: u32,
+    p_command_buffers: *const VkCommandBuffer,
+    signal_semaphore_count: u32,
+    p_signal_semaphores: [*]const VkQueue,
+};
+
+const VK_SUCCESS: VkResult = 0;
+const QUEUE_COMPUTE: u32 = 0x2;
+const BUFFER_USAGE_TRANSFER_SRC: u32 = 0x1;
+const BUFFER_USAGE_TRANSFER_DST: u32 = 0x2;
+const BUFFER_USAGE_STORAGE: u32 = 0x20;
+const MEMORY_HOST_VISIBLE: u32 = 0x2;
+const MEMORY_HOST_COHERENT: u32 = 0x4;
+const STAGE_COMPUTE: u32 = 0x20;
+const STAGE_HOST: u32 = 0x2000;
+const STAGE_COMPUTE_SHADER: u32 = 0x800;
+const ACCESS_SHADER_READ: u32 = 0x20;
+const ACCESS_SHADER_WRITE: u32 = 0x40;
+const ACCESS_HOST_READ: u32 = 0x2000;
+const ACCESS_HOST_WRITE: u32 = 0x4000;
+const DESC_STORAGE_BUFFER: u32 = 7;
+const WHOLE_SIZE: u64 = 0xFFFFFFFFFFFFFFFF;
+
+const FnCreateBuffer = *const fn (VkDevice, *const VkBufferCreateInfo, ?*anyopaque, *VkBuffer) callconv(.c) VkResult;
+const FnGetBufferReq = *const fn (VkDevice, VkBuffer, *VkMemoryRequirements) callconv(.c) void;
+const FnAllocateMemory = *const fn (VkDevice, *const VkMemoryAllocateInfo, ?*anyopaque, *VkDeviceMemory) callconv(.c) VkResult;
+const FnBindBuffer = *const fn (VkDevice, VkBuffer, VkDeviceMemory, u64) callconv(.c) VkResult;
+const FnMapMemory = *const fn (VkDevice, VkDeviceMemory, u64, u64, u32, *?*anyopaque) callconv(.c) VkResult;
+const FnUnmapMemory = *const fn (VkDevice, VkDeviceMemory) callconv(.c) void;
+const FnCreateShader = *const fn (VkDevice, *const VkShaderModuleCreateInfo, ?*anyopaque, *VkShaderModule) callconv(.c) VkResult;
+const FnCreateDSL = *const fn (VkDevice, *const VkDescriptorSetLayoutCreateInfo, ?*anyopaque, *VkDescriptorSetLayout) callconv(.c) VkResult;
+const FnCreatePipelineLayout = *const fn (VkDevice, *const VkPipelineLayoutCreateInfo, ?*anyopaque, *VkPipelineLayout) callconv(.c) VkResult;
+const FnCreateComputePipelines = *const fn (VkDevice, VkPipeline, u32, *const VkComputePipelineCreateInfo, ?*anyopaque, [*]VkPipeline) callconv(.c) VkResult;
+const FnCreateDescriptorPool = *const fn (VkDevice, *const VkDescriptorPoolCreateInfo, ?*anyopaque, *VkDescriptorPool) callconv(.c) VkResult;
+const FnAllocateDS = *const fn (VkDevice, *const VkDescriptorSetAllocateInfo, [*]VkDescriptorSet) callconv(.c) VkResult;
+const FnUpdateDS = *const fn (VkDevice, u32, [*]const VkWriteDescriptorSet, u32, [*]const VkWriteDescriptorSet) callconv(.c) void;
+const FnCreateCommandPool = *const fn (VkDevice, *const VkCommandPoolCreateInfo, ?*anyopaque, *VkCommandPool) callconv(.c) VkResult;
+const FnAllocateCB = *const fn (VkDevice, *const VkCommandBufferAllocateInfo, [*]VkCommandBuffer) callconv(.c) VkResult;
+const FnBeginCB = *const fn (VkCommandBuffer, *const VkCommandBufferBeginInfo) callconv(.c) VkResult;
+const FnEndCB = *const fn (VkCommandBuffer) callconv(.c) VkResult;
+const FnCmdBindPipeline = *const fn (VkCommandBuffer, u32, VkPipeline) callconv(.c) void;
+const FnCmdBindDS = *const fn (VkCommandBuffer, u32, VkPipelineLayout, u32, u32, [*]const VkDescriptorSet, u32, [*]const u32) callconv(.c) void;
+const FnCmdPush = *const fn (VkCommandBuffer, VkPipelineLayout, u32, u32, u32, *const anyopaque) callconv(.c) void;
+const FnCmdDispatch = *const fn (VkCommandBuffer, u32, u32, u32) callconv(.c) void;
+const FnCmdBarrier = *const fn (VkCommandBuffer, u32, u32, u32, u32, *const anyopaque, u32, *const anyopaque, u32, *const anyopaque) callconv(.c) void;
+const FnQueueSubmit = *const fn (VkQueue, u32, *const VkSubmitInfo, VkQueue) callconv(.c) VkResult;
+const FnQueueWaitIdle = *const fn (VkQueue) callconv(.c) VkResult;
+
+const Fns = struct {
+    create_buffer: FnCreateBuffer,
+    get_req: FnGetBufferReq,
+    alloc_mem: FnAllocateMemory,
+    bind_buffer: FnBindBuffer,
+    map_memory: FnMapMemory,
+    unmap_memory: FnUnmapMemory,
+    create_shader: FnCreateShader,
+    create_dsl: FnCreateDSL,
+    create_layout: FnCreatePipelineLayout,
+    create_pipelines: FnCreateComputePipelines,
+    create_pool: FnCreateDescriptorPool,
+    alloc_ds: FnAllocateDS,
+    update_ds: FnUpdateDS,
+    create_cpool: FnCreateCommandPool,
+    alloc_cb: FnAllocateCB,
+    begin_cb: FnBeginCB,
+    end_cb: FnEndCB,
+    cmd_bind_pipeline: FnCmdBindPipeline,
+    cmd_bind_ds: FnCmdBindDS,
+    cmd_push: FnCmdPush,
+    cmd_dispatch: FnCmdDispatch,
+    cmd_barrier: FnCmdBarrier,
+    queue_submit: FnQueueSubmit,
+    queue_wait: FnQueueWaitIdle,
+};
+
+const BuiltBuf = struct {
+    buffer: VkBuffer,
+    memory: VkDeviceMemory,
+    mapped: [*]u8,
+    size: usize,
+};
+
+/// Minimal runtime loader (std.DynLib is unavailable on windows-gnu targets).
+const Loader = struct {
+    inner: Inner,
+    const Inner = if (builtin.os.tag == .windows) *anyopaque else std.DynLib;
+    fn open(names: []const []const u8) ?Loader {
+        if (comptime builtin.os.tag == .windows) {
+            for (names) |n| {
+                var wide: [128:0]u16 = undefined;
+                if (n.len >= 127) continue;
+                for (n, 0..) |c, i| wide[i] = c;
+                wide[n.len] = 0;
+                if (LoadLibraryW(&wide)) |h| return .{ .inner = h };
+            }
+            return null;
+        } else if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+            for (names) |n| {
+                const dyn = std.DynLib.open(n) catch continue;
+                return .{ .inner = dyn };
+            }
+            return null;
+        }
+        return null;
+    }
+    fn sym(self: *Loader, name: [*:0]const u8) ?*const anyopaque {
+        if (comptime builtin.os.tag == .windows) {
+            return GetProcAddress(self.inner, name);
+        } else if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+            return self.inner.lookup(*const anyopaque, std.mem.span(name));
+        }
+        return null;
+    }
+};
+
+extern "kernel32" fn LoadLibraryW(lp_lib_file_name: [*:0]const u16) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GetProcAddress(h_module: *anyopaque, lp_proc_name: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+
+const Gpu = struct {
+    lib: Loader,
+    instance: VkInstance,
+    device: VkDevice,
+    queue: VkQueue,
+    fns: Fns,
+    mem_props: [4096]u8,
+    pipeline: VkPipeline,
+    layout: VkPipelineLayout,
+    dsl: VkDescriptorSetLayout,
+    dpool: VkDescriptorPool,
+    cmdbuf: VkCommandBuffer,
+    cache_a: std.AutoHashMap(usize, BuiltBuf),
+    cache_b: std.AutoHashMap(usize, BuiltBuf),
+    cache_c: std.AutoHashMap(usize, BuiltBuf),
+    dset: VkDescriptorSet,
+    bt_scratch: []f32 = &.{},
+};
+
+var gpu_state: enum { unknown, ready, unavailable } = .unknown;
+var gpu: ?Gpu = null;
+var gpu_lock = std.atomic.Value(bool).init(false);
+var gpu_enabled: bool = true;
+
+pub fn setEnabled(on: bool) void {
+    gpu_enabled = on;
+}
+
+fn lockGpu() void {
+    while (gpu_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+}
+fn unlockGpu() void {
+    gpu_lock.store(false, .release);
+}
+
+fn devFn(comptime T: type, get_proc: *const fn (VkDevice, [*:0]const u8) callconv(.c) ?*const anyopaque, get_inst_proc: *const fn (VkInstance, [*:0]const u8) callconv(.c) ?*const anyopaque, inst: VkInstance, dev: VkDevice, name: [*:0]const u8) ?T {
+    if (get_proc(dev, name)) |p| return @ptrCast(@alignCast(p));
+    if (get_inst_proc(inst, name)) |p| return @ptrCast(@alignCast(p));
+    return null;
+}
+
+fn findMemoryType(mem_props: []const u8, type_bits: u32, want: u32) ?u32 {
+    const type_count = std.mem.readInt(u32, mem_props[0..4], .little);
+    var i: u32 = 0;
+    while (i < type_count and i < 32) : (i += 1) {
+        if (type_bits & (@as(u32, 1) << @intCast(i)) == 0) continue;
+        const flags = std.mem.readInt(u32, mem_props[4 + i * 8 ..][0..4], .little);
+        if (flags & want == want) return i;
+    }
+    return null;
+}
+
+fn initGpu(alloc: std.mem.Allocator) ?Gpu {
+    if (!supported or !gpu_enabled) return null;
+    const names = [_][]const u8{ "libvulkan.so.1", "libvulkan.dylib", "/opt/homebrew/lib/libvulkan.dylib", "/usr/local/lib/libvulkan.dylib", "vulkan-1.dll" };
+    var l = Loader.open(&names) orelse return null;
+    const sym = struct {
+        fn f(comptime T: type, loader: *Loader, name: [*:0]const u8) ?T {
+            const p = loader.sym(name) orelse return null;
+            return @ptrCast(@alignCast(p));
+        }
+    }.f;
+    const FnCreateInstance = *const fn (*const VkInstanceCreateInfo, ?*anyopaque, *VkInstance) callconv(.c) VkResult;
+    const FnEnumerate = *const fn (VkInstance, *u32, ?[*]VkPhysicalDevice) callconv(.c) VkResult;
+    const FnGetProps = *const fn (VkPhysicalDevice, [*]u8) callconv(.c) void;
+    const FnGetQueueFamilies = *const fn (VkPhysicalDevice, *u32, ?[*]u8) callconv(.c) void;
+    const FnCreateDevice = *const fn (VkPhysicalDevice, *const VkDeviceCreateInfo, ?*anyopaque, *VkDevice) callconv(.c) VkResult;
+    const FnGetDeviceQueue = *const fn (VkDevice, u32, u32, *VkQueue) callconv(.c) void;
+    const create_instance = sym(FnCreateInstance, &l, "vkCreateInstance") orelse return null;
+    const enumerate = sym(FnEnumerate, &l, "vkEnumeratePhysicalDevices") orelse return null;
+    const get_props = sym(FnGetProps, &l, "vkGetPhysicalDeviceProperties") orelse return null;
+    const get_mem_props = sym(FnGetProps, &l, "vkGetPhysicalDeviceMemoryProperties") orelse return null;
+    const get_qfams = sym(FnGetQueueFamilies, &l, "vkGetPhysicalDeviceQueueFamilyProperties") orelse return null;
+    const create_device = sym(FnCreateDevice, &l, "vkCreateDevice") orelse return null;
+    const get_queue = sym(FnGetDeviceQueue, &l, "vkGetDeviceQueue") orelse return null;
+    const get_dev_proc = sym(*const fn (VkDevice, [*:0]const u8) callconv(.c) ?*const anyopaque, &l, "vkGetDeviceProcAddr") orelse return null;
+    const get_inst_proc = sym(*const fn (VkInstance, [*:0]const u8) callconv(.c) ?*const anyopaque, &l, "vkGetInstanceProcAddr") orelse return null;
+
+    const app_info = VkApplicationInfo{
+        .s_type = ST_APPLICATION_INFO,
+        .p_next = null,
+        .p_application_name = "zstt",
+        .application_version = 0,
+        .p_engine_name = "zstt",
+        .engine_version = 0,
+        .api_version = (1 << 22),
+    };
+    const portability_ext: [*:0]const u8 = "VK_KHR_portability_enumeration";
+    const exts = [_][*:0]const u8{portability_ext};
+    var ici = VkInstanceCreateInfo{
+        .s_type = ST_INSTANCE_CREATE_INFO,
+        .p_next = null,
+        .flags = 0x1,
+        .p_application_info = &app_info,
+        .enabled_layer_count = 0,
+        .pp_enabled_layer_names = undefined,
+        .enabled_extension_count = 1,
+        .pp_enabled_extensions = &exts,
+    };
+    var inst: VkInstance = undefined;
+    if (create_instance(&ici, null, &inst) != VK_SUCCESS) {
+        ici.flags = 0;
+        ici.enabled_extension_count = 0;
+        ici.pp_enabled_extensions = undefined;
+        if (create_instance(&ici, null, &inst) != VK_SUCCESS) return null;
+    }
+    var dev_count: u32 = 0;
+    if (enumerate(inst, &dev_count, null) != VK_SUCCESS or dev_count == 0) return null;
+    const devs = alloc.alloc(VkPhysicalDevice, dev_count) catch return null;
+    defer alloc.free(devs);
+    if (enumerate(inst, &dev_count, @ptrCast(devs.ptr)) != VK_SUCCESS) return null;
+
+    var best_dev: ?VkPhysicalDevice = null;
+    var best_score: i32 = -1;
+    var best_family: u32 = 0;
+    for (devs) |dev| {
+        if (@intFromPtr(dev) == 0) continue;
+        var props: [4096]u8 = undefined;
+        get_props(dev, &props);
+        const dev_type = std.mem.readInt(u32, props[16..][0..4], .little);
+        var qcount: u32 = 0;
+        get_qfams(dev, &qcount, null);
+        if (qcount == 0) continue;
+        const qprops = alloc.alloc(u8, qcount * 24) catch continue;
+        defer alloc.free(qprops);
+        get_qfams(dev, &qcount, qprops.ptr);
+        var fam: u32 = 0;
+        var found = false;
+        while (fam < qcount) : (fam += 1) {
+            const flags = std.mem.readInt(u32, qprops[fam * 24 ..][0..4], .little);
+            if (flags & QUEUE_COMPUTE != 0) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) continue;
+        const score: i32 = switch (dev_type) {
+            2 => 3,
+            1 => 2,
+            3 => 1,
+            else => 0,
+        };
+        if (score > best_score) {
+            best_score = score;
+            best_dev = dev;
+            best_family = fam;
+        }
+    }
+    const phys = best_dev orelse return null;
+    const prio: f32 = 1.0;
+    const qci = VkDeviceQueueCreateInfo{
+        .s_type = ST_DEVICE_QUEUE_CREATE_INFO,
+        .p_next = null,
+        .flags = 0,
+        .queue_family_index = best_family,
+        .queue_count = 1,
+        .p_queue_priorities = &prio,
+    };
+    const dci = VkDeviceCreateInfo{
+        .s_type = ST_DEVICE_CREATE_INFO,
+        .p_next = null,
+        .flags = 0,
+        .queue_create_info_count = 1,
+        .p_queue_create_infos = &qci,
+        .enabled_layer_count = 0,
+        .pp_enabled_layer_names = undefined,
+        .enabled_extension_count = 0,
+        .pp_enabled_extensions = undefined,
+        .p_enabled_features = null,
+    };
+    var device: VkDevice = undefined;
+    if (create_device(phys, &dci, null, &device) != VK_SUCCESS) return null;
+    var queue: VkQueue = undefined;
+    get_queue(device, best_family, 0, &queue);
+
+    const fns = Fns{
+        .create_buffer = devFn(FnCreateBuffer, get_dev_proc, get_inst_proc, inst, device, "vkCreateBuffer") orelse return null,
+        .get_req = devFn(FnGetBufferReq, get_dev_proc, get_inst_proc, inst, device, "vkGetBufferMemoryRequirements") orelse return null,
+        .alloc_mem = devFn(FnAllocateMemory, get_dev_proc, get_inst_proc, inst, device, "vkAllocateMemory") orelse return null,
+        .bind_buffer = devFn(FnBindBuffer, get_dev_proc, get_inst_proc, inst, device, "vkBindBufferMemory") orelse return null,
+        .map_memory = devFn(FnMapMemory, get_dev_proc, get_inst_proc, inst, device, "vkMapMemory") orelse return null,
+        .unmap_memory = devFn(FnUnmapMemory, get_dev_proc, get_inst_proc, inst, device, "vkUnmapMemory") orelse return null,
+        .create_shader = devFn(FnCreateShader, get_dev_proc, get_inst_proc, inst, device, "vkCreateShaderModule") orelse return null,
+        .create_dsl = devFn(FnCreateDSL, get_dev_proc, get_inst_proc, inst, device, "vkCreateDescriptorSetLayout") orelse return null,
+        .create_layout = devFn(FnCreatePipelineLayout, get_dev_proc, get_inst_proc, inst, device, "vkCreatePipelineLayout") orelse return null,
+        .create_pipelines = devFn(FnCreateComputePipelines, get_dev_proc, get_inst_proc, inst, device, "vkCreateComputePipelines") orelse return null,
+        .create_pool = devFn(FnCreateDescriptorPool, get_dev_proc, get_inst_proc, inst, device, "vkCreateDescriptorPool") orelse return null,
+        .alloc_ds = devFn(FnAllocateDS, get_dev_proc, get_inst_proc, inst, device, "vkAllocateDescriptorSets") orelse return null,
+        .update_ds = devFn(FnUpdateDS, get_dev_proc, get_inst_proc, inst, device, "vkUpdateDescriptorSets") orelse return null,
+        .create_cpool = devFn(FnCreateCommandPool, get_dev_proc, get_inst_proc, inst, device, "vkCreateCommandPool") orelse return null,
+        .alloc_cb = devFn(FnAllocateCB, get_dev_proc, get_inst_proc, inst, device, "vkAllocateCommandBuffers") orelse return null,
+        .begin_cb = devFn(FnBeginCB, get_dev_proc, get_inst_proc, inst, device, "vkBeginCommandBuffer") orelse return null,
+        .end_cb = devFn(FnEndCB, get_dev_proc, get_inst_proc, inst, device, "vkEndCommandBuffer") orelse return null,
+        .cmd_bind_pipeline = devFn(FnCmdBindPipeline, get_dev_proc, get_inst_proc, inst, device, "vkCmdBindPipeline") orelse return null,
+        .cmd_bind_ds = devFn(FnCmdBindDS, get_dev_proc, get_inst_proc, inst, device, "vkCmdBindDescriptorSets") orelse return null,
+        .cmd_push = devFn(FnCmdPush, get_dev_proc, get_inst_proc, inst, device, "vkCmdPushConstants") orelse return null,
+        .cmd_dispatch = devFn(FnCmdDispatch, get_dev_proc, get_inst_proc, inst, device, "vkCmdDispatch") orelse return null,
+        .cmd_barrier = devFn(FnCmdBarrier, get_dev_proc, get_inst_proc, inst, device, "vkCmdPipelineBarrier") orelse return null,
+        .queue_submit = devFn(FnQueueSubmit, get_dev_proc, get_inst_proc, inst, device, "vkQueueSubmit") orelse return null,
+        .queue_wait = devFn(FnQueueWaitIdle, get_dev_proc, get_inst_proc, inst, device, "vkQueueWaitIdle") orelse return null,
+    };
+
+    var mem_props: [4096]u8 = undefined;
+    get_mem_props(phys, &mem_props);
+
+    const spv = @embedFile("gemm.spv");
+    const smci = VkShaderModuleCreateInfo{
+        .s_type = ST_SHADER_MODULE_CREATE_INFO,
+        .p_next = null,
+        .flags = 0,
+        .code_size = spv.len,
+        .p_code = @ptrCast(@alignCast(spv.ptr)),
+    };
+    var shader: VkShaderModule = undefined;
+    if (fns.create_shader(device, &smci, null, &shader) != VK_SUCCESS) return null;
+    const bindings = [_]VkDescriptorSetLayoutBinding{
+        .{ .binding = 0, .descriptor_type = DESC_STORAGE_BUFFER, .descriptor_count = 1, .stage_flags = STAGE_COMPUTE, .p_immutable_samplers = null },
+        .{ .binding = 1, .descriptor_type = DESC_STORAGE_BUFFER, .descriptor_count = 1, .stage_flags = STAGE_COMPUTE, .p_immutable_samplers = null },
+        .{ .binding = 2, .descriptor_type = DESC_STORAGE_BUFFER, .descriptor_count = 1, .stage_flags = STAGE_COMPUTE, .p_immutable_samplers = null },
+    };
+    const dslci = VkDescriptorSetLayoutCreateInfo{
+        .s_type = ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .p_next = null,
+        .flags = 0,
+        .binding_count = 3,
+        .p_bindings = &bindings[0],
+    };
+    var dsl: VkDescriptorSetLayout = undefined;
+    if (fns.create_dsl(device, &dslci, null, &dsl) != VK_SUCCESS) return null;
+    const pcr = VkPushConstantRange{ .stage_flags = STAGE_COMPUTE, .offset = 0, .size = 12 };
+    const plci = VkPipelineLayoutCreateInfo{
+        .s_type = ST_PIPELINE_LAYOUT_CREATE_INFO,
+        .p_next = null,
+        .flags = 0,
+        .set_layout_count = 1,
+        .p_set_layouts = @ptrCast(&dsl),
+        .push_constant_range_count = 1,
+        .p_push_constant_ranges = &pcr,
+    };
+    var layout: VkPipelineLayout = undefined;
+    if (fns.create_layout(device, &plci, null, &layout) != VK_SUCCESS) return null;
+    const stage_info = VkPipelineShaderStageCreateInfo{
+        .s_type = ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .p_next = null,
+        .flags = 0,
+        .stage = STAGE_COMPUTE,
+        .module = shader,
+        .p_name = "main",
+        .p_specialization_info = null,
+    };
+    const pci = VkComputePipelineCreateInfo{
+        .s_type = ST_COMPUTE_PIPELINE_CREATE_INFO,
+        .p_next = null,
+        .flags = 0,
+        .stage = stage_info,
+        .layout = layout,
+        .base_pipeline_handle = @ptrFromInt(0),
+        .base_pipeline_index = -1,
+    };
+    var pipeline: VkPipeline = undefined;
+    if (fns.create_pipelines(device, @ptrFromInt(0), 1, &pci, null, @ptrCast(&pipeline)) != VK_SUCCESS) return null;
+
+    const pool_size = VkDescriptorPoolSize{ .ty = DESC_STORAGE_BUFFER, .descriptor_count = 64 };
+    const dpci = VkDescriptorPoolCreateInfo{
+        .s_type = ST_DESCRIPTOR_POOL_CREATE_INFO,
+        .p_next = null,
+        .flags = 0,
+        .max_sets = 32,
+        .pool_size_count = 1,
+        .p_pool_sizes = &pool_size,
+    };
+    var dpool: VkDescriptorPool = undefined;
+    if (fns.create_pool(device, &dpci, null, &dpool) != VK_SUCCESS) return null;
+    const cpci = VkCommandPoolCreateInfo{
+        .s_type = ST_COMMAND_POOL_CREATE_INFO,
+        .p_next = null,
+        .flags = 0,
+        .queue_family_index = best_family,
+    };
+    var cpool: VkCommandPool = undefined;
+    if (fns.create_cpool(device, &cpci, null, &cpool) != VK_SUCCESS) return null;
+    const dsai0 = VkDescriptorSetAllocateInfo{
+        .s_type = ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .p_next = null,
+        .descriptor_pool = dpool,
+        .set_layout_count = 1,
+        .p_set_layouts = &dsl,
+    };
+    var dset0: VkDescriptorSet = undefined;
+    if (fns.alloc_ds(device, &dsai0, @ptrCast(&dset0)) != VK_SUCCESS) return null;
+    const cbai = VkCommandBufferAllocateInfo{
+        .s_type = ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        .p_next = null,
+        .command_pool = cpool,
+        .level = 0,
+        .command_buffer_count = 1,
+    };
+    var cmdbuf: VkCommandBuffer = undefined;
+    if (fns.alloc_cb(device, &cbai, @ptrCast(&cmdbuf)) != VK_SUCCESS) return null;
+
+    return .{
+        .lib = l,
+        .instance = inst,
+        .device = device,
+        .queue = queue,
+        .fns = fns,
+        .mem_props = mem_props,
+        .pipeline = pipeline,
+        .layout = layout,
+        .dsl = dsl,
+        .dpool = dpool,
+        .cmdbuf = cmdbuf,
+        .cache_a = std.AutoHashMap(usize, BuiltBuf).init(alloc),
+        .cache_b = std.AutoHashMap(usize, BuiltBuf).init(alloc),
+        .cache_c = std.AutoHashMap(usize, BuiltBuf).init(alloc),
+        .dset = dset0,
+    };
+}
+
+fn getGpu(alloc: std.mem.Allocator) ?*Gpu {
+    if (!supported or !gpu_enabled) return null;
+    if (gpu_state == .ready) return &gpu.?;
+    if (gpu_state == .unavailable) return null;
+    lockGpu();
+    defer unlockGpu();
+    if (gpu_state == .ready) return &gpu.?;
+    if (gpu_state == .unavailable) return null;
+    gpu = initGpu(alloc);
+    gpu_state = if (gpu != null) .ready else .unavailable;
+    return if (gpu) |*g| g else null;
+}
+
+fn getBuffer(g: *Gpu, cache: *std.AutoHashMap(usize, BuiltBuf), size: usize) ?BuiltBuf {
+    if (size == 0) return null;
+    if (cache.get(size)) |b| return b;
+    const bci = VkBufferCreateInfo{
+        .s_type = ST_BUFFER_CREATE_INFO,
+        .p_next = null,
+        .flags = 0,
+        .size = size,
+        .usage = BUFFER_USAGE_TRANSFER_SRC | BUFFER_USAGE_TRANSFER_DST | BUFFER_USAGE_STORAGE,
+        .sharing_mode = 0,
+        .queue_family_index_count = 0,
+        .p_queue_family_indices = undefined,
+    };
+    var buf: VkBuffer = undefined;
+    if (g.fns.create_buffer(g.device, &bci, null, &buf) != VK_SUCCESS) return null;
+    var reqm: VkMemoryRequirements = undefined;
+    g.fns.get_req(g.device, buf, &reqm);
+    const mt = findMemoryType(&g.mem_props, reqm.memory_type_bits, MEMORY_HOST_VISIBLE | MEMORY_HOST_COHERENT) orelse return null;
+    const mai = VkMemoryAllocateInfo{
+        .s_type = ST_MEMORY_ALLOCATE_INFO,
+        .p_next = null,
+        .allocation_size = reqm.size,
+        .memory_type_index = mt,
+    };
+    var mem: VkDeviceMemory = undefined;
+    if (g.fns.alloc_mem(g.device, &mai, null, &mem) != VK_SUCCESS) return null;
+    if (g.fns.bind_buffer(g.device, buf, mem, 0) != VK_SUCCESS) return null;
+    var mapped_ptr: ?*anyopaque = null;
+    if (g.fns.map_memory(g.device, mem, 0, WHOLE_SIZE, 0, &mapped_ptr) != VK_SUCCESS) return null;
+    const built = BuiltBuf{ .buffer = buf, .memory = mem, .mapped = @ptrCast(mapped_ptr.?), .size = size };
+    cache.put(size, built) catch {};
+    return built;
+}
+
+/// SGEMM: C[M×N] = A[M×K] · B^T, B is [N][K] row-major (transposed internally into [K][N]).
+/// Returns false if GPU unavailable/failed (caller falls back to CPU).
+pub fn gemm(alloc: std.mem.Allocator, a: []const align(1) f32, b: []const align(1) f32, c: []align(1) f32, m: usize, k: usize, n: usize) bool {
+    if (!supported) return false;
+    const g = getGpu(alloc) orelse return false;
+    lockGpu();
+    defer unlockGpu();
+    if (g.bt_scratch.len < k * n) {
+        const grown = alloc.alloc(f32, k * n) catch return false;
+        if (g.bt_scratch.len > 0) alloc.free(g.bt_scratch);
+        g.bt_scratch = grown;
+    }
+    const bt = g.bt_scratch[0..k * n];
+    for (0..n) |j| {
+        for (0..k) |kk| bt[kk * n + j] = b[j * k + kk];
+    }
+    const ba = getBuffer(g, &g.cache_a, a.len * 4) orelse return false;
+    const bb = getBuffer(g, &g.cache_b, bt.len * 4) orelse return false;
+    const bc = getBuffer(g, &g.cache_c, c.len * 4) orelse return false;
+    @memcpy(ba.mapped[0..a.len * 4], std.mem.sliceAsBytes(a));
+    @memcpy(bb.mapped[0..bt.len * 4], std.mem.sliceAsBytes(bt));
+    const dset = g.dset;
+    const infos = [_]VkDescriptorBufferInfo{
+        .{ .buffer = ba.buffer, .offset = 0, .range = WHOLE_SIZE },
+        .{ .buffer = bb.buffer, .offset = 0, .range = WHOLE_SIZE },
+        .{ .buffer = bc.buffer, .offset = 0, .range = WHOLE_SIZE },
+    };
+    var writes: [3]VkWriteDescriptorSet = undefined;
+    for (0..3) |i| {
+        writes[i] = .{
+            .s_type = ST_WRITE_DESCRIPTOR_SET,
+            .p_next = null,
+            .dst_set = dset,
+            .dst_binding = @intCast(i),
+            .dst_array_element = 0,
+            .descriptor_count = 1,
+            .descriptor_type = DESC_STORAGE_BUFFER,
+            .p_image_info = null,
+            .p_buffer_info = &infos[i],
+            .p_texel_buffer_view = null,
+        };
+    }
+    g.fns.update_ds(g.device, 3, &writes, 0, undefined);
+    const begin_info = VkCommandBufferBeginInfo{ .s_type = ST_COMMAND_BUFFER_BEGIN_INFO, .p_next = null, .flags = 0x1, .p_inheritance_info = null };
+    if (g.fns.begin_cb(g.cmdbuf, &begin_info) != VK_SUCCESS) return false;
+    const barriers = [_]VkBufferMemoryBarrier{
+        .{ .s_type = ST_BUFFER_MEMORY_BARRIER, .p_next = null, .src_access_mask = ACCESS_HOST_WRITE, .dst_access_mask = ACCESS_SHADER_READ, .src_queue_family_index = 0xFFFFFFFF, .dst_queue_family_index = 0xFFFFFFFF, .buffer = ba.buffer, .offset = 0, .size = WHOLE_SIZE },
+        .{ .s_type = ST_BUFFER_MEMORY_BARRIER, .p_next = null, .src_access_mask = ACCESS_HOST_WRITE, .dst_access_mask = ACCESS_SHADER_READ, .src_queue_family_index = 0xFFFFFFFF, .dst_queue_family_index = 0xFFFFFFFF, .buffer = bb.buffer, .offset = 0, .size = WHOLE_SIZE },
+    };
+    g.fns.cmd_barrier(g.cmdbuf, STAGE_HOST, STAGE_COMPUTE_SHADER, 0, 0, undefined, 2, @ptrCast(&barriers), 0, undefined);
+    g.fns.cmd_bind_pipeline(g.cmdbuf, 1, g.pipeline);
+    g.fns.cmd_bind_ds(g.cmdbuf, 1, g.layout, 0, 1, @ptrCast(&dset), 0, undefined);
+    const pc = [_]u32{ @intCast(m), @intCast(n), @intCast(k) };
+    g.fns.cmd_push(g.cmdbuf, g.layout, STAGE_COMPUTE, 0, 12, @ptrCast(&pc));
+    g.fns.cmd_dispatch(g.cmdbuf, @intCast((n + 15) / 16), @intCast((m + 15) / 16), 1);
+    const out_barrier = VkBufferMemoryBarrier{
+        .s_type = ST_BUFFER_MEMORY_BARRIER, .p_next = null, .src_access_mask = ACCESS_SHADER_WRITE, .dst_access_mask = ACCESS_HOST_READ,
+        .src_queue_family_index = 0xFFFFFFFF, .dst_queue_family_index = 0xFFFFFFFF, .buffer = bc.buffer, .offset = 0, .size = WHOLE_SIZE,
+    };
+    g.fns.cmd_barrier(g.cmdbuf, STAGE_COMPUTE_SHADER, STAGE_HOST, 0, 0, undefined, 1, @ptrCast(&out_barrier), 0, undefined);
+    if (g.fns.end_cb(g.cmdbuf) != VK_SUCCESS) return false;
+    const submit = VkSubmitInfo{
+        .s_type = ST_SUBMIT_INFO,
+        .p_next = null,
+        .wait_semaphore_count = 0,
+        .p_wait_semaphores = undefined,
+        .p_wait_dst_stage_mask = undefined,
+        .command_buffer_count = 1,
+        .p_command_buffers = &g.cmdbuf,
+        .signal_semaphore_count = 0,
+        .p_signal_semaphores = undefined,
+    };
+    if (g.fns.queue_submit(g.queue, 1, &submit, @ptrFromInt(0)) != VK_SUCCESS) return false;
+    if (g.fns.queue_wait(g.queue) != VK_SUCCESS) return false;
+    @memcpy(std.mem.sliceAsBytes(c), bc.mapped[0..c.len * 4]);
+    return true;
+}
+
+/// True when a GPU SGEMM should be attempted for this problem size.
+/// Threshold is high: GPU init/upload overheads only pay off on large GEMMs
+/// (full-length encoder projections and attention scores).
+pub fn shouldUse(m: usize, k: usize, n: usize) bool {
+    if (!supported) return false;
+    const work = @as(u128, m) * @as(u128, k) * @as(u128, n);
+    return work >= (1 << 27);
+}
+
+pub fn available(alloc: std.mem.Allocator) bool {
+    return getGpu(alloc) != null;
+}
+
+pub fn deviceName(alloc: std.mem.Allocator) ?[]const u8 {
+    const g = getGpu(alloc) orelse return null;
+    _ = g;
+    return "vulkan";
+}

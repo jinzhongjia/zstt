@@ -18,8 +18,22 @@ Reproduce: `python tools/bench_vs_sherpa.py --zstt-model <dir> --sherpa-dir <dir
 ## Reading
 
 - Wall time and RSS: zstt is faster and lighter in this subprocess-to-subprocess setup. Sherpa's number includes CPython startup/import; a native sherpa binary would narrow the gap.
-- Exact HF mode (`--full-padding`, always 3000 frames): zstt 0.58 s at 4 threads on the en sample. Sherpa has no full-padding mode.
+- Exact HF mode (`--full-padding`, always 3000 frames): zstt CPU 0.61 s, zstt GPU 0.35 s at 4 threads on the en sample. Sherpa has no full-padding mode.
 - Decode step (trimmed): ~1.6 ms/token at 4 threads. Encoder dominates at full length; attention runs as batched GEMMs.
+
+## GPU offload (optional Vulkan backend)
+
+Standalone spike (`tools/gpu_spike`, tiled SGEMM via dynamically loaded libvulkan, Apple M5 Pro through MoltenVK): 1500x384x384 in 1.86 ms (238 GFLOPS), max err 9e-8 vs CPU reference.
+
+Integrated as an optional dispatch path (large GEMMs only, CPU fallback, `--no-gpu` to disable):
+
+| Workload | zstt CPU | zstt GPU |
+|---|---|---|
+| en 5.46 s trimmed | 0.13 s | 0.14 s (init overhead dominates) |
+| en 5.46 s full-padding | 0.61 s | 0.35 s |
+| 30 s sine, full length | 0.55 s | 0.27 s |
+
+GPU only wins when GEMM work is large enough to amortize device init, buffer uploads, and weight transposes. Windows/Linux use the same code path (dynamic loader; discrete GPU preferred over integrated); Windows GPU execution is compile-verified only, not yet run on Windows hardware.
 
 ## Real-weight validation
 

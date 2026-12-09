@@ -8,6 +8,7 @@ const kern = @import("kernels.zig");
 const dt = @import("../loader/dtype.zig");
 const pool = @import("pool.zig");
 const cpu = @import("../platform/cpu.zig");
+const vulkan = @import("../platform/vulkan.zig");
 
 pub const scalar = kern;
 pub const simd = kern;
@@ -97,7 +98,20 @@ fn matMulColFn(ctx: *MatMulCtx, j: usize) void {
 }
 
 /// Batched matmul out[M×N] = A[M×K]·W^T + bias，输出列并行（线程数不改变结果）。
+/// Large f32 problems may offload to Vulkan GPU when available (CPU fallback otherwise).
 pub fn matMulPar(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, threads: usize) void {
+    const rows0 = @divTrunc(out.len, n);
+    if (w.dtype == .f32 and vulkan.shouldUse(rows0, k, n)) {
+        const wf: []const align(1) f32 = @ptrCast(w.bytes[0 .. n * k * 4]);
+        if (vulkan.gemm(std.heap.page_allocator, a[0..rows0 * k], wf, out[0..rows0 * n], rows0, k, n)) {
+            if (bias) |b| {
+                for (0..rows0) |i| {
+                    for (0..n) |j| out[i * n + j] += b[j];
+                }
+            }
+            return;
+        }
+    }
     const rows = @divTrunc(out.len, n);
     var ctx = MatMulCtx{ .a = a, .k = k, .n = n, .w = w, .bias = bias, .out = out, .rows = rows };
     const work = @as(u128, rows) * @as(u128, n) * @as(u128, k);

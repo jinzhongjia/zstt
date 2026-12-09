@@ -15,6 +15,7 @@ const cohere = @import("cohere_v2.zig");
 const qwen = @import("qwen3_asr.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
 const platform = @import("../platform/platform.zig");
+const vulkan = @import("../platform/vulkan.zig");
 
 pub const LoadError = dt.LoadError;
 
@@ -24,6 +25,7 @@ pub const Options = struct {
     repetition_penalty: f32 = 1.0,
     debug_dump: bool = false,
     trim_padding: bool = true, // Whisper: 只编码实际帧（与 sherpa-onnx 同策略）；false = HF 补齐 3000 帧
+    use_gpu: bool = true,
 };
 
 pub const COptions = extern struct {
@@ -134,6 +136,7 @@ fn loadTokenizerForDir(io: std.Io, alloc: std.mem.Allocator, dir: []const u8) Lo
 }
 
 pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, options: Options) LoadError!Engine {
+    vulkan.setEnabled(options.use_gpu);
     var mapped: std.ArrayList(platform.Mapped) = .empty;
     errdefer {
         for (mapped.items) |*m| m.deinit(alloc);
@@ -194,6 +197,7 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
 
 /// 内存路径（WASM/测试）：单文件 safetensors + config + tokenizer.json。
 pub fn loadFromMemory(alloc: std.mem.Allocator, config_bytes: []const u8, weights_bytes: []const u8, tokenizer_bytes: []const u8, options: Options) LoadError!Engine {
+    vulkan.setEnabled(options.use_gpu);
     var table = st.TensorTable.init(alloc);
     errdefer table.deinit();
     const cfg = try cfgmod.parseConfig(alloc, config_bytes);

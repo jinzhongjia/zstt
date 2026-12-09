@@ -68,6 +68,7 @@ const Opts = struct {
     no_normalize: bool = false,
     cohere: bool = false,
     full_padding: bool = false,
+    no_gpu: bool = false,
     positional: std.ArrayList([]const u8) = .empty,
 };
 
@@ -92,6 +93,8 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
             i += 1; o.n_mels = std.fmt.parseInt(u32, args[i], 10) catch 80;
         } else if (std.mem.eql(u8, a, "--expect-frames") and i + 1 < args.len) {
             i += 1; o.expect_frames = std.fmt.parseInt(u32, args[i], 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--no-gpu")) {
+            o.no_gpu = true;
         } else if (std.mem.eql(u8, a, "--full-padding")) {
             o.full_padding = true;
         } else if (std.mem.eql(u8, a, "--cohere")) {
@@ -139,6 +142,7 @@ fn transcribeFile(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, wav_p
         .max_new_tokens = opts.max_tokens,
         .debug_dump = opts.debug,
         .trim_padding = !opts.full_padding,
+        .use_gpu = !opts.no_gpu,
     });
     const wav_bytes = try readWholeFile(io, gpa, wav_path);
     defer gpa.free(wav_bytes);
@@ -248,6 +252,7 @@ fn cmdServe(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []con
     var eng = try zstt.engine.loadFromPath(io, alloc, model_path, .{
         .threads = opts.threads,
         .max_new_tokens = opts.max_tokens,
+        .use_gpu = !opts.no_gpu,
     });
     var stdin_buf: [4096]u8 = undefined;
     const stdin_file: std.Io.File = .stdin();

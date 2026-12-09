@@ -54,12 +54,14 @@ pub fn build(b: *std.Build) void {
     const build_lib = b.option(bool, "build-lib", "Build and install the C ABI library (include/zstt.h)") orelse true;
     const enable_avxvnni = b.option(bool, "enable-avxvnni", "Compile the AVX-VNNI kernel variant (x86_64 only; runtime dispatch still applies)") orelse true;
     const wasm_threads = b.option(bool, "wasm-threads", "Add wasm atomics/bulk-memory features (page must also be crossOriginIsolated for threads)") orelse false;
+    const enable_vulkan = b.option(bool, "enable-vulkan", "Compile the optional Vulkan GPU GEMM offload (runtime-detected, CPU fallback)") orelse true;
 
     const is_freestanding = target.result.os.tag == .freestanding;
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", "0.1.0");
     options.addOption(bool, "enable_avxvnni", enable_avxvnni);
+    options.addOption(bool, "enable_vulkan", enable_vulkan);
 
     // 同一份 kernels.zig 按架构分别编译 scalar/simd 对象文件（Zig 0.17 不允许
     // 同一源文件同时属于两个 module，运行时热路径走模块内标量/向量双实现，见 dispatch.zig）。
