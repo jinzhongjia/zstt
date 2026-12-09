@@ -325,6 +325,12 @@ fn findMemoryType(mem_props: []const u8, type_bits: u32, want: u32) u32 {
 }
 
 pub fn main() !void {
+    if (comptime builtin.os.tag == .linux) {
+        if (!builtin.link_libc) {
+            std.debug.print("on Linux build with -lc (zig run -lc tools/gpu_spike/main.zig): std.DynLib needs dlopen\n", .{});
+            std.process.exit(2);
+        }
+    }
     const alloc = std.heap.page_allocator;
     const vk = loadVk();
 
@@ -772,7 +778,7 @@ fn std_test_now() i64 {
     if (comptime builtin.os.tag == .macos) {
         _ = std.c.clock_gettime(@enumFromInt(6), &ts);
     } else {
-        _ = std.c.clock_gettime(1, &ts);
+        _ = std.c.clock_gettime(@enumFromInt(1), &ts);
     }
     const pair: *const [2]i64 = @ptrCast(&ts);
     return pair[0] * 1_000_000_000 + pair[1];
