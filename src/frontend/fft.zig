@@ -120,6 +120,57 @@ fn lcg(state: *u32) f32 {
     return @as(f32, @floatFromInt((state.* >> 8) & 0xFFFF)) / 32768.0 - 1.0;
 }
 
+test "fft with twiddle table vs naive 400" {
+    const a = std.testing.allocator;
+    const n = 400;
+    const inp = try a.alloc(C32, n);
+    defer a.free(inp);
+    var seed: u32 = 999;
+    for (inp) |*x| x.* = .{ .re = lcg(&seed), .im = lcg(&seed) };
+    const out = try a.alloc(C32, n);
+    defer a.free(out);
+    const scr = try a.alloc(C32, n);
+    defer a.free(scr);
+    const ref = try a.alloc(C32, n);
+    defer a.free(ref);
+    const table = try buildTable(a, n);
+    defer a.free(table);
+    transformWithTable(inp, out, scr, table);
+    naiveDft(inp, ref);
+    var maxerr: f32 = 0;
+    for (0..n) |i| {
+        maxerr = @max(maxerr, @abs(out[i].re - ref[i].re));
+        maxerr = @max(maxerr, @abs(out[i].im - ref[i].im));
+    }
+    try std.testing.expect(maxerr < 1e-3);
+}
+
+test "fft table real sine 160Hz" {
+    const a = std.testing.allocator;
+    const n = 400;
+    const inp = try a.alloc(C32, n);
+    defer a.free(inp);
+    for (inp, 0..) |*x, i| {
+        x.* = .{ .re = 0.8 * @sin(2.0 * std.math.pi * 160.0 * @as(f32, @floatFromInt(i)) / 16000.0), .im = 0 };
+    }
+    const out = try a.alloc(C32, n);
+    defer a.free(out);
+    const scr = try a.alloc(C32, n);
+    defer a.free(scr);
+    const ref = try a.alloc(C32, n);
+    defer a.free(ref);
+    const table = try buildTable(a, n);
+    defer a.free(table);
+    transformWithTable(inp, out, scr, table);
+    naiveDft(inp, ref);
+    var maxerr: f32 = 0;
+    for (0..n) |i| {
+        maxerr = @max(maxerr, @abs(out[i].re - ref[i].re));
+        maxerr = @max(maxerr, @abs(out[i].im - ref[i].im));
+    }
+    try std.testing.expect(maxerr < 1e-3);
+}
+
 test "fft vs naive incl 400" {
     const a = std.testing.allocator;
     const sizes = [_]usize{ 1, 2, 3, 4, 5, 6, 8, 12, 16, 20, 25, 30, 64, 100, 400 };

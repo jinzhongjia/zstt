@@ -74,7 +74,7 @@ BatchNorm 折叠与 Macaron 0.5 系数在 Cohere 编码器实现内按层完成�
   `0.5−0.5cos(2πn/N)`（`torch.hann_window` 默认 periodic）。
   Framing 约定（文档化、parity 脚本同口径）：信号两端零填充 `n_fft/2`（center），
   跳步 `hop` 切窗；Whisper 再把帧数补/截到 3000（30 s），Qwen3-ASR 丢弃末帧且不补齐，
-  Cohere 不补齐到 3000。功率谱 `|X|²`，`10·log10(max(·,1e-10))`，
+  Cohere 不补齐到 3000。功率谱 `|X|²`，`log10(max(·,1e-10))`（与 HF 一致，不乘 10），
   动态范围 `max(x, x.max−8.0)`，归一化 `(x+4.0)/4.0`（每前端按配置开关，见 `mel.zig`）。
 
 ## 4. 内核与运行时分派（`kernels/`）
