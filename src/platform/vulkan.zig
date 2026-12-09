@@ -1166,4 +1166,151 @@ pub fn available(alloc: std.mem.Allocator) bool {
     return getGpu(alloc) != null;
 }
 
+fn bf16Rnd(seed: *u32) f32 {
+    seed.* = seed.* *% 1664525 +% 1013904223;
+    return @as(f32, @floatFromInt(seed.* >> 8)) / 16777216.0 - 0.5;
+}
+
+fn bf16Dec(f: f32) f32 {
+    const u: u16 = @truncate(@as(u32, @bitCast(f)) >> 16);
+    return @bitCast(@as(u32, u) << 16);
+}
+
+fn bf16Enc(dst: []u8, src: []const f32) void {
+    for (src, 0..) |f, i| {
+        const u: u16 = @truncate(@as(u32, @bitCast(f)) >> 16);
+        std.mem.writeInt(u16, dst[i * 2 ..][0..2], u, .little);
+    }
+}
+
+fn gpuReady(alloc: std.mem.Allocator) bool {
+    if (!supported) return false;
+    return available(alloc);
+}
+
+test "bf16 gemm matches cpu reference" {
+    const alloc = std.testing.allocator;
+    if (!gpuReady(alloc)) return;
+    var seed: u32 = 42;
+    const shapes = [_][3]usize{
+        .{ 64, 512, 128 },
+        .{ 16, 16, 128 },
+        .{ 17, 23, 19 },
+        .{ 128, 32, 64 },
+    };
+    for (shapes) |s| {
+        const m = s[0];
+        const k = s[1];
+        const n = s[2];
+        const a = try alloc.alloc(f32, m * k);
+        defer alloc.free(a);
+        const braw = try alloc.alloc(f32, n * k);
+        defer alloc.free(braw);
+        const bb = try alloc.alloc(u8, n * k * 2);
+        defer alloc.free(bb);
+        const c = try alloc.alloc(f32, m * n);
+        defer alloc.free(c);
+        for (a) |*v| v.* = bf16Rnd(&seed);
+        for (braw) |*v| v.* = bf16Rnd(&seed) * 0.04;
+        bf16Enc(bb, braw);
+        @memset(c, 0);
+        try std.testing.expect(gemmBf16(alloc, a, bb, c, m, k, n));
+        for (0..m) |r| {
+            for (0..n) |col| {
+                var acc: f32 = 0;
+                for (0..k) |j| acc += a[r * k + j] * bf16Dec(braw[col * k + j]);
+                try std.testing.expectApproxEqAbs(acc, c[r * n + col], 1e-3 + 1e-3 * @abs(acc));
+            }
+        }
+    }
+}
+
+test "bf16 gemv and batch match cpu reference" {
+    const alloc = std.testing.allocator;
+    if (!gpuReady(alloc)) return;
+    var seed: u32 = 7;
+    {
+        const n: usize = 256;
+        const k: usize = 4096;
+        const x = try alloc.alloc(f32, k);
+        defer alloc.free(x);
+        const braw = try alloc.alloc(f32, n * k);
+        defer alloc.free(braw);
+        const bb = try alloc.alloc(u8, n * k * 2);
+        defer alloc.free(bb);
+        const out = try alloc.alloc(f32, n);
+        defer alloc.free(out);
+        for (x) |*v| v.* = bf16Rnd(&seed);
+        for (braw) |*v| v.* = bf16Rnd(&seed) * 0.04;
+        bf16Enc(bb, braw);
+        @memset(out, 0);
+        try std.testing.expect(gemvBf16(alloc, x, bb, out));
+        for (0..n) |r| {
+            var acc: f32 = 0;
+            for (0..k) |j| acc += x[j] * bf16Dec(braw[r * k + j]);
+            try std.testing.expectApproxEqAbs(acc, out[r], 1e-3 + 1e-3 * @abs(acc));
+        }
+    }
+    {
+        const k: usize = 1024;
+        const ns = [_]usize{ 128, 256, 64 };
+        const x = try alloc.alloc(f32, k);
+        defer alloc.free(x);
+        for (x) |*v| v.* = bf16Rnd(&seed);
+        var jobs: [3]GemvJob = undefined;
+        var raws: [3][]f32 = undefined;
+        var bbs: [3][]u8 = undefined;
+        var outs: [3][]f32 = undefined;
+        for (ns, 0..) |n, i| {
+            const braw = try alloc.alloc(f32, n * k);
+            const bb = try alloc.alloc(u8, n * k * 2);
+            const out = try alloc.alloc(f32, n);
+            for (braw) |*v| v.* = bf16Rnd(&seed) * 0.04;
+            bf16Enc(bb, braw);
+            @memset(out, 0);
+            raws[i] = braw;
+            bbs[i] = bb;
+            outs[i] = out;
+            jobs[i] = .{ .x = x, .w_bf16 = bb, .out = out };
+        }
+        defer for (raws) |r| alloc.free(r);
+        defer for (bbs) |b| alloc.free(b);
+        defer for (outs) |o| alloc.free(o);
+        try std.testing.expect(gemvBf16Batch(alloc, &jobs));
+        for (ns, 0..) |n, i| {
+            for (0..n) |r| {
+                var acc: f32 = 0;
+                for (0..k) |j| acc += x[j] * bf16Dec(raws[i][r * k + j]);
+                try std.testing.expectApproxEqAbs(acc, jobs[i].out[r], 1e-3 + 1e-3 * @abs(acc));
+            }
+        }
+    }
+}
+
+test "f32 gemm matches cpu reference" {
+    const alloc = std.testing.allocator;
+    if (!gpuReady(alloc)) return;
+    var seed: u32 = 99;
+    const m: usize = 64;
+    const k: usize = 512;
+    const n: usize = 128;
+    const a = try alloc.alloc(f32, m * k);
+    defer alloc.free(a);
+    const w = try alloc.alloc(f32, n * k);
+    defer alloc.free(w);
+    const c = try alloc.alloc(f32, m * n);
+    defer alloc.free(c);
+    for (a) |*v| v.* = bf16Rnd(&seed);
+    for (w) |*v| v.* = bf16Rnd(&seed) * 0.04;
+    @memset(c, 0);
+    try std.testing.expect(gemm(alloc, a, w, c, m, k, n));
+    for (0..m) |r| {
+        for (0..n) |col| {
+            var acc: f32 = 0;
+            for (0..k) |j| acc += a[r * k + j] * w[col * k + j];
+            try std.testing.expectApproxEqAbs(acc, c[r * n + col], 1e-3 + 1e-3 * @abs(acc));
+        }
+    }
+}
+
 

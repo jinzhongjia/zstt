@@ -139,4 +139,14 @@ pub fn build(b: *std.Build) void {
     const integration_tests = b.addTest(.{ .root_module = tests_mod });
     const run_integration_tests = b.addRunArtifact(integration_tests);
     test_step.dependOn(&run_integration_tests.step);
+    const gpu_tests_mod = b.createModule(.{
+        .root_source_file = b.path("src/platform/vulkan.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = link_libc,
+    });
+    gpu_tests_mod.addOptions("build_options", options);
+    const gpu_tests = b.addTest(.{ .root_module = gpu_tests_mod });
+    const run_gpu_tests = b.addRunArtifact(gpu_tests);
+    test_step.dependOn(&run_gpu_tests.step);
 }
