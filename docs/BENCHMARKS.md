@@ -49,6 +49,43 @@ Qwen/Cohere short clips (device-init overhead), while whisper full-padding
 and long audio win ~2x (table above). Native Windows/Linux Vulkan drivers
 have lower init/dispatch overhead than MoltenVK.
 
+## Linux local measurements (Intel Core Ultra 7 255H, Mesa Vulkan iGPU)
+
+Whisper-tiny, 10.02 s English clip, median of 3 runs, `ReleaseFast`.
+"Before" is commit 403ac81; "After" adds the register-blocked F32/BF16
+GEMM, vectorized softmax/GELU/SiLU, dynamic thread-pool grabbing, and
+host-cached Vulkan readback buffers.
+
+| Mode | Before | After |
+|---|---|---|
+| Full 30 s padding, CPU 1 thread | 3.24 s | 1.07 s |
+| Full 30 s padding, CPU 6 threads | 1.17 s | 0.54 s |
+| Full 30 s padding, CPU default threads (16) | 1.85 s | 0.69 s |
+| Full 30 s padding, GPU auto, 1 thread | 2.86 s | 0.95 s |
+| 65 s long audio, CPU 6 threads | 2.88 s | 1.34 s |
+| 65 s long audio, GPU auto, 6 threads | 8.13 s | 2.04 s |
+
+Notes:
+
+- Default thread count is the logical CPU count. On this hybrid chip
+  (6 P-cores + 8 E-cores + 2 LPE) 6 threads measured fastest; pass
+  `--threads` if that matters.
+- The optimized full-padding default (0.69 s at default threads) now
+  beats the pre-optimization trim mode (0.93 s), so the default stays
+  exact HF padding. Trim-plus-silence experiments matched the
+  full-padding output on only 4/28 FLEURS clips even with +12 s appended.
+- On this integrated GPU the Vulkan GEMM shader (~83 GFLOPS in the spike
+  benchmark) is slower than the multithreaded CPU kernels; GPU auto
+  still beats single-thread CPU. GPU readback now uses HOST_CACHED
+  buffers (the previous coherent buffers read back at ~220 MB/s on
+  Mesa/Intel and cost 1.46 s per long encode).
+- Cohere-transcribe-2.0-nano, same clip, 6 threads: CPU 1.78 s, GPU
+  auto 2.77 s. Qwen3-ASR-0.6B: CPU 16.2 s, GPU 17.2 s — the LLM prefill
+  steps one position at a time (streaming all weights per position), so
+  it is weight-bandwidth bound; batched prefill is future work.
+- Outputs on all 28 FLEURS clips are byte-identical before/after for
+  Whisper and Cohere (CPU and GPU).
+
 ## Real-weight validation
 
 - whisper-tiny: English transcript exact (auto and `--lang en`); encoder/decoder match independent NumPy references layer by layer. Frontend matches torchaudio slaney at 2.4e-05 max.
