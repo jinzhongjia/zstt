@@ -12,6 +12,7 @@ const common = @import("common.zig");
 const whisper = @import("whisper.zig");
 const cohere = @import("cohere_v2.zig");
 const qwen = @import("qwen3_asr.zig");
+const nemotron = @import("nemotron_asr.zig");
 const sensevoice = @import("sensevoice.zig");
 const torchzip = @import("../loader/torchzip.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
@@ -46,6 +47,7 @@ pub const Engine = struct {
     whisper_model: ?whisper.WhisperModel = null,
     cohere_model: ?cohere.CohereModel = null,
     qwen_model: ?qwen.QwenModel = null,
+    nemotron_model: ?nemotron.NemotronModel = null,
     sensevoice_model: ?sensevoice.SenseVoiceModel = null,
     options: Options = .{},
     last_text: ?[]u8 = null,
@@ -84,6 +86,7 @@ fn loadModelStructs(eng: *Engine) LoadError!void {
         .whisper => eng.whisper_model = try whisper.load(eng.alloc, eng.table, eng.config.whisper),
         .cohere_asr_v2 => eng.cohere_model = try cohere.load(eng.alloc, eng.table, eng.config.cohere),
         .qwen3_asr => eng.qwen_model = try qwen.load(eng.alloc, eng.table, eng.config.qwen),
+        .nemotron_asr => eng.nemotron_model = try nemotron.load(eng.alloc, eng.table, eng.config.nemotron),
         .sensevoice => {
             if (eng.config.sensevoice.vocab_size == 0) {
                 eng.config.sensevoice.vocab_size = @intCast(eng.tokenizer.vocabSize());
@@ -225,6 +228,14 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
     }
     const cfg_bytes = cfg_bytes_opt.?;
     var cfg = try cfgmod.parseConfig(alloc, cfg_bytes);
+    if (cfg.family == .nemotron_asr) {
+        const proc_path = try pathJoin(alloc, path, "processor_config.json");
+        if (tryReadFile(io, alloc, proc_path)) |pb| {
+            if (cfgmod.parsePromptDictionary(alloc, pb)) |dict| {
+                cfg.nemotron.prompt_dict = dict;
+            } else |_| {}
+        }
+    }
     const pp_path = try pathJoin(alloc, path, "preprocessor_config.json");
     if (tryReadFile(io, alloc, pp_path)) |pp| applyPreprocessor(&cfg, pp, alloc);
     const gen_path = try pathJoin(alloc, path, "generation_config.json");
@@ -413,6 +424,105 @@ fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed:
         applyGgufGenMetas(alloc, parsed, &cfg);
         return cfg;
     }
+    if (std.mem.eql(u8, arch, "nemotron_asr")) {
+        var cfg = cfgmod.ModelConfig{ .family = .nemotron_asr, .frontend = .{} };
+        const ui = struct {
+            fn f(p: *gguf.Parsed, k: []const u8) u32 {
+                const v = ggufInt(p, k) orelse return 0;
+                return if (v < 0) 0 else @intCast(v);
+            }
+        }.f;
+        cfg.nemotron = .{
+            .d_model = ui(parsed, "zstt.d_model"),
+            .encoder_layers = ui(parsed, "zstt.encoder_layers"),
+            .encoder_heads = ui(parsed, "zstt.encoder_heads"),
+            .encoder_kv_heads = ui(parsed, "zstt.encoder_kv_heads"),
+            .intermediate = ui(parsed, "zstt.intermediate"),
+            .conv_kernel = if (ggufInt(parsed, "zstt.conv_kernel")) |v| @intCast(v) else 9,
+            .subsample_channels = if (ggufInt(parsed, "zstt.subsample_channels")) |v| @intCast(v) else 256,
+            .subsample_kernel = if (ggufInt(parsed, "zstt.subsample_kernel")) |v| @intCast(v) else 3,
+            .subsample_stride = if (ggufInt(parsed, "zstt.subsample_stride")) |v| @intCast(v) else 2,
+            .subsampling_factor = if (ggufInt(parsed, "zstt.subsampling_factor")) |v| @intCast(v) else 8,
+            .n_mels = if (ggufInt(parsed, "zstt.n_mels")) |v| @intCast(v) else 128,
+            .vocab_size = ui(parsed, "zstt.vocab_size"),
+            .blank_id = ui(parsed, "zstt.blank_id"),
+            .decoder_hidden = ui(parsed, "zstt.decoder_hidden"),
+            .decoder_layers = ui(parsed, "zstt.decoder_layers"),
+            .max_symbols_per_step = if (ggufInt(parsed, "zstt.max_symbols_per_step")) |v| @intCast(v) else 10,
+            .num_prompts = if (ggufInt(parsed, "zstt.num_prompts")) |v| @intCast(v) else 128,
+            .prompt_intermediate = ui(parsed, "zstt.prompt_intermediate"),
+            .default_prompt_id = if (ggufInt(parsed, "zstt.default_prompt_id")) |v| @intCast(v) else 101,
+            .sliding_window = if (ggufInt(parsed, "zstt.sliding_window")) |v| @intCast(v) else 57,
+            .default_lookahead = if (ggufInt(parsed, "zstt.default_lookahead")) |v| @intCast(v) else 3,
+        };
+        if (parsed.getMeta("zstt.prompt_dict")) |v| {
+            if (v.asString()) |s| {
+                var entries: std.ArrayList(cfgmod.PromptEntry) = .empty;
+                errdefer entries.deinit(alloc);
+                var it = std.mem.splitScalar(u8, s, ';');
+                while (it.next()) |part| {
+                    if (part.len == 0) continue;
+                    const eq = std.mem.indexOfScalar(u8, part, '=') orelse continue;
+                    const idv = std.fmt.parseInt(u32, part[eq + 1 ..], 10) catch continue;
+                    entries.append(alloc, .{ .code = alloc.dupe(u8, part[0..eq]) catch return error.OutOfMemory, .id = idv }) catch return error.OutOfMemory;
+                }
+                cfg.nemotron.prompt_dict = entries.toOwnedSlice(alloc) catch return error.OutOfMemory;
+            }
+        }
+        if (cfg.nemotron.d_model == 0 or cfg.nemotron.vocab_size == 0 or cfg.nemotron.decoder_hidden == 0) return error.UnsupportedFormat;
+        cfg.frontend.n_mels = cfg.nemotron.n_mels;
+        applyGgufGenMetas(alloc, parsed, &cfg);
+        return cfg;
+    }
+    if (std.mem.eql(u8, arch, "asr")) {
+        // NeMo-Speech.cpp Nemotron GGUF (general.architecture=asr, asr.* metas).
+        var cfg = cfgmod.ModelConfig{ .family = .nemotron_asr, .frontend = .{} };
+        const ui = struct {
+            fn f(p: *gguf.Parsed, k: []const u8) u32 {
+                const v = ggufInt(p, k) orelse return 0;
+                return if (v < 0) 0 else @intCast(v);
+            }
+        }.f;
+        cfg.nemotron = .{
+            .d_model = ui(parsed, "asr.encoder.d_model"),
+            .encoder_layers = ui(parsed, "asr.encoder.n_layers"),
+            .encoder_heads = ui(parsed, "asr.encoder.n_heads"),
+            .encoder_kv_heads = ui(parsed, "asr.encoder.n_heads"),
+            .intermediate = ui(parsed, "asr.encoder.d_ff"),
+            .conv_kernel = if (ggufInt(parsed, "asr.encoder.conv_kernel_size")) |v| @intCast(v) else 9,
+            .subsample_channels = if (ggufInt(parsed, "asr.encoder.subsampling_conv_channels")) |v| @intCast(v) else 256,
+            .subsampling_factor = if (ggufInt(parsed, "asr.encoder.subsampling_factor")) |v| @intCast(v) else 8,
+            .n_mels = if (ggufInt(parsed, "asr.encoder.feat_in")) |v| @intCast(v) else 128,
+            .vocab_size = ui(parsed, "asr.rnnt.vocab_size"),
+            .blank_id = ui(parsed, "asr.rnnt.blank_id"),
+            .decoder_hidden = ui(parsed, "asr.rnnt.pred_hidden"),
+            .decoder_layers = ui(parsed, "asr.rnnt.pred_num_layers"),
+            .max_symbols_per_step = if (ggufInt(parsed, "asr.rnnt.max_symbols_per_step")) |v| @intCast(v) else 10,
+            .num_prompts = if (ggufInt(parsed, "asr.rnnt.num_prompts")) |v| @intCast(v) else 128,
+            .prompt_intermediate = if (table.get("prompt_kernel.0.weight")) |w| @intCast(w.dim(0)) else 2048,
+            .default_prompt_id = 101,
+            .sliding_window = if (ggufInt(parsed, "asr.encoder.train_left_ctx")) |v| @as(u32, @intCast(v)) + 1 else 57,
+            .default_lookahead = if (ggufInt(parsed, "asr.encoder.train_right_ctx")) |v| @intCast(v) else 3,
+        };
+        if (parsed.getMeta("asr.prompt_dictionary")) |v| {
+            if (v == .array and v.array.elem_type == 8) {
+                var entries: std.ArrayList(cfgmod.PromptEntry) = .empty;
+                errdefer entries.deinit(alloc);
+                for (v.array.strings) |s| {
+                    const colon = std.mem.indexOfScalar(u8, s, ':') orelse continue;
+                    const idv = std.fmt.parseInt(u32, s[colon + 1 ..], 10) catch continue;
+                    const code = alloc.dupe(u8, s[0..colon]) catch return error.OutOfMemory;
+                    entries.append(alloc, .{ .code = code, .id = idv }) catch return error.OutOfMemory;
+                    if (std.mem.eql(u8, code, "auto")) cfg.nemotron.default_prompt_id = idv;
+                }
+                cfg.nemotron.prompt_dict = entries.toOwnedSlice(alloc) catch return error.OutOfMemory;
+            }
+        }
+        if (cfg.nemotron.d_model == 0 or cfg.nemotron.vocab_size == 0 or cfg.nemotron.decoder_hidden == 0) return error.UnsupportedFormat;
+        cfg.frontend.n_mels = cfg.nemotron.n_mels;
+        applyGgufGenMetas(alloc, parsed, &cfg);
+        return cfg;
+    }
     if (std.mem.eql(u8, arch, "sensevoice") or std.mem.eql(u8, arch, "sense_voice") or std.mem.eql(u8, arch, "sensevoice-small")) {
         var cfg = cfgmod.ModelConfig{ .family = .sensevoice, .frontend = .{} };
         const ui = struct {
@@ -512,6 +622,14 @@ fn tokenizerFromGguf(alloc: std.mem.Allocator, parsed: *gguf.Parsed) LoadError!t
     const toks_meta = parsed.getMeta("tokenizer.ggml.tokens") orelse {
         // External GGUFs carry the piece table in `sv.vocab` (SenseVoice)
         // or `asr.tokenizer.vocab` (NeMo-Speech.cpp Nemotron).
+        if (parsed.getMeta("asr.tokenizer.vocab")) |svv| {
+            if (svv == .array and svv.array.elem_type == 8) {
+                var tok = try tokenizer_mod.fromTokenList(alloc, svv.array.strings, &.{});
+                tok.sentencepiece = true;
+                if (tok.vocab.get("<unk>")) |uid| tok.specials.put("<unk>", uid) catch return error.OutOfMemory;
+                return tok;
+            }
+        }
         if (parsed.getMeta("sv.vocab")) |svv| {
             if (svv == .array and svv.array.elem_type == 8) {
                 var tok = try tokenizer_mod.fromTokenList(alloc, svv.array.strings, &.{});
@@ -567,6 +685,18 @@ fn melParamsFor(self: *Engine) melmod.Params {
             p.n_mels = 128;
             p.drop_last_frame = true;
             p.pad_mode = .reflect_both;
+        },
+        .nemotron_asr => {
+            p.n_mels = self.config.nemotron.n_mels;
+            p.drop_last_frame = true;
+            p.pad_mode = .zero;
+            p.n_fft = 512;
+            p.win_length = 400;
+            p.window_periodic = false;
+            p.preemphasis = 0.97;
+            p.log_kind = .ln;
+            p.normalize = false;
+            p.per_bin_normalize = false;
         },
         .sensevoice => {
             p.n_mels = self.config.sensevoice.n_mels;
@@ -644,6 +774,7 @@ fn transcribeInternal(self: *Engine, samples_in: []const f32, sample_rate: u32, 
         if (self.config.family == .cohere_asr_v2 and samples.len > 35 * 16000) break :blk 35 * 16000;
         if (self.config.family == .whisper and samples.len > 480000) break :blk 480000;
         if (self.config.family == .sensevoice and samples.len > 30 * 16000) break :blk 30 * 16000;
+        if (self.config.family == .nemotron_asr and samples.len > 240 * 16000) break :blk 240 * 16000;
         break :blk null;
     };
     if (seg_len) |sl| {
@@ -793,6 +924,12 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
         .qwen3_asr => {
             const m = &(self.qwen_model orelse return error.UnsupportedFormat);
             const text = try transcribeQwen(self, alloc, m, mel, lang, params);
+            return try trimText(result_alloc, text);
+        },
+        .nemotron_asr => {
+            const m = &(self.nemotron_model orelse return error.UnsupportedFormat);
+            ids = try nemotron.transcribe(m, alloc, mel, lang, params.threads, params.debug_dump);
+            const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
             return try trimText(result_alloc, text);
         },
         .sensevoice => {
@@ -969,6 +1106,9 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
         .qwen3_asr => try out.print("audio_d={d} audio_layers={d} text_layers={d} hidden={d} vocab={d}\n", .{
             cfg.qwen.audio_d_model, cfg.qwen.audio_layers, cfg.qwen.text_layers, cfg.qwen.hidden_size, cfg.qwen.vocab_size,
         }),
+        .nemotron_asr => try out.print("d_model={d} enc_layers={d} heads={d} dec_hidden={d} dec_layers={d} blank={d} vocab={d} prompts={d}\n", .{
+            cfg.nemotron.d_model, cfg.nemotron.encoder_layers, cfg.nemotron.encoder_heads, cfg.nemotron.decoder_hidden, cfg.nemotron.decoder_layers, cfg.nemotron.blank_id, cfg.nemotron.vocab_size, cfg.nemotron.num_prompts,
+        }),
         .sensevoice => try out.print("input={d} output={d} blocks={d} tp_blocks={d} heads={d} linear={d} vocab={d}\n", .{
             cfg.sensevoice.input_size, cfg.sensevoice.output_size, cfg.sensevoice.num_blocks, cfg.sensevoice.tp_blocks, cfg.sensevoice.attention_heads, cfg.sensevoice.linear_units, cfg.sensevoice.vocab_size,
         }),
@@ -1008,6 +1148,12 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         native_sensevoice = true;
     }
     var cfg = if (native_sensevoice) try cfgmod.parseSenseVoiceYaml(aalloc, cfg_bytes.?) else try cfgmod.parseConfig(aalloc, cfg_bytes.?);
+    if (cfg.family == .nemotron_asr) {
+        const proc_path = try pathJoin(aalloc, in_dir, "processor_config.json");
+        if (tryReadFile(io, aalloc, proc_path)) |pb| {
+            if (cfgmod.parsePromptDictionary(aalloc, pb)) |dict| cfg.nemotron.prompt_dict = dict else |_| {}
+        }
+    }
     const gen_path = try pathJoin(aalloc, in_dir, "generation_config.json");
     if (tryReadFile(io, aalloc, gen_path)) |gb| {
         if (cfgmod.parseGenerationLists(aalloc, gb)) |gl| {
@@ -1051,6 +1197,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         .whisper => "whisper",
         .cohere_asr_v2 => "cohere_asr_v2",
         .qwen3_asr => "qwen3_asr",
+        .nemotron_asr => "nemotron_asr",
         .sensevoice => "sensevoice",
         .unknown => return error.UnsupportedFormat,
     };
@@ -1103,6 +1250,40 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.vocab_size", .v = cfg.qwen.vocab_size });
         try appendFloatStr(aalloc, &str_metas, "zstt.rope_theta", cfg.qwen.rope_theta);
         try appendFloatStr(aalloc, &str_metas, "zstt.rms_eps", cfg.qwen.rms_eps);
+    }
+    if (cfg.family == .nemotron_asr) {
+        try metas.append(aalloc, .{ .k = "zstt.d_model", .v = cfg.nemotron.d_model });
+        try metas.append(aalloc, .{ .k = "zstt.encoder_layers", .v = cfg.nemotron.encoder_layers });
+        try metas.append(aalloc, .{ .k = "zstt.encoder_heads", .v = cfg.nemotron.encoder_heads });
+        try metas.append(aalloc, .{ .k = "zstt.encoder_kv_heads", .v = cfg.nemotron.encoder_kv_heads });
+        try metas.append(aalloc, .{ .k = "zstt.intermediate", .v = cfg.nemotron.intermediate });
+        try metas.append(aalloc, .{ .k = "zstt.conv_kernel", .v = cfg.nemotron.conv_kernel });
+        try metas.append(aalloc, .{ .k = "zstt.subsample_channels", .v = cfg.nemotron.subsample_channels });
+        try metas.append(aalloc, .{ .k = "zstt.subsample_kernel", .v = cfg.nemotron.subsample_kernel });
+        try metas.append(aalloc, .{ .k = "zstt.subsample_stride", .v = cfg.nemotron.subsample_stride });
+        try metas.append(aalloc, .{ .k = "zstt.subsampling_factor", .v = cfg.nemotron.subsampling_factor });
+        try metas.append(aalloc, .{ .k = "zstt.n_mels", .v = cfg.nemotron.n_mels });
+        try metas.append(aalloc, .{ .k = "zstt.vocab_size", .v = cfg.nemotron.vocab_size });
+        try metas.append(aalloc, .{ .k = "zstt.blank_id", .v = cfg.nemotron.blank_id });
+        try metas.append(aalloc, .{ .k = "zstt.decoder_hidden", .v = cfg.nemotron.decoder_hidden });
+        try metas.append(aalloc, .{ .k = "zstt.decoder_layers", .v = cfg.nemotron.decoder_layers });
+        try metas.append(aalloc, .{ .k = "zstt.max_symbols_per_step", .v = cfg.nemotron.max_symbols_per_step });
+        try metas.append(aalloc, .{ .k = "zstt.num_prompts", .v = cfg.nemotron.num_prompts });
+        try metas.append(aalloc, .{ .k = "zstt.prompt_intermediate", .v = cfg.nemotron.prompt_intermediate });
+        try metas.append(aalloc, .{ .k = "zstt.default_prompt_id", .v = cfg.nemotron.default_prompt_id });
+        try metas.append(aalloc, .{ .k = "zstt.sliding_window", .v = cfg.nemotron.sliding_window });
+        try metas.append(aalloc, .{ .k = "zstt.default_lookahead", .v = cfg.nemotron.default_lookahead });
+        if (cfg.nemotron.prompt_dict.len > 0) {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(aalloc);
+            for (cfg.nemotron.prompt_dict, 0..) |e, idx| {
+                if (idx > 0) try buf.append(aalloc, ';');
+                const part = try std.fmt.allocPrint(aalloc, "{s}={d}", .{ e.code, e.id });
+                defer aalloc.free(part);
+                try buf.appendSlice(aalloc, part);
+            }
+            try str_metas.append(aalloc, .{ .k = "zstt.prompt_dict", .v = try aalloc.dupe(u8, buf.items) });
+        }
     }
     if (cfg.family == .sensevoice) {
         try metas.append(aalloc, .{ .k = "zstt.input_size", .v = cfg.sensevoice.input_size });
