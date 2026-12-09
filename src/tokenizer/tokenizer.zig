@@ -20,6 +20,7 @@ pub const Tokenizer = struct {
     byte_encoder: [256][]const u8,
     byte_decoder: std.AutoHashMap(u21, u8),
     byte_level: bool = false,
+    sentencepiece: bool = false,
 
     pub fn deinit(self: *Tokenizer) void {
         self.vocab.deinit();
@@ -131,6 +132,7 @@ pub const Tokenizer = struct {
     }
 
     pub fn decode(self: *Tokenizer, ids: []const u32) LoadError![]u8 {
+        if (self.sentencepiece) return self.decodeSentencePiece(ids);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.alloc);
         for (ids) |id| {
@@ -151,6 +153,12 @@ pub const Tokenizer = struct {
                     continue;
                 };
                 const clen = @min(utf8Len(rest[0]), rest.len);
+                if (!self.byte_level and decoded == 0x2581) {
+                    // Metaspace-style vocab (e.g. Parakeet/Nemotron): U+2581 marks a space.
+                    out.append(self.alloc, ' ') catch return error.OutOfMemory;
+                    rest = rest[clen..];
+                    continue;
+                }
                 const mapped_byte: ?u8 = if (self.byte_level) self.byte_decoder.get(decoded) else null;
                 if (mapped_byte) |byte| {
                     out.append(self.alloc, byte) catch return error.OutOfMemory;
@@ -166,7 +174,51 @@ pub const Tokenizer = struct {
         defer out.deinit(self.alloc);
         return replaceInvalidUtf8(self.alloc, out.items) catch return error.OutOfMemory;
     }
+
+    fn decodeSentencePiece(self: *Tokenizer, ids: []const u32) LoadError![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.alloc);
+        for (ids) |id| {
+            const tok = self.tokenOf(id) orelse return error.MissingSpecialToken;
+            if (parseByteFallback(tok)) |byte| {
+                out.append(self.alloc, byte) catch return error.OutOfMemory;
+                continue;
+            }
+            var i: usize = 0;
+            while (i < tok.len) {
+                if (i + 2 < tok.len and tok[i] == 0xE2 and tok[i + 1] == 0x96 and tok[i + 2] == 0x81) {
+                    out.append(self.alloc, ' ') catch return error.OutOfMemory;
+                    i += 3;
+                } else {
+                    out.append(self.alloc, tok[i]) catch return error.OutOfMemory;
+                    i += 1;
+                }
+            }
+        }
+        var items = out.items;
+        if (items.len > 0 and items[0] == ' ') items = items[1..];
+        if (std.unicode.utf8ValidateSlice(items)) {
+            return self.alloc.dupe(u8, items) catch return error.OutOfMemory;
+        }
+        return replaceInvalidUtf8(self.alloc, items) catch return error.OutOfMemory;
+    }
 };
+
+/// Matches Nemotron/Parakeet language-tag tokens such as `<en-US>`, `<zh-CN>`.
+pub fn isLangTagToken(t: []const u8) bool {
+    if (t.len < 6 or t[0] != '<' or t[t.len - 1] != '>') return false;
+    const dash = std.mem.indexOfScalar(u8, t, '-') orelse return false;
+    if (dash < 3 or dash > 4) return false;
+    for (t[1..dash]) |c| {
+        if (c < 'a' or c > 'z') return false;
+    }
+    const region = t[dash + 1 .. t.len - 1];
+    if (region.len != 2) return false;
+    for (region) |c| {
+        if (c < 'A' or c > 'Z') return false;
+    }
+    return true;
+}
 
 pub fn replaceInvalidUtf8(alloc: std.mem.Allocator, bytes: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -381,7 +433,7 @@ pub fn fromTokenList(alloc: std.mem.Allocator, tokens: []const []const u8, merge
     var it = tok.vocab.iterator();
     while (it.next()) |e| {
         const t = e.key_ptr.*;
-        if (t.len >= 3 and t[0] == '<' and t[1] == '|') {
+        if ((t.len >= 3 and t[0] == '<' and t[1] == '|') or isLangTagToken(t)) {
             tok.specials.put(t, e.value_ptr.*) catch return error.OutOfMemory;
         }
     }
@@ -497,6 +549,98 @@ pub fn loadVocabMerges(alloc: std.mem.Allocator, vocab_src: []const u8, merges_s
     return tok;
 }
 
+fn readVarint(src: []const u8, pos: *usize) LoadError!u64 {
+    var result: u64 = 0;
+    var shift: u6 = 0;
+    while (pos.* < src.len and shift < 64) : (shift += 7) {
+        const byte = src[pos.*];
+        pos.* += 1;
+        result |= @as(u64, byte & 0x7f) << shift;
+        if (byte & 0x80 == 0) return result;
+    }
+    return error.InvalidHeader;
+}
+
+fn skipProtoField(src: []const u8, pos: *usize, wire: u64) LoadError!void {
+    switch (wire) {
+        0 => {
+            _ = try readVarint(src, pos);
+        },
+        1 => {
+            if (pos.* + 8 > src.len) return error.Truncated;
+            pos.* += 8;
+        },
+        2 => {
+            const len64 = try readVarint(src, pos);
+            if (len64 > src.len - pos.*) return error.Truncated;
+            pos.* += @intCast(len64);
+        },
+        5 => {
+            if (pos.* + 4 > src.len) return error.Truncated;
+            pos.* += 4;
+        },
+        else => return error.InvalidHeader,
+    }
+}
+
+/// Minimal SentencePiece `.bpe.model` (ModelProto) parser: extracts the
+/// `pieces` table (field 1, each a Piece message with piece=1/score=2/type=3).
+/// Decode-only; types: 1 NORMAL, 2 UNKNOWN, 3 CONTROL, 4 USER_DEFINED, 6 BYTE.
+pub fn loadSentencePiece(alloc: std.mem.Allocator, src: []const u8) LoadError!Tokenizer {
+    var tok = try emptyTokenizer(alloc);
+    errdefer tok.deinit();
+    tok.sentencepiece = true;
+    var pieces: std.ArrayList([]const u8) = .empty;
+    errdefer pieces.deinit(alloc);
+    var pos: usize = 0;
+    var next_id: u32 = 0;
+    while (pos < src.len) {
+        const tag = try readVarint(src, &pos);
+        const field = tag >> 3;
+        const wire = tag & 7;
+        if (field == 1 and wire == 2) {
+            const len64 = try readVarint(src, &pos);
+            if (len64 > src.len - pos) return error.Truncated;
+            const sub = src[pos..][0..@intCast(len64)];
+            pos += @intCast(len64);
+            var piece: []const u8 = "";
+            var ptype: u64 = 1;
+            var sp: usize = 0;
+            while (sp < sub.len) {
+                const stag = try readVarint(sub, &sp);
+                const sfield = stag >> 3;
+                const swire = stag & 7;
+                if (sfield == 1 and swire == 2) {
+                    const plen = try readVarint(sub, &sp);
+                    if (plen > sub.len - sp) return error.Truncated;
+                    piece = sub[sp..][0..@intCast(plen)];
+                    sp += @intCast(plen);
+                } else if (sfield == 3 and swire == 0) {
+                    ptype = try readVarint(sub, &sp);
+                } else {
+                    try skipProtoField(sub, &sp, swire);
+                }
+            }
+            if (piece.len == 0) return error.InvalidHeader;
+            const copy = alloc.dupe(u8, piece) catch return error.OutOfMemory;
+            tok.vocab.put(copy, next_id) catch return error.OutOfMemory;
+            const is_special = ptype == 2 or ptype == 3 or (piece.len >= 2 and piece[0] == '<' and piece[1] == '|');
+            if (is_special) tok.specials.put(copy, next_id) catch return error.OutOfMemory;
+            pieces.append(alloc, copy) catch return error.OutOfMemory;
+            next_id += 1;
+            if (next_id > 1_000_000) return error.InvalidHeader;
+        } else {
+            try skipProtoField(src, &pos, wire);
+        }
+    }
+    if (pieces.items.len == 0) return error.InvalidHeader;
+    const by_id = alloc.alloc(?[]const u8, pieces.items.len) catch return error.OutOfMemory;
+    for (by_id, pieces.items) |*slot, p| slot.* = p;
+    pieces.deinit(alloc);
+    tok.tokens_by_id = by_id;
+    return tok;
+}
+
 pub fn mergeAddedTokens(self: *Tokenizer, config_src: []const u8) LoadError!void {
     const root = json.parse(self.alloc, config_src) catch |e| switch (e) {
         error.InvalidJson => return error.InvalidHeader,
@@ -597,4 +741,41 @@ test "decode literal unicode tokens vs byte-level tokens" {
     try finishByIdTable(alloc, &bl, bl.vocab);
     const d3 = try bl.decode(&[_]u32{ 1, 0, 2 });
     try std.testing.expectEqualStrings("spä ten", d3);
+}
+
+test "sentencepiece protobuf load and decode" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    const putPiece = struct {
+        fn f(list: *std.ArrayList(u8), al: std.mem.Allocator, piece: []const u8, ptype: u8) !void {
+            var sub: std.ArrayList(u8) = .empty;
+            defer sub.deinit(al);
+            try sub.append(al, 0x0A);
+            try sub.append(al, @intCast(piece.len));
+            try sub.appendSlice(al, piece);
+            if (ptype != 1) {
+                try sub.appendSlice(al, &.{ 0x18, ptype });
+            }
+            try list.append(al, 0x0A);
+            try list.append(al, @intCast(sub.items.len));
+            try list.appendSlice(al, sub.items);
+        }
+    }.f;
+    try putPiece(&buf, alloc, "<unk>", 2);
+    try putPiece(&buf, alloc, "\u{2581}hello", 1);
+    try putPiece(&buf, alloc, "\u{2581}world", 1);
+    try putPiece(&buf, alloc, "<|en|>", 4);
+    var tok = try loadSentencePiece(alloc, buf.items);
+    try std.testing.expectEqual(@as(usize, 4), tok.vocabSize());
+    try std.testing.expect(tok.isSpecial(0));
+    try std.testing.expect(tok.isSpecial(3));
+    try std.testing.expect(!tok.isSpecial(1));
+    const dec = try tok.decode(&[_]u32{ 1, 2 });
+    try std.testing.expectEqualStrings("hello world", dec);
+    const dec_sp = try tok.decode(&[_]u32{ 3, 1 });
+    try std.testing.expectEqualStrings("<|en|> hello", dec_sp);
 }
