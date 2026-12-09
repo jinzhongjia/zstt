@@ -229,6 +229,7 @@ fn cmdMelDump(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
         .log_kind = .ln,
         .normalize = false,
         .per_bin_normalize = true,
+        .drop_last_frame = true,
         .pad_mode = .zero,
         .target_frames = opts.expect_frames,
     } else .{
