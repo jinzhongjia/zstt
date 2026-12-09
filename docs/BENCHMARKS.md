@@ -99,6 +99,10 @@ Notes:
   stepped one position at a time and streamed all weights per token).
 - Outputs on all 28 FLEURS clips are byte-identical before/after for
   Whisper and Cohere (CPU and GPU).
+- F32/BF16 GEMM, BF16 GEMV, and batched BF16 GEMV correctness against
+  CPU references is covered by dedicated tests in
+  `src/platform/vulkan.zig`, run by `zig build test` in a libc-linked
+  test module; they skip when no Vulkan ICD is present.
 
 ## A/B: Linux-side optimization series vs 310fb8d (this machine, 4 threads, best of 2)
 
