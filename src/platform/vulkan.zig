@@ -589,12 +589,15 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
     get_mem_props(phys, &mem_props);
 
     const spv = @embedFile("gemm.spv");
+    if (spv.len > 16384) return null;
+    var spv_buf: [16384]u8 align(4) = undefined;
+    @memcpy(spv_buf[0..spv.len], spv);
     const smci = VkShaderModuleCreateInfo{
         .s_type = ST_SHADER_MODULE_CREATE_INFO,
         .p_next = null,
         .flags = 0,
         .code_size = spv.len,
-        .p_code = @ptrCast(@alignCast(spv.ptr)),
+        .p_code = @ptrCast(&spv_buf),
     };
     var shader: VkShaderModule = undefined;
     if (fns.create_shader(device, &smci, null, &shader) != VK_SUCCESS) return null;
@@ -646,12 +649,15 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
     if (fns.create_pipelines(device, @ptrFromInt(0), 1, &pci, null, @ptrCast(&pipeline)) != VK_SUCCESS) return null;
     const makePipeline = struct {
         fn f(fns2: Fns, dev: VkDevice, lay: VkPipelineLayout, spirv: []const u8) ?VkPipeline {
+            if (spirv.len > 16384) return null;
+            var code_buf: [16384]u8 align(4) = undefined;
+            @memcpy(code_buf[0..spirv.len], spirv);
             const smci2 = VkShaderModuleCreateInfo{
                 .s_type = ST_SHADER_MODULE_CREATE_INFO,
                 .p_next = null,
                 .flags = 0,
                 .code_size = spirv.len,
-                .p_code = @ptrCast(@alignCast(spirv.ptr)),
+                .p_code = @ptrCast(&code_buf),
             };
             var mod2: VkShaderModule = undefined;
             if (fns2.create_shader(dev, &smci2, null, &mod2) != VK_SUCCESS) return null;
