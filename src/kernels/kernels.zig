@@ -551,6 +551,9 @@ fn expVec8(x: @Vector(8, f32)) @Vector(8, f32) {
 pub fn swiglu(out: []f32, gate: []const f32, up: []const f32) void {
     for (0..out.len) |i| out[i] = silu(gate[i]) * up[i];
 }
+pub fn reluInPlace(x: []f32) void {
+    for (x) |*v| v.* = @max(v.*, 0);
+}
 pub fn softmaxInPlace(x: []f32) void {
     if (x.len == 0) return;
     const V = @Vector(8, f32);
@@ -769,6 +772,61 @@ pub fn pointwiseConv2d(out: []f32, inp: []const f32, w: []const f32, bias: ?[]co
             var acc: f32 = bc;
             for (0..cin) |ic| acc += inp[ic * hw + p] * w[oc * cin + ic];
             out[oc * hw + p] = acc;
+        }
+    }
+}
+
+/// Causal Conv2D 3x3 stride2 with asymmetric padding (top/left 2, bottom/right 1),
+/// as in NeMo CausalConv2D (Nemotron ASR subsampling). Layouts are (C,H,W) channel-major.
+pub fn conv2dCausalS2(out: []f32, inp: []const f32, w: []const f32, cin: usize, cout: usize, h_in: usize, w_in: usize, bias: ?[]const f32) void {
+    const h_out = (h_in + 3 - 3) / 2 + 1;
+    const w_out = (w_in + 3 - 3) / 2 + 1;
+    for (0..cout) |oc| {
+        for (0..h_out) |oy| {
+            for (0..w_out) |ox| {
+                var acc: f32 = if (bias) |b| b[oc] else 0;
+                for (0..cin) |ic| {
+                    for (0..3) |ky| {
+                        const iy_signed: i64 = @as(i64, @intCast(oy * 2 + ky)) - 2;
+                        if (iy_signed < 0 or iy_signed >= @as(i64, @intCast(h_in))) continue;
+                        const iy: usize = @intCast(iy_signed);
+                        for (0..3) |kx| {
+                            const ix_signed: i64 = @as(i64, @intCast(ox * 2 + kx)) - 2;
+                            if (ix_signed < 0 or ix_signed >= @as(i64, @intCast(w_in))) continue;
+                            const ix: usize = @intCast(ix_signed);
+                            const widx = (((oc * cin + ic) * 3) + ky) * 3 + kx;
+                            acc += inp[(ic * h_in + iy) * w_in + ix] * w[widx];
+                        }
+                    }
+                }
+                out[(oc * h_out + oy) * w_out + ox] = acc;
+            }
+        }
+    }
+}
+
+/// Depthwise causal Conv2D 3x3 stride2, asymmetric padding (top/left 2, bottom/right 1).
+pub fn depthwiseConv2dCausalS2(out: []f32, inp: []const f32, w: []const f32, bias: ?[]const f32, channels: usize, h_in: usize, w_in: usize) void {
+    const h_out = (h_in + 3 - 3) / 2 + 1;
+    const w_out = (w_in + 3 - 3) / 2 + 1;
+    for (0..channels) |c| {
+        const bc: f32 = if (bias) |b| b[c] else 0;
+        for (0..h_out) |oy| {
+            for (0..w_out) |ox| {
+                var acc: f32 = bc;
+                for (0..3) |ky| {
+                    const iy_signed: i64 = @as(i64, @intCast(oy * 2 + ky)) - 2;
+                    if (iy_signed < 0 or iy_signed >= @as(i64, @intCast(h_in))) continue;
+                    const iy: usize = @intCast(iy_signed);
+                    for (0..3) |kx| {
+                        const ix_signed: i64 = @as(i64, @intCast(ox * 2 + kx)) - 2;
+                        if (ix_signed < 0 or ix_signed >= @as(i64, @intCast(w_in))) continue;
+                        const ix: usize = @intCast(ix_signed);
+                        acc += inp[(c * h_in + iy) * w_in + ix] * w[c * 9 + ky * 3 + kx];
+                    }
+                }
+                out[(c * h_out + oy) * w_out + ox] = acc;
+            }
         }
     }
 }

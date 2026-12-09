@@ -19,9 +19,14 @@ pub const Params = struct {
     preemphasis: f32 = 0,
     log_kind: LogKind = .log10,
     per_bin_normalize: bool = false,
+    kaldi_mel: bool = false,
+    window_hamming: bool = false,
+    snip_edges: bool = false,
+    remove_dc_frame: bool = false,
+    input_scale: f32 = 1.0,
 };
 
-pub const LogKind = enum { log10, ln };
+pub const LogKind = enum { log10, ln, ln_clamp };
 
 fn reflectIndex(idx: i64, len: usize) usize {
     if (len <= 1) return 0;
@@ -47,10 +52,45 @@ pub fn melToHz(m: f32) f32 {
     return 1000.0 * std.math.pow(f32, 6.4, (m - 15.0) / 27.0);
 }
 
+fn kaldiHzToMel(f: f32) f32 {
+    return 1127.0 * @log(1.0 + f / 700.0);
+}
+fn kaldiMelToHz(m: f32) f32 {
+    return 700.0 * (@exp(m / 1127.0) - 1.0);
+}
+
 pub fn buildFilterbank(alloc: std.mem.Allocator, p: Params) error{OutOfMemory}![]f32 {
     const n_freqs: usize = @as(usize, p.n_fft) / 2 + 1;
     const fb = try alloc.alloc(f32, @as(usize, p.n_mels) * n_freqs);
     @memset(fb, 0);
+    if (p.kaldi_mel) {
+        const mel_min = kaldiHzToMel(p.fmin);
+        const mel_max = kaldiHzToMel(p.fmax);
+        const n_pts: usize = @as(usize, p.n_mels) + 2;
+        const pts = try alloc.alloc(f32, n_pts);
+        defer alloc.free(pts);
+        for (0..n_pts) |i| {
+            const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n_pts - 1));
+            pts[i] = kaldiMelToHz(mel_min + t * (mel_max - mel_min));
+        }
+        const bin_hz: f32 = @as(f32, @floatFromInt(p.sample_rate)) / @as(f32, @floatFromInt(p.n_fft));
+        for (0..p.n_mels) |m| {
+            const left = pts[m];
+            const center = pts[m + 1];
+            const right = pts[m + 2];
+            for (0..n_freqs) |k| {
+                const hz = @as(f32, @floatFromInt(k)) * bin_hz;
+                var w: f32 = 0;
+                if (hz >= left and hz <= center and center > left) {
+                    w = (hz - left) / (center - left);
+                } else if (hz > center and hz <= right and right > center) {
+                    w = (right - hz) / (right - center);
+                }
+                fb[m * n_freqs + k] = w;
+            }
+        }
+        return fb;
+    }
     const mel_min = hzToMel(p.fmin);
     const mel_max = hzToMel(p.fmax);
     const n_pts: usize = @as(usize, p.n_mels) + 2;
@@ -87,20 +127,28 @@ pub fn naturalFrames(sample_count: usize, p: Params) usize {
 pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) error{OutOfMemory}!Mel {
     const n_fft: usize = p.n_fft;
     const hop: usize = p.hop;
+    const win_len0: usize = if (p.win_length == 0) n_fft else p.win_length;
     var frames = naturalFrames(samples.len, p);
+    if (p.snip_edges) {
+        frames = if (samples.len >= win_len0) 1 + (samples.len - win_len0) / hop else 1;
+    }
     if (p.drop_last_frame and frames > 1) frames -= 1;
     if (p.target_frames > 0) frames = p.target_frames;
     const n_freqs = n_fft / 2 + 1;
     const fb = try buildFilterbank(alloc, p);
     defer alloc.free(fb);
-    const win_len: usize = if (p.win_length == 0) n_fft else p.win_length;
+    const win_len: usize = win_len0;
     var src_samples = samples;
     var emphasized: ?[]f32 = null;
-    if (p.preemphasis != 0) {
+    if (p.input_scale != 1.0 or (p.preemphasis != 0 and !p.remove_dc_frame)) {
         const buf = try alloc.alloc(f32, samples.len);
         emphasized = buf;
         for (samples, 0..) |v, i| {
-            buf[i] = if (i == 0) v else v - p.preemphasis * samples[i - 1];
+            var scaled = v * p.input_scale;
+            if (p.preemphasis != 0 and !p.remove_dc_frame) {
+                scaled = if (i == 0) scaled else scaled - p.preemphasis * samples[i - 1] * p.input_scale;
+            }
+            buf[i] = scaled;
         }
         src_samples = buf;
     }
@@ -118,8 +166,13 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
     const win = try alloc.alloc(f32, win_len);
     defer alloc.free(win);
     for (0..win_len) |i| {
-        const denom: f32 = if (p.window_periodic) @floatFromInt(win_len) else @floatFromInt(@max(win_len - 1, 1));
-        win[i] = 0.5 - 0.5 * @cos(2.0 * std.math.pi * @as(f32, @floatFromInt(i)) / denom);
+        if (p.window_hamming) {
+            const denom: f32 = @floatFromInt(@max(win_len - 1, 1));
+            win[i] = 0.54 - 0.46 * @cos(2.0 * std.math.pi * @as(f32, @floatFromInt(i)) / denom);
+        } else {
+            const denom: f32 = if (p.window_periodic) @floatFromInt(win_len) else @floatFromInt(@max(win_len - 1, 1));
+            win[i] = 0.5 - 0.5 * @cos(2.0 * std.math.pi * @as(f32, @floatFromInt(i)) / denom);
+        }
     }
     const tw_table = try fft.buildTable(alloc, n_fft);
     defer alloc.free(tw_table);
@@ -127,14 +180,17 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
     const data = try alloc.alloc(f32, frames * @as(usize, p.n_mels));
     errdefer alloc.free(data);
     const half_win: usize = win_len / 2;
-    const fft_offset: usize = (n_fft - win_len) / 2;
+    const fft_offset: usize = if (p.snip_edges) 0 else (n_fft - win_len) / 2;
     const len_i64: i64 = @intCast(src_samples.len);
     const log_floor: f32 = switch (p.log_kind) {
         .log10 => @log10(@as(f32, 1e-10)),
         .ln => @log(@as(f32, 5.9604645e-8)),
+        .ln_clamp => @log(@as(f32, 1.1920929e-7)),
     };
+    const frame_buf = try alloc.alloc(f32, win_len);
+    defer alloc.free(frame_buf);
     for (0..frames) |t| {
-        const win_start: i64 = @as(i64, @intCast(t * hop)) - @as(i64, @intCast(half_win));
+        const win_start: i64 = if (p.snip_edges) @as(i64, @intCast(t * hop)) else @as(i64, @intCast(t * hop)) - @as(i64, @intCast(half_win));
         const win_end: i64 = win_start + @as(i64, @intCast(win_len));
         const fully_outside = (win_end <= 0 or win_start >= len_i64);
         const can_skip = fully_outside and (p.pad_mode == .zero or (p.pad_mode == .reflect_start and win_start >= len_i64));
@@ -159,7 +215,23 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
                     },
                 }
             }
-            buf_in[fft_offset + i] = .{ .re = v * win[i], .im = 0 };
+            frame_buf[i] = v;
+        }
+        if (p.remove_dc_frame) {
+            var mean: f32 = 0;
+            for (frame_buf) |v| mean += v;
+            mean /= @as(f32, @floatFromInt(win_len));
+            for (frame_buf) |*v| v.* -= mean;
+            if (p.preemphasis != 0) {
+                var i: usize = win_len;
+                while (i > 0) {
+                    i -= 1;
+                    frame_buf[i] -= p.preemphasis * (if (i == 0) frame_buf[0] else frame_buf[i - 1]);
+                }
+            }
+        }
+        for (0..win_len) |i| {
+            buf_in[fft_offset + i] = .{ .re = frame_buf[i] * win[i], .im = 0 };
         }
         fft.transformWithTable(buf_in, buf_out, scratch, tw_table);
         for (0..n_freqs) |k| {
@@ -172,6 +244,7 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
             data[t * @as(usize, p.n_mels) + m] = switch (p.log_kind) {
                 .log10 => @log10(@max(acc, 1e-10)),
                 .ln => @log(acc + 5.9604645e-8),
+                .ln_clamp => @log(@max(acc, 1.1920929e-7)),
             };
         }
     }

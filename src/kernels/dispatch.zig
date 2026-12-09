@@ -249,6 +249,9 @@ pub fn rmsNorm(out: []f32, in: []const f32, weight: []const f32, eps: f32) void 
 pub fn geluInPlace(x: []f32) void {
     kern.geluInPlace(x);
 }
+pub fn reluInPlace(x: []f32) void {
+    kern.reluInPlace(x);
+}
 pub fn siluInPlace(x: []f32) void {
     kern.siluInPlace(x);
 }
@@ -400,6 +403,12 @@ pub fn conv2dS2P1(out: []f32, inp: []const f32, w: []const f32, cin: usize, cout
 }
 pub fn depthwiseConv2dS2P1(out: []f32, inp: []const f32, w: []const f32, bias: ?[]const f32, channels: usize, h_in: usize, w_in: usize) void {
     kern.depthwiseConv2dS2P1(out, inp, w, bias, channels, h_in, w_in);
+}
+pub fn conv2dCausalS2(out: []f32, inp: []const f32, w: []const f32, cin: usize, cout: usize, h_in: usize, w_in: usize, bias: ?[]const f32) void {
+    kern.conv2dCausalS2(out, inp, w, cin, cout, h_in, w_in, bias);
+}
+pub fn depthwiseConv2dCausalS2(out: []f32, inp: []const f32, w: []const f32, bias: ?[]const f32, channels: usize, h_in: usize, w_in: usize) void {
+    kern.depthwiseConv2dCausalS2(out, inp, w, bias, channels, h_in, w_in);
 }
 pub fn pointwiseConv2d(out: []f32, inp: []const f32, w: []const f32, bias: ?[]const f32, cin: usize, cout: usize, h: usize, wdt: usize) void {
     kern.pointwiseConv2d(out, inp, w, bias, cin, cout, h, wdt);
