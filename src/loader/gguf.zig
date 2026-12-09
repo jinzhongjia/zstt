@@ -299,19 +299,20 @@ pub const WriteEntry = struct {
 };
 
 pub const MetaKV = struct { k: []const u8, v: i64 };
+pub const MetaStr = struct { k: []const u8, v: []const u8 };
 pub const MetaStrArray = struct { k: []const u8, values: []const []const u8 };
 
 pub fn writeGguf(alloc: std.mem.Allocator, architecture: []const u8, extra_meta: []const MetaKV, entries: []const WriteEntry) LoadError![]u8 {
-    return writeGgufMeta(alloc, architecture, extra_meta, &.{}, entries);
+    return writeGgufMeta(alloc, architecture, extra_meta, &.{}, &.{}, entries);
 }
 
-pub fn writeGgufMeta(alloc: std.mem.Allocator, architecture: []const u8, extra_meta: []const MetaKV, str_arrays: []const MetaStrArray, entries: []const WriteEntry) LoadError![]u8 {
+pub fn writeGgufMeta(alloc: std.mem.Allocator, architecture: []const u8, extra_meta: []const MetaKV, str_metas: []const MetaStr, str_arrays: []const MetaStrArray, entries: []const WriteEntry) LoadError![]u8 {
     var out_list: std.ArrayList(u8) = .empty;
     errdefer out_list.deinit(alloc);
     const w = &out_list;
     w.appendSlice(alloc, "GGUF") catch return error.OutOfMemory;
     putU32(alloc, w, 3);
-    putU64(alloc, w, @intCast(2 + extra_meta.len + str_arrays.len));
+    putU64(alloc, w, @intCast(2 + extra_meta.len + str_metas.len + str_arrays.len));
     putU64(alloc, w, @intCast(entries.len));
     putStr(alloc, w, "general.architecture");
     putU32(alloc, w, 8);
@@ -324,6 +325,11 @@ pub fn writeGgufMeta(alloc: std.mem.Allocator, architecture: []const u8, extra_m
         putU32(alloc, w, 5);
         putU32(alloc, w, @bitCast(@as(i32, @intCast(m.v))));
     }
+    for (str_metas) |m| {
+        putStr(alloc, w, m.k);
+        putU32(alloc, w, 8);
+        putStr(alloc, w, m.v);
+    }
     for (str_arrays) |sa| {
         putStr(alloc, w, sa.k);
         putU32(alloc, w, 9);
@@ -335,9 +341,9 @@ pub fn writeGgufMeta(alloc: std.mem.Allocator, architecture: []const u8, extra_m
     const offsets = alloc.alloc(u64, entries.len) catch return error.OutOfMemory;
     defer alloc.free(offsets);
     for (entries, 0..) |e, idx| {
+        offset = alignUp(offset, 32);
         offsets[idx] = offset;
         offset += entryBytes(e);
-        if (e.quantize_q8_0 and e.shape.len == 2) offset = alignUp(offset, 32);
     }
     for (entries, 0..) |e, eidx| {
         putStr(alloc, w, e.name);
@@ -449,6 +455,27 @@ test "gguf roundtrip f32 and q8" {
         try std.testing.expectApproxEqAbs(want, deq[i], 0.2);
         try std.testing.expectEqual(deq[i], wv.valueAtF32(i));
     }
+    const odd1 = [_]f32{ 1, 2, 3 };
+    const odd2 = [_]f32{ 4, 5, 6, 7, 8, 9, 10 };
+    const odd3 = [_]f32{ -1, -2 };
+    const e3 = [_]WriteEntry{
+        .{ .name = "odd1", .shape = &[_]usize{3}, .data = odd1[0..], .quantize_q8_0 = false },
+        .{ .name = "odd2", .shape = &[_]usize{7}, .data = odd2[0..], .quantize_q8_0 = false },
+        .{ .name = "odd3", .shape = &[_]usize{ 1, 2 }, .data = odd3[0..], .quantize_q8_0 = false },
+        .{ .name = "odd4", .shape = &[_]usize{ 2, 32 }, .data = big, .quantize_q8_0 = true },
+    };
+    const b3 = try writeGguf(a, "cohere_asr_v2", &.{}, e3[0..]);
+    defer a.free(b3);
+    var t4 = st.TensorTable.init(a);
+    defer t4.deinit();
+    var p4: Parsed = undefined;
+    try loadGguf(a, b3, &t4, &p4);
+    defer p4.meta.deinit();
+    try std.testing.expectEqual(@as(f32, 3), (t4.getRequired("odd1") catch unreachable).valueAtF32(2));
+    try std.testing.expectEqual(@as(f32, 10), (t4.getRequired("odd2") catch unreachable).valueAtF32(6));
+    try std.testing.expectEqual(@as(f32, -2), (t4.getRequired("odd3") catch unreachable).valueAtF32(1));
+    try std.testing.expectApproxEqAbs(@as(f32, -16), (t4.getRequired("odd4") catch unreachable).valueAtF32(0), 0.2);
+
     var bad = try a.dupe(u8, b2);
     defer a.free(bad);
     bad[0] = 'X';
