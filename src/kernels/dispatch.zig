@@ -99,6 +99,26 @@ fn matMulColFn(ctx: *MatMulCtx, j: usize) void {
     }
 }
 
+const MatMulBlockCtx = struct {
+    a: []const f32,
+    k: usize,
+    n: usize,
+    w: dt.TensorView,
+    bias: ?[]const f32,
+    out: []f32,
+    rows: usize,
+};
+
+fn matMulBlockFn(ctx: *MatMulBlockCtx, block: usize) void {
+    const c0 = block * 2;
+    const c1 = @min(c0 + 2, ctx.n);
+    if (ctx.w.dtype == .bf16) {
+        kern.matMulBlockBf16(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
+    } else {
+        kern.matMulBlockF32(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
+    }
+}
+
 pub fn matMulPar(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, threads: usize) void {
     const rows0 = @divTrunc(out.len, n);
     if (vulkan.shouldUse(rows0, k, n)) {
@@ -119,8 +139,21 @@ pub fn matMulPar(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]
         }
     }
     const rows = @divTrunc(out.len, n);
-    var ctx = MatMulCtx{ .a = a, .k = k, .n = n, .w = w, .bias = bias, .out = out, .rows = rows };
     const work = @as(u128, rows) * @as(u128, n) * @as(u128, k);
+    if ((w.dtype == .f32 or w.dtype == .bf16) and useSimd()) {
+        if (work < (1 << 21)) {
+            if (w.dtype == .bf16) {
+                kern.matMulBlockBf16(a, k, n, w, bias, out, 0, rows, 0, n);
+            } else {
+                kern.matMulBlockF32(a, k, n, w, bias, out, 0, rows, 0, n);
+            }
+            return;
+        }
+        var bctx = MatMulBlockCtx{ .a = a, .k = k, .n = n, .w = w, .bias = bias, .out = out, .rows = rows };
+        pool.parRows(MatMulBlockCtx, &bctx, (n + 1) / 2, threads, matMulBlockFn);
+        return;
+    }
+    var ctx = MatMulCtx{ .a = a, .k = k, .n = n, .w = w, .bias = bias, .out = out, .rows = rows };
     if (work < (1 << 21)) {
         for (0..n) |j| matMulColFn(&ctx, j);
         return;
@@ -130,6 +163,14 @@ pub fn matMulPar(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]
 
 pub fn matMul(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32) void {
     const rows = @divTrunc(out.len, n);
+    if (w.dtype == .f32 and useSimd()) {
+        kern.matMulBlockF32(a, k, n, w, bias, out, 0, rows, 0, n);
+        return;
+    }
+    if (w.dtype == .bf16 and useSimd()) {
+        kern.matMulBlockBf16(a, k, n, w, bias, out, 0, rows, 0, n);
+        return;
+    }
     for (0..rows) |i| {
         const row_out = out[i * n ..][0..n];
         if (useSimd()) {
@@ -355,4 +396,62 @@ test "scalar vs vec matvec equal" {
     matVec(w, x[0..], null, o4[0..], 4);
     try std.testing.expectEqualSlices(f32, o1[0..], o4[0..]);
     try std.testing.expectEqual(kern.dotI8Scalar(&[_]i8{ 1, -2, 3 }, &[_]i8{ 4, 5, -6 }), kern.dotI8Vec(&[_]i8{ 1, -2, 3 }, &[_]i8{ 4, 5, -6 }));
+}
+
+test "blocked f32 matmul matches scalar" {
+    const a = [_]f32{ 1, 2, 3, 0.5, -1, 2, 4, 4, 0, 1, -2, 3, 2, 2, 2, 2, -3, 1, 0, 5 };
+    const wdata = [_]f32{ 1, 0, -1, 2, 3, 0.5, 2, -2 };
+    const w = dt.TensorView{ .bytes = std.mem.sliceAsBytes(wdata[0..]), .dtype = .f32, .shape = .{ 2, 4, 0, 0 }, .ndim = 2 };
+    const bias = [_]f32{ 0.25, -0.5 };
+    var expect: [10]f32 = undefined;
+    kern.matMulScalar(a[0..], 4, 2, w, bias[0..], expect[0..]);
+    var got: [10]f32 = undefined;
+    kern.matMulBlockF32(a[0..], 4, 2, w, bias[0..], got[0..], 0, 5, 0, 2);
+    for (expect, got) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-5);
+    var sub: [10]f32 = @splat(9e9);
+    kern.matMulBlockF32(a[0..], 4, 2, w, bias[0..], sub[0..], 2, 5, 0, 2);
+    for (0..6) |idx| try std.testing.expectApproxEqAbs(expect[4 + idx], sub[4 + idx], 1e-5);
+    var got2: [10]f32 = undefined;
+    matMul(a[0..], 4, 2, w, bias[0..], got2[0..]);
+    for (expect, got2) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-5);
+    var got3: [10]f32 = undefined;
+    matMulPar(a[0..], 4, 2, w, bias[0..], got3[0..], 2);
+    for (expect, got3) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-5);
+
+    const alloc = std.testing.allocator;
+    const m2: usize = 9;
+    const k2: usize = 37;
+    const n2: usize = 5;
+    const a2 = try alloc.alloc(f32, m2 * k2);
+    defer alloc.free(a2);
+    const w2data = try alloc.alloc(f32, n2 * k2);
+    defer alloc.free(w2data);
+    for (a2, 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx)) * 0.7);
+    for (w2data, 0..) |*v, idx| v.* = @cos(@as(f32, @floatFromInt(idx)) * 1.3);
+    const w2 = dt.TensorView{ .bytes = std.mem.sliceAsBytes(w2data), .dtype = .f32, .shape = .{ n2, k2, 0, 0 }, .ndim = 2 };
+    const bias2 = [_]f32{ 0.1, -0.2, 0.3, 0, 1 };
+    const exp2 = try alloc.alloc(f32, m2 * n2);
+    defer alloc.free(exp2);
+    kern.matMulScalar(a2, k2, n2, w2, bias2[0..], exp2);
+    const got4 = try alloc.alloc(f32, m2 * n2);
+    defer alloc.free(got4);
+    matMulPar(a2, k2, n2, w2, bias2[0..], got4, 3);
+    for (exp2, got4) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-4);
+
+    const w2bf16 = try alloc.alloc(u8, n2 * k2 * 2);
+    defer alloc.free(w2bf16);
+    for (w2data, 0..) |v, idx| {
+        const bits: u32 = @bitCast(v);
+        const h: u16 = @truncate(bits >> 16);
+        w2bf16[idx * 2] = @truncate(h);
+        w2bf16[idx * 2 + 1] = @truncate(h >> 8);
+    }
+    const w2b = dt.TensorView{ .bytes = w2bf16, .dtype = .bf16, .shape = .{ n2, k2, 0, 0 }, .ndim = 2 };
+    const exp3 = try alloc.alloc(f32, m2 * n2);
+    defer alloc.free(exp3);
+    kern.matMulScalar(a2, k2, n2, w2b, bias2[0..], exp3);
+    const got5 = try alloc.alloc(f32, m2 * n2);
+    defer alloc.free(got5);
+    matMulPar(a2, k2, n2, w2b, bias2[0..], got5, 3);
+    for (exp3, got5) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-4);
 }
