@@ -1,0 +1,30 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) readonly buffer B { uint b[]; };
+layout(binding = 2) writeonly buffer C { float c[]; };
+layout(push_constant) uniform PC { uint N; uint K; } pc;
+shared float red[256];
+float bf16At(uint idx) {
+    uint packed = b[idx / 2];
+    uint hv = (idx % 2 == 0) ? (packed & 0xFFFFu) : (packed >> 16);
+    return uintBitsToFloat(hv << 16);
+}
+void main() {
+    uint lane = gl_LocalInvocationID.x % 32;
+    uint warp = gl_LocalInvocationID.x / 32;
+    uint row = gl_WorkGroupID.x * 8 + warp;
+    float acc = 0.0;
+    if (row < pc.N) {
+        for (uint k = lane; k < pc.K; k += 32) {
+            acc += a[k] * bf16At(row * pc.K + k);
+        }
+    }
+    red[gl_LocalInvocationID.x] = acc;
+    barrier();
+    for (uint stride = 16; stride > 0; stride >>= 1) {
+        if (lane < stride) red[warp * 32 + lane] += red[warp * 32 + lane + stride];
+        barrier();
+    }
+    if (lane == 0 && row < pc.N) c[row] = red[warp * 32];
+}

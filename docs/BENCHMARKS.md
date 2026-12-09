@@ -39,11 +39,15 @@ GPU only wins when GEMM work is large enough to amortize device init, buffer upl
 
 | Model | CPU (`--no-gpu`) | GPU auto |
 |---|---|---|
-| cohere-transcribe-2.0-nano | 1.64 s | 1.27 s |
-| Qwen3-ASR-0.6B | 6.07 s | 5.74 s |
+| cohere-transcribe-2.0-nano | 1.24 s | 1.28 s |
+| Qwen3-ASR-0.6B | 5.71 s | 5.90 s |
 
-Encoder projections are batched GEMMs in both models (GPU-eligible when large);
-autoregressive decoder steps stay on CPU.
+Encoder projections are batched GEMMs in both models. BF16 GEMM/GEMV GPU
+kernels exist (weights uploaded once, cached by host pointer) and engage
+above size thresholds; on this MoltenVK setup the win is within noise for
+Qwen/Cohere short clips (device-init overhead), while whisper full-padding
+and long audio win ~2x (table above). Native Windows/Linux Vulkan drivers
+have lower init/dispatch overhead than MoltenVK.
 
 ## Real-weight validation
 

@@ -1,0 +1,28 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) readonly buffer B { uint b[]; };
+layout(binding = 2) writeonly buffer C { float c[]; };
+layout(push_constant) uniform PC { uint M; uint N; uint K; } pc;
+shared float As[16][17];
+shared float Bs[16][17];
+float bf16At(uint idx) {
+    uint packed = b[idx / 2];
+    uint hv = (idx % 2 == 0) ? (packed & 0xFFFFu) : (packed >> 16);
+    return uintBitsToFloat(hv << 16);
+}
+void main() {
+    uint row = gl_GlobalInvocationID.y;
+    uint col = gl_GlobalInvocationID.x;
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    float acc = 0.0;
+    for (uint t = 0; t < pc.K; t += 16) {
+        As[ty][tx] = (row < pc.M && t + tx < pc.K) ? a[row * pc.K + t + tx] : 0.0;
+        Bs[ty][tx] = (t + ty < pc.K && col < pc.N) ? bf16At(col * pc.K + t + ty) : 0.0;
+        barrier();
+        for (uint k = 0; k < 16; k++) acc += As[ty][k] * Bs[k][tx];
+        barrier();
+    }
+    if (row < pc.M && col < pc.N) c[row * pc.N + col] = acc;
+}

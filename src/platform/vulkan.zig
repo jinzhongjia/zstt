@@ -355,6 +355,8 @@ const Gpu = struct {
     fns: Fns,
     mem_props: [4096]u8,
     pipeline: VkPipeline,
+    pipeline_bf16: VkPipeline,
+    pipeline_gemv: VkPipeline,
     layout: VkPipelineLayout,
     dsl: VkDescriptorSetLayout,
     dpool: VkDescriptorPool,
@@ -362,6 +364,7 @@ const Gpu = struct {
     cache_a: std.AutoHashMap(usize, BuiltBuf),
     cache_b: std.AutoHashMap(usize, BuiltBuf),
     cache_c: std.AutoHashMap(usize, BuiltBuf),
+    cache_w: std.AutoHashMap(usize, BuiltBuf),
     dset: VkDescriptorSet,
     bt_scratch: []f32 = &.{},
 };
@@ -608,6 +611,42 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
     };
     var pipeline: VkPipeline = undefined;
     if (fns.create_pipelines(device, @ptrFromInt(0), 1, &pci, null, @ptrCast(&pipeline)) != VK_SUCCESS) return null;
+    const makePipeline = struct {
+        fn f(fns2: Fns, dev: VkDevice, lay: VkPipelineLayout, spirv: []const u8) ?VkPipeline {
+            const smci2 = VkShaderModuleCreateInfo{
+                .s_type = ST_SHADER_MODULE_CREATE_INFO,
+                .p_next = null,
+                .flags = 0,
+                .code_size = spirv.len,
+                .p_code = @ptrCast(@alignCast(spirv.ptr)),
+            };
+            var mod2: VkShaderModule = undefined;
+            if (fns2.create_shader(dev, &smci2, null, &mod2) != VK_SUCCESS) return null;
+            const stage2 = VkPipelineShaderStageCreateInfo{
+                .s_type = ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .p_next = null,
+                .flags = 0,
+                .stage = STAGE_COMPUTE,
+                .module = mod2,
+                .p_name = "main",
+                .p_specialization_info = null,
+            };
+            const pci2 = VkComputePipelineCreateInfo{
+                .s_type = ST_COMPUTE_PIPELINE_CREATE_INFO,
+                .p_next = null,
+                .flags = 0,
+                .stage = stage2,
+                .layout = lay,
+                .base_pipeline_handle = @ptrFromInt(0),
+                .base_pipeline_index = -1,
+            };
+            var pipe2: VkPipeline = undefined;
+            if (fns2.create_pipelines(dev, @ptrFromInt(0), 1, &pci2, null, @ptrCast(&pipe2)) != VK_SUCCESS) return null;
+            return pipe2;
+        }
+    }.f;
+    const pipeline_bf16 = makePipeline(fns, device, layout, @embedFile("gemm_bf16.spv")) orelse return null;
+    const pipeline_gemv = makePipeline(fns, device, layout, @embedFile("gemv_bf16.spv")) orelse return null;
 
     const pool_size = VkDescriptorPoolSize{ .ty = DESC_STORAGE_BUFFER, .descriptor_count = 64 };
     const dpci = VkDescriptorPoolCreateInfo{
@@ -655,6 +694,8 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
         .fns = fns,
         .mem_props = mem_props,
         .pipeline = pipeline,
+        .pipeline_bf16 = pipeline_bf16,
+        .pipeline_gemv = pipeline_gemv,
         .layout = layout,
         .dsl = dsl,
         .dpool = dpool,
@@ -662,6 +703,7 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
         .cache_a = std.AutoHashMap(usize, BuiltBuf).init(alloc),
         .cache_b = std.AutoHashMap(usize, BuiltBuf).init(alloc),
         .cache_c = std.AutoHashMap(usize, BuiltBuf).init(alloc),
+        .cache_w = std.AutoHashMap(usize, BuiltBuf).init(alloc),
         .dset = dset0,
     };
 }
@@ -787,6 +829,148 @@ pub fn gemm(alloc: std.mem.Allocator, a: []const align(1) f32, b: []const align(
     if (g.fns.queue_wait(g.queue) != VK_SUCCESS) return false;
     @memcpy(std.mem.sliceAsBytes(c), bc.mapped[0..c.len * 4]);
     return true;
+}
+
+
+fn allocateBuffer(g: *Gpu, size: usize) ?BuiltBuf {
+    const bci = VkBufferCreateInfo{
+        .s_type = ST_BUFFER_CREATE_INFO,
+        .p_next = null,
+        .flags = 0,
+        .size = size,
+        .usage = BUFFER_USAGE_TRANSFER_SRC | BUFFER_USAGE_TRANSFER_DST | BUFFER_USAGE_STORAGE,
+        .sharing_mode = 0,
+        .queue_family_index_count = 0,
+        .p_queue_family_indices = undefined,
+    };
+    var buf: VkBuffer = undefined;
+    if (g.fns.create_buffer(g.device, &bci, null, &buf) != VK_SUCCESS) return null;
+    var reqm: VkMemoryRequirements = undefined;
+    g.fns.get_req(g.device, buf, &reqm);
+    const mt = findMemoryType(&g.mem_props, reqm.memory_type_bits, MEMORY_HOST_VISIBLE | MEMORY_HOST_COHERENT) orelse return null;
+    const mai = VkMemoryAllocateInfo{
+        .s_type = ST_MEMORY_ALLOCATE_INFO,
+        .p_next = null,
+        .allocation_size = reqm.size,
+        .memory_type_index = mt,
+    };
+    var mem: VkDeviceMemory = undefined;
+    if (g.fns.alloc_mem(g.device, &mai, null, &mem) != VK_SUCCESS) return null;
+    if (g.fns.bind_buffer(g.device, buf, mem, 0) != VK_SUCCESS) return null;
+    var mapped_ptr: ?*anyopaque = null;
+    if (g.fns.map_memory(g.device, mem, 0, WHOLE_SIZE, 0, &mapped_ptr) != VK_SUCCESS) return null;
+    return BuiltBuf{ .buffer = buf, .memory = mem, .mapped = @ptrCast(mapped_ptr.?), .size = size };
+}
+
+fn getWeightBuffer(g: *Gpu, host_bytes: []const u8) ?BuiltBuf {
+    const key = @intFromPtr(host_bytes.ptr);
+    if (g.cache_w.get(key)) |b| {
+        if (b.size == host_bytes.len) return b;
+    }
+    const b = allocateBuffer(g, host_bytes.len) orelse return null;
+    g.cache_w.put(key, b) catch {};
+    @memcpy(b.mapped[0..host_bytes.len], host_bytes);
+    return b;
+}
+
+fn recordAndSubmit(g: *Gpu, pipe: VkPipeline, a_buf: VkBuffer, b_buf: VkBuffer, c_buf: VkBuffer, pc: []const u32, groups_x: u32, groups_y: u32) bool {
+    const begin_info = VkCommandBufferBeginInfo{ .s_type = ST_COMMAND_BUFFER_BEGIN_INFO, .p_next = null, .flags = 0x1, .p_inheritance_info = null };
+    if (g.fns.begin_cb(g.cmdbuf, &begin_info) != VK_SUCCESS) return false;
+    const barriers = [_]VkBufferMemoryBarrier{
+        .{ .s_type = ST_BUFFER_MEMORY_BARRIER, .p_next = null, .src_access_mask = ACCESS_HOST_WRITE, .dst_access_mask = ACCESS_SHADER_READ, .src_queue_family_index = 0xFFFFFFFF, .dst_queue_family_index = 0xFFFFFFFF, .buffer = a_buf, .offset = 0, .size = WHOLE_SIZE },
+        .{ .s_type = ST_BUFFER_MEMORY_BARRIER, .p_next = null, .src_access_mask = ACCESS_HOST_WRITE, .dst_access_mask = ACCESS_SHADER_READ, .src_queue_family_index = 0xFFFFFFFF, .dst_queue_family_index = 0xFFFFFFFF, .buffer = b_buf, .offset = 0, .size = WHOLE_SIZE },
+    };
+    g.fns.cmd_barrier(g.cmdbuf, STAGE_HOST, STAGE_COMPUTE_SHADER, 0, 0, undefined, 2, @ptrCast(&barriers), 0, undefined);
+    g.fns.cmd_bind_pipeline(g.cmdbuf, 1, pipe);
+    g.fns.cmd_bind_ds(g.cmdbuf, 1, g.layout, 0, 1, @ptrCast(&g.dset), 0, undefined);
+    g.fns.cmd_push(g.cmdbuf, g.layout, STAGE_COMPUTE, 0, @intCast(pc.len * 4), @ptrCast(pc.ptr));
+    g.fns.cmd_dispatch(g.cmdbuf, groups_x, groups_y, 1);
+    const out_barrier = VkBufferMemoryBarrier{
+        .s_type = ST_BUFFER_MEMORY_BARRIER, .p_next = null, .src_access_mask = ACCESS_SHADER_WRITE, .dst_access_mask = ACCESS_HOST_READ,
+        .src_queue_family_index = 0xFFFFFFFF, .dst_queue_family_index = 0xFFFFFFFF, .buffer = c_buf, .offset = 0, .size = WHOLE_SIZE,
+    };
+    g.fns.cmd_barrier(g.cmdbuf, STAGE_COMPUTE_SHADER, STAGE_HOST, 0, 0, undefined, 1, @ptrCast(&out_barrier), 0, undefined);
+    if (g.fns.end_cb(g.cmdbuf) != VK_SUCCESS) return false;
+    const submit = VkSubmitInfo{
+        .s_type = ST_SUBMIT_INFO,
+        .p_next = null,
+        .wait_semaphore_count = 0,
+        .p_wait_semaphores = undefined,
+        .p_wait_dst_stage_mask = undefined,
+        .command_buffer_count = 1,
+        .p_command_buffers = &g.cmdbuf,
+        .signal_semaphore_count = 0,
+        .p_signal_semaphores = undefined,
+    };
+    if (g.fns.queue_submit(g.queue, 1, &submit, @ptrFromInt(0)) != VK_SUCCESS) return false;
+    if (g.fns.queue_wait(g.queue) != VK_SUCCESS) return false;
+    return true;
+}
+
+fn bindBuffers(g: *Gpu, ba: BuiltBuf, bb: BuiltBuf, bc: BuiltBuf) bool {
+    const infos = [_]VkDescriptorBufferInfo{
+        .{ .buffer = ba.buffer, .offset = 0, .range = WHOLE_SIZE },
+        .{ .buffer = bb.buffer, .offset = 0, .range = WHOLE_SIZE },
+        .{ .buffer = bc.buffer, .offset = 0, .range = WHOLE_SIZE },
+    };
+    var writes: [3]VkWriteDescriptorSet = undefined;
+    for (0..3) |i| {
+        writes[i] = .{
+            .s_type = ST_WRITE_DESCRIPTOR_SET,
+            .p_next = null,
+            .dst_set = g.dset,
+            .dst_binding = @intCast(i),
+            .dst_array_element = 0,
+            .descriptor_count = 1,
+            .descriptor_type = DESC_STORAGE_BUFFER,
+            .p_image_info = null,
+            .p_buffer_info = &infos[i],
+            .p_texel_buffer_view = null,
+        };
+    }
+    g.fns.update_ds(g.device, 3, &writes, 0, undefined);
+    return true;
+}
+
+pub fn gemvBf16(alloc: std.mem.Allocator, x: []const f32, w_bf16: []const u8, out: []f32) bool {
+    if (!supported) return false;
+    const n = out.len;
+    const k = x.len;
+    if (w_bf16.len != n * k * 2) return false;
+    const g = getGpu(alloc) orelse return false;
+    lockGpu();
+    defer unlockGpu();
+    const bw = getWeightBuffer(g, w_bf16) orelse return false;
+    const ba = getBuffer(g, &g.cache_a, x.len * 4) orelse return false;
+    const bc = getBuffer(g, &g.cache_c, out.len * 4) orelse return false;
+    @memcpy(ba.mapped[0..x.len * 4], std.mem.sliceAsBytes(x));
+    if (!bindBuffers(g, ba, bw, bc)) return false;
+    const pc = [_]u32{ @intCast(n), @intCast(k) };
+    if (!recordAndSubmit(g, g.pipeline_gemv, ba.buffer, bw.buffer, bc.buffer, &pc, @intCast((n + 7) / 8), 1)) return false;
+    @memcpy(std.mem.sliceAsBytes(out), bc.mapped[0..out.len * 4]);
+    return true;
+}
+
+pub fn gemmBf16(alloc: std.mem.Allocator, a: []const f32, b_bf16: []const u8, c: []f32, m: usize, k: usize, n: usize) bool {
+    if (!supported) return false;
+    if (b_bf16.len != n * k * 2) return false;
+    const g = getGpu(alloc) orelse return false;
+    lockGpu();
+    defer unlockGpu();
+    const bw = getWeightBuffer(g, b_bf16) orelse return false;
+    const ba = getBuffer(g, &g.cache_a, a.len * 4) orelse return false;
+    const bc = getBuffer(g, &g.cache_c, c.len * 4) orelse return false;
+    @memcpy(ba.mapped[0..a.len * 4], std.mem.sliceAsBytes(a));
+    if (!bindBuffers(g, ba, bw, bc)) return false;
+    const pc = [_]u32{ @intCast(m), @intCast(n), @intCast(k) };
+    if (!recordAndSubmit(g, g.pipeline_bf16, ba.buffer, bw.buffer, bc.buffer, &pc, @intCast((n + 15) / 16), @intCast((m + 15) / 16))) return false;
+    @memcpy(std.mem.sliceAsBytes(c), bc.mapped[0..c.len * 4]);
+    return true;
+}
+
+pub fn shouldUseGemv(rows: usize, cols: usize) bool {
+    if (!supported) return false;
+    return @as(u128, rows) * @as(u128, cols) >= (1 << 24);
 }
 
 pub fn shouldUse(m: usize, k: usize, n: usize) bool {

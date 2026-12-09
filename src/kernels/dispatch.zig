@@ -63,6 +63,14 @@ fn matVecRowFn(ctx: *MatVecCtx, row: usize) void {
 }
 
 pub fn matVec(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: []f32, threads: usize) void {
+    if (w.dtype == .bf16 and vulkan.shouldUseGemv(w.dim(0), w.dim(1))) {
+        if (vulkan.gemvBf16(std.heap.page_allocator, x, w.bytes, out)) {
+            if (bias) |b| {
+                for (0..out.len) |i| out[i] += b[i];
+            }
+            return;
+        }
+    }
     var ctx = MatVecCtx{ .w = w, .x = x, .bias = bias, .out = out };
     const work = @as(u128, w.dim(0)) * @as(u128, w.dim(1));
     if (work < (1 << 21)) {
@@ -93,9 +101,15 @@ fn matMulColFn(ctx: *MatMulCtx, j: usize) void {
 
 pub fn matMulPar(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, threads: usize) void {
     const rows0 = @divTrunc(out.len, n);
-    if (w.dtype == .f32 and vulkan.shouldUse(rows0, k, n)) {
-        const wf: []const align(1) f32 = @ptrCast(w.bytes[0 .. n * k * 4]);
-        if (vulkan.gemm(std.heap.page_allocator, a[0..rows0 * k], wf, out[0..rows0 * n], rows0, k, n)) {
+    if (vulkan.shouldUse(rows0, k, n)) {
+        var done = false;
+        if (w.dtype == .f32) {
+            const wf: []const align(1) f32 = @ptrCast(w.bytes[0 .. n * k * 4]);
+            done = vulkan.gemm(std.heap.page_allocator, a[0..rows0 * k], wf, out[0..rows0 * n], rows0, k, n);
+        } else if (w.dtype == .bf16) {
+            done = vulkan.gemmBf16(std.heap.page_allocator, a[0..rows0 * k], w.bytes, out[0..rows0 * n], rows0, k, n);
+        }
+        if (done) {
             if (bias) |b| {
                 for (0..rows0) |i| {
                     for (0..n) |j| out[i * n + j] += b[j];
