@@ -45,7 +45,7 @@ fn buildToyWhisper(alloc: std.mem.Allocator) !ToyBundle {
         fn f(list: *std.ArrayList(zstt.safetensors.TestEntry), a: std.mem.Allocator, name: []const u8, n: usize, seedp: *u32) !void {
             const data = try a.alloc(f32, n);
             for (data) |*v| v.* = 1.0 + lcg(seedp) * 0.01;
-            try list.append(a, .{ .name = name, .shape = &.{n}, .data = data });
+            try list.append(a, .{ .name = name, .shape = try a.dupe(usize, &.{n}), .data = data });
         }
     }.f;
     const lin = struct {
