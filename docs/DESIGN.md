@@ -13,7 +13,9 @@ validated at load; malformed files return errors, never panic.
   zero-copy from mmap (POSIX) / `CreateFileMapping` (Windows) / caller buffer
   (WASM). F32/F16/BF16 tensors; non-float buffers are skipped after bounds checks.
 - GGUF v2/v3 read/write (F32/F16/BF16/Q8_0/Q4_0/Q4_K). `zstt quantize` writes
-  Q8_0 rows, embedding tokenizer tokens/merges so a single `.gguf` runs alone.
+  Q8_0 rows (`--f32` keeps everything F32), embedding tokenizer
+  tokens/merges so a single `.gguf` runs alone. GGUF load/export is
+  Whisper-only for now.
 - `config.json` drives everything (family detection by `model_type`).
   No model token ids or vocabularies are hard-coded; special tokens are
   resolved by name at load.
