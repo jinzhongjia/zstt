@@ -837,7 +837,7 @@ pub fn gemm(alloc: std.mem.Allocator, a: []const align(1) f32, b: []const align(
     g.fns.cmd_bind_ds(g.cmdbuf, 1, g.layout, 0, 1, @ptrCast(&dset), 0, undefined);
     const pc = [_]u32{ @intCast(m), @intCast(n), @intCast(k) };
     g.fns.cmd_push(g.cmdbuf, g.layout, STAGE_COMPUTE, 0, 12, @ptrCast(&pc));
-    g.fns.cmd_dispatch(g.cmdbuf, @intCast((n + 15) / 16), @intCast((m + 15) / 16), 1);
+    g.fns.cmd_dispatch(g.cmdbuf, @intCast((n + 15) / 16), @intCast((m + 31) / 32), 1);
     const out_barrier = VkBufferMemoryBarrier{
         .s_type = ST_BUFFER_MEMORY_BARRIER, .p_next = null, .src_access_mask = ACCESS_SHADER_WRITE, .dst_access_mask = ACCESS_HOST_READ,
         .src_queue_family_index = 0xFFFFFFFF, .dst_queue_family_index = 0xFFFFFFFF, .buffer = bc.buffer, .offset = 0, .size = WHOLE_SIZE,
@@ -995,7 +995,7 @@ pub fn gemmBf16(alloc: std.mem.Allocator, a: []const f32, b_bf16: []const u8, c:
     @memcpy(ba.mapped[0..a.len * 4], std.mem.sliceAsBytes(a));
     if (!bindBuffers(g, ba, bw, bc)) return false;
     const pc = [_]u32{ @intCast(m), @intCast(n), @intCast(k) };
-    if (!recordAndSubmit(g, g.pipeline_bf16, ba.buffer, bw.buffer, bc.buffer, &pc, @intCast((n + 15) / 16), @intCast((m + 15) / 16))) return false;
+    if (!recordAndSubmit(g, g.pipeline_bf16, ba.buffer, bw.buffer, bc.buffer, &pc, @intCast((n + 15) / 16), @intCast((m + 31) / 32))) return false;
     invalidateBuf(g, bc);
     @memcpy(std.mem.sliceAsBytes(c), bc.mapped[0..c.len * 4]);
     return true;
