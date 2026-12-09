@@ -203,37 +203,31 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
     const vbuf = try alloc.alloc(f32, t2 * d);
     const abuf = try alloc.alloc(f32, t2 * d);
     const tmp = try alloc.alloc(f32, d);
+    const tmp_all = try alloc.alloc(f32, t2 * d);
     const ff = self.dFF();
-    const fbuf = try alloc.alloc(f32, ff);
+    const fbuf = try alloc.alloc(f32, t2 * ff);
     if (debug_dump) dumpStats("enc.conv+pos", x);
     for (self.enc_layers, 0..) |*layer, li| {
-        // self-attn（Pre-LN）
+        // self-attn（Pre-LN），投影批处理为整体 matmul
         for (0..t2) |t| {
             dispatch.layerNorm(tmp, x[t * d ..][0..d], layer.ln1_w, layer.ln1_b, 1e-5);
             @memcpy(hbuf[t * d ..][0..d], tmp);
         }
-        for (0..t2) |t| {
-            const row = hbuf[t * d ..][0..d];
-            dispatch.matVec(layer.self_attn.q_w, row, layer.self_attn.q_b, qbuf[t * d ..][0..d], threads);
-            dispatch.matVec(layer.self_attn.k_w, row, layer.self_attn.k_b, kbuf[t * d ..][0..d], threads);
-            dispatch.matVec(layer.self_attn.v_w, row, layer.self_attn.v_b, vbuf[t * d ..][0..d], threads);
-        }
+        dispatch.matMulPar(hbuf, d, d, layer.self_attn.q_w, layer.self_attn.q_b, qbuf, threads);
+        dispatch.matMulPar(hbuf, d, d, layer.self_attn.k_w, layer.self_attn.k_b, kbuf, threads);
+        dispatch.matMulPar(hbuf, d, d, layer.self_attn.v_w, layer.self_attn.v_b, vbuf, threads);
         common.attention(abuf, qbuf, kbuf, vbuf, t2, t2, d, self.cfg.encoder_heads, false, 0, scores);
-        for (0..t2) |t| {
-            dispatch.matVec(layer.self_attn.o_w, abuf[t * d ..][0..d], layer.self_attn.o_b, tmp, threads);
-            dispatch.addInPlace(x[t * d ..][0..d], tmp);
-        }
+        dispatch.matMulPar(abuf, d, d, layer.self_attn.o_w, layer.self_attn.o_b, tmp_all, threads);
+        dispatch.addInPlace(x, tmp_all);
         // MLP（Pre-LN：final_layer_norm 在 MLP 前，HF 命名）
         for (0..t2) |t| {
             dispatch.layerNorm(tmp, x[t * d ..][0..d], layer.ln2_w, layer.ln2_b, 1e-5);
             @memcpy(hbuf[t * d ..][0..d], tmp);
         }
-        for (0..t2) |t| {
-            dispatch.matVec(layer.fc1_w, hbuf[t * d ..][0..d], layer.fc1_b, fbuf, threads);
-            dispatch.geluInPlace(fbuf);
-            dispatch.matVec(layer.fc2_w, fbuf, layer.fc2_b, tmp, threads);
-            dispatch.addInPlace(x[t * d ..][0..d], tmp);
-        }
+        dispatch.matMulPar(hbuf, d, ff, layer.fc1_w, layer.fc1_b, fbuf, threads);
+        dispatch.geluInPlace(fbuf);
+        dispatch.matMulPar(fbuf, ff, d, layer.fc2_w, layer.fc2_b, tmp_all, threads);
+        dispatch.addInPlace(x, tmp_all);
         if (debug_dump) {
             var tag_buf: [32]u8 = undefined;
             const tag = std.fmt.bufPrint(&tag_buf, "enc.layer{d}", .{li}) catch "enc.layer?";
@@ -390,10 +384,10 @@ pub fn transcribe(
     // 预计算 cross KV：K/V 直接由 encoder 输出投影（encoder_attn_layer_norm 只作用于 decoder 状态的 Q 路径）。
     for (self.dec_layers, 0..) |*layer, li| {
         const ca = layer.cross_attn orelse continue;
-        for (0..enc.len) |t| {
-            common.linearCached(ca.k_w, ca.k_b, enc.data[t * d ..][0..d], stt.cross_k[(li * enc.len + t) * d ..][0..d], params.threads);
-            common.linearCached(ca.v_w, ca.v_b, enc.data[t * d ..][0..d], stt.cross_v[(li * enc.len + t) * d ..][0..d], params.threads);
-        }
+        const ck_slice = stt.cross_k[li * enc.len * d ..][0..enc.len * d];
+        const cv_slice = stt.cross_v[li * enc.len * d ..][0..enc.len * d];
+        dispatch.matMulPar(enc.data, d, d, ca.k_w, ca.k_b, ck_slice, params.threads);
+        dispatch.matMulPar(enc.data, d, d, ca.v_w, ca.v_b, cv_slice, params.threads);
     }
     const vocab: usize = self.cfg.vocab_size;
     const logits = try alloc.alloc(f32, vocab);

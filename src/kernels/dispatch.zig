@@ -69,6 +69,37 @@ pub fn matVec(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: []f32, 
     pool.parRows(MatVecCtx, &ctx, w.dim(0), threads, matVecRowFn);
 }
 
+pub const MatMulCtx = struct {
+    a: []const f32,
+    k: usize,
+    n: usize,
+    w: dt.TensorView,
+    bias: ?[]const f32,
+    out: []f32,
+    rows: usize,
+};
+
+fn matMulColFn(ctx: *MatMulCtx, j: usize) void {
+    const bj: f32 = if (ctx.bias) |b| b[j] else 0;
+    for (0..ctx.rows) |i| {
+        const v = if (useSimd()) kern.matVecRowVec(ctx.w, ctx.a[i * ctx.k ..][0..ctx.k], null, &ctx.out[i * ctx.n + j], j) else kern.matVecRowScalar(ctx.w, ctx.a[i * ctx.k ..][0..ctx.k], null, &ctx.out[i * ctx.n + j], j);
+        _ = v;
+        ctx.out[i * ctx.n + j] += bj;
+    }
+}
+
+/// Batched matmul out[M×N] = A[M×K]·W^T + bias，输出列并行（线程数不改变结果）。
+pub fn matMulPar(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, threads: usize) void {
+    const rows = @divTrunc(out.len, n);
+    var ctx = MatMulCtx{ .a = a, .k = k, .n = n, .w = w, .bias = bias, .out = out, .rows = rows };
+    const work = @as(u128, rows) * @as(u128, n) * @as(u128, k);
+    if (work < (1 << 21)) {
+        for (0..n) |j| matMulColFn(&ctx, j);
+        return;
+    }
+    pool.parRows(MatMulCtx, &ctx, n, threads, matMulColFn);
+}
+
 pub fn matMul(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32) void {
     const rows = @divTrunc(out.len, n);
     for (0..rows) |i| {
