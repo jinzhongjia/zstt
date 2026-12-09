@@ -158,9 +158,40 @@ pub const Tokenizer = struct {
                 rest = rest[clen..];
             }
         }
-        return out.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+        if (std.unicode.utf8ValidateSlice(out.items)) {
+            return out.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+        }
+        defer out.deinit(self.alloc);
+        return replaceInvalidUtf8(self.alloc, out.items) catch return error.OutOfMemory;
     }
 };
+
+pub fn replaceInvalidUtf8(alloc: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 0;
+        if (n != 0 and i + n <= bytes.len) {
+            if (std.unicode.utf8Decode(bytes[i..][0..n])) |_| {
+                try out.appendSlice(alloc, bytes[i..][0..n]);
+                i += n;
+                continue;
+            } else |_| {}
+        }
+        try out.appendSlice(alloc, "\u{FFFD}");
+        i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "replaceInvalidUtf8 keeps valid text and replaces stray bytes" {
+    const a = std.testing.allocator;
+    const fixed = try replaceInvalidUtf8(a, "\xec\x97\xb0\x93\xa4 ok\xe4\xbd");
+    defer a.free(fixed);
+    try std.testing.expectEqualStrings("\u{C5F0}\u{FFFD}\u{FFFD} ok\u{FFFD}\u{FFFD}", fixed);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(fixed));
+}
 
 pub fn parseByteFallback(tok: []const u8) ?u8 {
     if (tok.len != 6) return null;
