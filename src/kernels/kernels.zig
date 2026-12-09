@@ -466,6 +466,45 @@ pub fn conv2dS2P1(
     // GELU 在模型层统一施加（此处不做，便于与 HF Conv2d+GELU 分层对照）。
 }
 
+/// Depthwise Conv2D 3x3 stride2 pad1（Cohere subsampling）：in[C][H][W]，w[C][9]。
+pub fn depthwiseConv2dS2P1(out: []f32, inp: []const f32, w: []const f32, bias: ?[]const f32, channels: usize, h_in: usize, w_in: usize) void {
+    const h_out = (h_in + 2 - 3) / 2 + 1;
+    const w_out = (w_in + 2 - 3) / 2 + 1;
+    for (0..channels) |c| {
+        const bc: f32 = if (bias) |b| b[c] else 0;
+        for (0..h_out) |oy| {
+            for (0..w_out) |ox| {
+                var acc: f32 = bc;
+                for (0..3) |ky| {
+                    const iy_signed: i64 = @as(i64, @intCast(oy * 2 + ky)) - 1;
+                    if (iy_signed < 0 or iy_signed >= @as(i64, @intCast(h_in))) continue;
+                    const iy: usize = @intCast(iy_signed);
+                    for (0..3) |kx| {
+                        const ix_signed: i64 = @as(i64, @intCast(ox * 2 + kx)) - 1;
+                        if (ix_signed < 0 or ix_signed >= @as(i64, @intCast(w_in))) continue;
+                        const ix: usize = @intCast(ix_signed);
+                        acc += inp[(c * h_in + iy) * w_in + ix] * w[c * 9 + ky * 3 + kx];
+                    }
+                }
+                out[(c * h_out + oy) * w_out + ox] = acc;
+            }
+        }
+    }
+}
+
+/// Pointwise Conv2D 1x1：in[Cin][H][W] → out[Cout][H][W]，w[Cout][Cin]。
+pub fn pointwiseConv2d(out: []f32, inp: []const f32, w: []const f32, bias: ?[]const f32, cin: usize, cout: usize, h: usize, wdt: usize) void {
+    const hw = h * wdt;
+    for (0..cout) |oc| {
+        const bc: f32 = if (bias) |b| b[oc] else 0;
+        for (0..hw) |p| {
+            var acc: f32 = bc;
+            for (0..cin) |ic| acc += inp[ic * hw + p] * w[oc * cin + ic];
+            out[oc * hw + p] = acc;
+        }
+    }
+}
+
 test "dot and norms" {
     const a = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
     const b = [_]f32{ 1, 0, 1, 0, 1, 0, 1, 0, 1 };

@@ -486,10 +486,20 @@ pub fn mergeAddedTokens(self: *Tokenizer, config_src: []const u8) LoadError!void
     if (root.get("added_tokens_decoder")) |atd| {
         if (atd.* == .object) {
             for (atd.object) |f| {
+                // 格式 A（Whisper tokenizer_config）：{"<|en|>": 50259}
                 if (f.value.asInt()) |idv| {
                     if (idv < 0) continue;
                     const name = try decStr(self.alloc, f.key);
                     self.specials.put(name, @intCast(idv)) catch return error.OutOfMemory;
+                    continue;
+                }
+                // 格式 B（Qwen tokenizer_config）：{"151644": {"content": "<|im_start|>", ...}}
+                if (f.value.get("content")) |c| {
+                    if (c.asString()) |content| {
+                        const idv = std.fmt.parseInt(u32, f.key, 10) catch continue;
+                        const name = try decStr(self.alloc, content);
+                        self.specials.put(name, idv) catch return error.OutOfMemory;
+                    }
                 }
             }
         }

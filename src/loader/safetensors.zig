@@ -76,7 +76,6 @@ pub fn loadSafetensorsFile(alloc: std.mem.Allocator, file_bytes: []const u8, tab
         if (info != .object) return error.InvalidHeader;
         const dtype_name = (info.get("dtype") orelse return error.InvalidHeader).asString() orelse return error.InvalidHeader;
         const dtype = dt.DType.fromSafetensors(dtype_name);
-        if (dtype == .unknown) return error.UnsupportedDtype;
         const shape_val = info.get("shape") orelse return error.InvalidHeader;
         if (shape_val.* != .array) return error.InvalidHeader;
         if (shape_val.array.len > max_ndim) return error.InvalidHeader;
@@ -94,6 +93,8 @@ pub fn loadSafetensorsFile(alloc: std.mem.Allocator, file_bytes: []const u8, tab
         const start: usize = @intCast(start_i);
         const end: usize = @intCast(end_i);
         if (data_base +| end > file_bytes.len) return error.OffsetOutOfBounds;
+        // 非浮点缓冲张量（如 BatchNorm num_batches_tracked 的 I64）推理不需要，校验边界后跳过。
+        if (dtype == .unknown) continue;
         var view = dt.TensorView{
             .bytes = file_bytes[data_base + start .. data_base + end],
             .dtype = dtype,

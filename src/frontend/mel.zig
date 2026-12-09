@@ -19,7 +19,14 @@ pub const Params = struct {
     drop_last_frame: bool = false,
     normalize: bool = true, // 动态范围 +(x+4)/4；某些前端（Cohere）构造时可关（仍执行 log10）
     pad_mode: PadMode = .zero, // whisper=reflect_start（pad_or_trim 后左 reflect）、qwen=reflect_both、cohere=zero
+    win_length: u32 = 0, // 0 = n_fft；Cohere 为 400（n_fft=512）
+    window_periodic: bool = true, // false = 对称窗（Cohere）
+    preemphasis: f32 = 0, // Cohere 0.97
+    log_kind: LogKind = .log10, // Cohere 用自然对数 + 2^-24 守护
+    per_bin_normalize: bool = false, // Cohere：逐 bin 时间均值/方差归一化（掩码最后一帧）
 };
+
+pub const LogKind = enum { log10, ln };
 
 fn reflectIndex(idx: i64, len: usize) usize {
     if (len <= 1) return 0;
@@ -94,6 +101,19 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
     const n_freqs = n_fft / 2 + 1;
     const fb = try buildFilterbank(alloc, p);
     defer alloc.free(fb);
+    const win_len: usize = if (p.win_length == 0) n_fft else p.win_length;
+    // 预加重（Cohere）：y[0]=x[0]，y[n]=x[n]-a·x[n-1]。
+    var src_samples = samples;
+    var emphasized: ?[]f32 = null;
+    if (p.preemphasis != 0) {
+        const buf = try alloc.alloc(f32, samples.len);
+        emphasized = buf;
+        for (samples, 0..) |v, i| {
+            buf[i] = if (i == 0) v else v - p.preemphasis * samples[i - 1];
+        }
+        src_samples = buf;
+    }
+    defer if (emphasized) |b| alloc.free(b);
 
     const buf_in = try alloc.alloc(fft.C32, n_fft);
     defer alloc.free(buf_in);
@@ -104,47 +124,53 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
     const power = try alloc.alloc(f32, n_freqs);
     defer alloc.free(power);
 
-    const win = try alloc.alloc(f32, n_fft);
+    const win = try alloc.alloc(f32, win_len);
     defer alloc.free(win);
-    for (0..n_fft) |i| {
-        // 周期 Hann
-        win[i] = 0.5 - 0.5 * @cos(2.0 * std.math.pi * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n_fft)));
+    for (0..win_len) |i| {
+        // Hann：周期（whisper/qwen）或对称（cohere, periodic=False）
+        const denom: f32 = if (p.window_periodic) @floatFromInt(win_len) else @floatFromInt(@max(win_len - 1, 1));
+        win[i] = 0.5 - 0.5 * @cos(2.0 * std.math.pi * @as(f32, @floatFromInt(i)) / denom);
     }
     const tw_table = try fft.buildTable(alloc, n_fft);
     defer alloc.free(tw_table);
 
     const data = try alloc.alloc(f32, frames * @as(usize, p.n_mels));
     errdefer alloc.free(data);
-    const half: usize = n_fft / 2;
-    const len_i64: i64 = @intCast(samples.len);
+    const half_win: usize = win_len / 2;
+    const fft_offset: usize = (n_fft - win_len) / 2;
+    const len_i64: i64 = @intCast(src_samples.len);
+    const log_floor: f32 = switch (p.log_kind) {
+        .log10 => @log10(@as(f32, 1e-10)),
+        .ln => @log(@as(f32, 5.9604645e-8)),
+    };
     for (0..frames) |t| {
         // 窗口与信号区间无交集且填充模式不会映回信号时整帧为零：直接填 log 地板值。
-        const win_start: i64 = @as(i64, @intCast(t * hop)) - @as(i64, @intCast(half));
-        const win_end: i64 = win_start + @as(i64, @intCast(n_fft));
+        const win_start: i64 = @as(i64, @intCast(t * hop)) - @as(i64, @intCast(half_win));
+        const win_end: i64 = win_start + @as(i64, @intCast(win_len));
         const fully_outside = (win_end <= 0 or win_start >= len_i64);
         const can_skip = fully_outside and (p.pad_mode == .zero or (p.pad_mode == .reflect_start and win_start >= len_i64));
         if (can_skip) {
-            const log_floor: f32 = @log10(@as(f32, 1e-10));
             for (0..p.n_mels) |m| data[t * @as(usize, p.n_mels) + m] = log_floor;
             continue;
         }
-        for (0..n_fft) |i| {
-            const src_signed: i64 = @as(i64, @intCast(t * hop + i)) - @as(i64, @intCast(half));
+        for (buf_in) |*x| x.* = .{};
+        for (0..win_len) |i| {
+            const src_signed: i64 = win_start + @as(i64, @intCast(i));
             var v: f32 = 0;
             if (src_signed >= 0 and src_signed < len_i64) {
-                v = samples[@intCast(src_signed)];
-            } else if (samples.len > 0) {
+                v = src_samples[@intCast(src_signed)];
+            } else if (src_samples.len > 0) {
                 switch (p.pad_mode) {
                     .zero => {},
                     .reflect_start => if (src_signed < 0) {
-                        v = samples[reflectIndex(src_signed, samples.len)];
+                        v = src_samples[reflectIndex(src_signed, src_samples.len)];
                     },
                     .reflect_both => {
-                        v = samples[reflectIndex(src_signed, samples.len)];
+                        v = src_samples[reflectIndex(src_signed, src_samples.len)];
                     },
                 }
             }
-            buf_in[i] = .{ .re = v * win[i], .im = 0 };
+            buf_in[fft_offset + i] = .{ .re = v * win[i], .im = 0 };
         }
         fft.transformWithTable(buf_in, buf_out, scratch, tw_table);
         for (0..n_freqs) |k| {
@@ -154,10 +180,36 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
             var acc: f32 = 0;
             const row = fb[m * n_freqs ..][0..n_freqs];
             for (row, 0..) |wgt, k| acc += wgt * power[k];
-            data[t * @as(usize, p.n_mels) + m] = @log10(@max(acc, 1e-10));
+            data[t * @as(usize, p.n_mels) + m] = switch (p.log_kind) {
+                .log10 => @log10(@max(acc, 1e-10)),
+                .ln => @log(acc + 5.9604645e-8),
+            };
         }
     }
-    if (p.normalize and data.len > 0) {
+    if (p.per_bin_normalize and data.len > 0) {
+        // 与 CohereAsrFeatureExtractor 一致：有效帧数 = floor(len/hop)（最后一帧被掩码清零），
+        // 逐 bin 计算均值与方差（分母 T-1），y=(x-mean)/(std+1e-5)，掩码外帧置 0。
+        const valid: usize = if (p.target_frames > 0) frames else @min(frames, src_samples.len / @max(hop, 1));
+        if (valid > 1) {
+            for (0..p.n_mels) |m| {
+                var mean: f32 = 0;
+                for (0..valid) |t| mean += data[t * @as(usize, p.n_mels) + m];
+                mean /= @as(f32, @floatFromInt(valid));
+                var varr: f32 = 0;
+                for (0..valid) |t| {
+                    const dv = data[t * @as(usize, p.n_mels) + m] - mean;
+                    varr += dv * dv;
+                }
+                varr /= @as(f32, @floatFromInt(valid - 1));
+                const denom = @sqrt(varr) + 1e-5;
+                for (0..valid) |t| {
+                    const idx = t * @as(usize, p.n_mels) + m;
+                    data[idx] = (data[idx] - mean) / denom;
+                }
+                for (valid..frames) |t| data[t * @as(usize, p.n_mels) + m] = 0;
+            }
+        }
+    } else if (p.normalize and data.len > 0) {
         var mx: f32 = data[0];
         for (data) |v| mx = @max(mx, v);
         const floor_v = mx - 8.0;

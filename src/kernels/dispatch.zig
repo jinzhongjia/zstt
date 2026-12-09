@@ -123,6 +123,12 @@ pub fn depthwiseConv1d(out: []f32, inp: []const f32, w: []const f32, channels: u
 pub fn conv2dS2P1(out: []f32, inp: []const f32, w: []const f32, cin: usize, cout: usize, h_in: usize, w_in: usize, bias: ?[]const f32) void {
     kern.conv2dS2P1(out, inp, w, cin, cout, h_in, w_in, bias);
 }
+pub fn depthwiseConv2dS2P1(out: []f32, inp: []const f32, w: []const f32, bias: ?[]const f32, channels: usize, h_in: usize, w_in: usize) void {
+    kern.depthwiseConv2dS2P1(out, inp, w, bias, channels, h_in, w_in);
+}
+pub fn pointwiseConv2d(out: []f32, inp: []const f32, w: []const f32, bias: ?[]const f32, cin: usize, cout: usize, h: usize, wdt: usize) void {
+    kern.pointwiseConv2d(out, inp, w, bias, cin, cout, h, wdt);
+}
 
 test "scalar vs vec matvec equal" {
     const wdata = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };

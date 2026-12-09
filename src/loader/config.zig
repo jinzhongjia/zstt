@@ -29,13 +29,23 @@ pub const WhisperCfg = struct {
 };
 
 pub const CohereCfg = struct {
-    d_model: u32 = 0,
+    d_model: u32 = 0, // encoder hidden_size
     encoder_layers: u32 = 0,
     decoder_layers: u32 = 0,
     encoder_heads: u32 = 0,
     decoder_heads: u32 = 0,
     decoder_kv_heads: u32 = 0,
-    head_dim: u32 = 0,
+    head_dim: u32 = 0, // decoder head_dim
+    enc_head_dim: u32 = 0, // encoder head_dim（0 时由 d_model/heads 推导）
+    dec_d_model: u32 = 0, // decoder hidden_size
+    enc_intermediate: u32 = 0,
+    dec_intermediate: u32 = 0,
+    enc_eps: f64 = 1e-6,
+    dec_eps: f64 = 1e-6,
+    conv_kernel: u32 = 9,
+    subsample_channels: u32 = 256,
+    subsample_kernel: u32 = 3,
+    subsample_stride: u32 = 2,
     n_mels: u32 = 128,
     vocab_size: u32 = 0,
     rope_theta: f64 = 10000,
@@ -177,30 +187,52 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             cfg.frontend.n_mels = cfg.whisper.n_mels;
         },
         .cohere_asr_v2 => {
-            const ac = subObj(root, "audio_config") orelse root;
-            const tc = subObj(root, "text_config") orelse root;
+            // 真实结构：encoder_config / decoder_config（旧 audio_config/text_config 兜底）。
+            const ac = subObj(root, "encoder_config") orelse subObj(root, "audio_config") orelse root;
+            const tc = subObj(root, "decoder_config") orelse subObj(root, "text_config") orelse root;
+            const rope_theta_enc = blk: {
+                if (subObj(ac, "rope_parameters")) |rp| break :blk floatField(rp, "rope_theta", 10000);
+                break :blk floatField(ac, "rope_theta", 10000);
+            };
             cfg.cohere = .{
-                .d_model = try uintAny(ac, &.{ "d_model", "hidden_size" }, try uintAny(tc, &.{"hidden_size"}, 0)),
+                .d_model = try uintAny(ac, &.{ "d_model", "hidden_size" }, 0),
                 .encoder_layers = try uintAny(ac, &.{ "encoder_layers", "num_hidden_layers", "num_layers" }, 0),
                 .decoder_layers = try uintAny(tc, &.{ "decoder_layers", "num_hidden_layers", "num_layers" }, 0),
                 .encoder_heads = try uintAny(ac, &.{ "encoder_attention_heads", "num_attention_heads", "attention_heads" }, 0),
                 .decoder_heads = try uintAny(tc, &.{ "decoder_attention_heads", "num_attention_heads", "attention_heads" }, 0),
                 .decoder_kv_heads = try uintAny(tc, &.{"num_key_value_heads"}, 0),
                 .head_dim = try uintAny(tc, &.{"head_dim"}, 0),
+                .dec_d_model = try uintAny(tc, &.{ "hidden_size", "d_model" }, 0),
+                .enc_intermediate = try uintAny(ac, &.{"intermediate_size"}, 0),
+                .dec_intermediate = try uintAny(tc, &.{"intermediate_size"}, 0),
+                .enc_eps = floatField(ac, "rms_norm_eps", 1e-6),
+                .dec_eps = floatField(tc, "rms_norm_eps", 1e-6),
+                .conv_kernel = try uintAny(ac, &.{"conv_kernel_size"}, 9),
+                .subsample_channels = try uintAny(ac, &.{"subsampling_conv_channels"}, 256),
+                .subsample_kernel = try uintAny(ac, &.{"subsampling_conv_kernel_size"}, 3),
+                .subsample_stride = try uintAny(ac, &.{"subsampling_conv_stride"}, 2),
                 .n_mels = try uintAny(ac, &.{"num_mel_bins"}, 128),
-                .vocab_size = try uintAny(tc, &.{"vocab_size"}, 0),
-                .rope_theta = floatField(tc, "rope_theta", 10000),
+                .vocab_size = try uintAny(tc, &.{"vocab_size"}, try uintField(root, "vocab_size", 0)),
+                .rope_theta = rope_theta_enc,
             };
+            if (cfg.cohere.head_dim == 0 and cfg.cohere.decoder_heads != 0 and cfg.cohere.dec_d_model != 0) {
+                cfg.cohere.head_dim = cfg.cohere.dec_d_model / cfg.cohere.decoder_heads;
+            }
+            if (cfg.cohere.encoder_heads != 0 and cfg.cohere.d_model != 0) {
+                cfg.cohere.enc_head_dim = cfg.cohere.d_model / cfg.cohere.encoder_heads;
+            }
             cfg.frontend.n_mels = cfg.cohere.n_mels;
         },
         .qwen3_asr => {
-            const ac = subObj(root, "audio_config") orelse root;
-            const tc = subObj(root, "text_config") orelse root;
+            // 真实结构：thinker_config.{audio_config,text_config}（顶层 audio/text_config 兜底）。
+            const thinker = subObj(root, "thinker_config") orelse root;
+            const ac = subObj(thinker, "audio_config") orelse subObj(root, "audio_config") orelse root;
+            const tc = subObj(thinker, "text_config") orelse subObj(root, "text_config") orelse root;
             cfg.qwen = .{
                 .audio_d_model = try uintAny(ac, &.{ "d_model", "hidden_size" }, 0),
                 .audio_layers = try uintAny(ac, &.{ "encoder_layers", "num_hidden_layers", "num_layers" }, 0),
-                .audio_heads = try uintAny(ac, &.{"num_attention_heads"}, 0),
-                .conv_channels = try uintAny(ac, &.{ "conv_dim", "conv_channels", "out_channels" }, 480),
+                .audio_heads = try uintAny(ac, &.{ "encoder_attention_heads", "num_attention_heads" }, 0),
+                .conv_channels = try uintAny(ac, &.{ "downsample_hidden_size", "conv_dim", "conv_channels", "out_channels" }, 480),
                 .vocab_size = try uintAny(tc, &.{"vocab_size"}, 0),
                 .hidden_size = try uintAny(tc, &.{ "hidden_size", "d_model" }, 0),
             };
@@ -208,9 +240,13 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             cfg.qwen.text_heads = try uintAny(tc, &.{"num_attention_heads"}, 0);
             cfg.qwen.text_kv_heads = try uintAny(tc, &.{"num_key_value_heads"}, 0);
             cfg.qwen.head_dim = try uintAny(tc, &.{"head_dim"}, 0);
-            cfg.qwen.rope_theta = floatField(tc, "rope_theta", 1000000);
+            cfg.qwen.rope_theta = blk: {
+                if (subObj(tc, "rope_parameters")) |rp| break :blk floatField(rp, "rope_theta", 1000000);
+                break :blk floatField(tc, "rope_theta", 1000000);
+            };
             cfg.qwen.rms_eps = floatField(tc, "rms_norm_eps", 1e-6);
-            cfg.frontend.n_mels = 128;
+            cfg.qwen.chunk_frames = try uintAny(ac, &.{"n_window"}, 50) * 2;
+            cfg.frontend.n_mels = try uintAny(ac, &.{"num_mel_bins"}, 128);
         },
         .unknown => unreachable,
     }
