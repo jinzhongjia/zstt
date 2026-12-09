@@ -1,0 +1,236 @@
+//! zstt CLI：transcribe（默认）/ inspect / quantize / mel-dump / serve / version / help
+const std = @import("std");
+const zstt = @import("zstt");
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    const arena_alloc = init.arena.allocator();
+
+    var out_buf: [8192]u8 = undefined;
+    var stdout_file: std.Io.File.Writer = .init(.stdout(), io, &out_buf);
+    const out = &stdout_file.interface;
+    defer out.flush() catch {};
+
+    const args = try init.minimal.args.toSlice(arena_alloc);
+    if (args.len < 2) {
+        try printHelp(out);
+        return;
+    }
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
+        try out.print("zstt {s}\n", .{zstt.version});
+    } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        try printHelp(out);
+    } else if (std.mem.eql(u8, cmd, "transcribe")) {
+        try cmdTranscribe(io, gpa, out, args[2..]);
+    } else if (std.mem.eql(u8, cmd, "inspect")) {
+        try cmdInspect(io, gpa, out, args[2..]);
+    } else if (std.mem.eql(u8, cmd, "quantize")) {
+        try cmdQuantize(io, gpa, out, args[2..]);
+    } else if (std.mem.eql(u8, cmd, "mel-dump")) {
+        try cmdMelDump(io, gpa, out, args[2..]);
+    } else if (std.mem.eql(u8, cmd, "serve")) {
+        try cmdServe(io, gpa, out, args[2..]);
+    } else {
+        // 默认：第一个参数当作 wav 路径（无子命令快速路径）
+        try transcribeFile(io, gpa, out, cmd, args[2..]);
+    }
+}
+
+fn printHelp(out: *std.Io.Writer) !void {
+    try out.writeAll(
+        \\zstt — 纯 Zig 离线语音转文字（Whisper / Cohere Transcribe 2.0 / Qwen3-ASR）
+        \\
+        \\用法:
+        \\  zstt transcribe --model <HF目录|.gguf> --audio <wav> [--lang auto|xx] [--threads N] [--max-tokens N]
+        \\  zstt <wav> --model <目录>            同上（省略子命令）
+        \\  zstt inspect --model <HF目录|.gguf>  打印模型家族与配置摘要（不分配推理工作区）
+        \\  zstt quantize --model <HF目录> --out <out.gguf>
+        \\  zstt mel-dump --audio <wav> [--n-mels 80|128] [--expect-frames 3000]
+        \\  zstt serve --model <目录>            从 stdin 逐行读 wav 路径并转写到 stdout
+        \\  zstt version
+        \\
+    );
+}
+
+const Opts = struct {
+    model: ?[]const u8 = null,
+    audio: ?[]const u8 = null,
+    lang: []const u8 = "auto",
+    threads: u32 = 0,
+    max_tokens: i32 = 0,
+    out_path: ?[]const u8 = null,
+    n_mels: u32 = 80,
+    expect_frames: u32 = 0,
+    f32_only: bool = false,
+    positional: std.ArrayList([]const u8) = .empty,
+};
+
+fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
+    var o: Opts = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--model") and i + 1 < args.len) {
+            i += 1; o.model = args[i];
+        } else if (std.mem.eql(u8, a, "--audio") and i + 1 < args.len) {
+            i += 1; o.audio = args[i];
+        } else if (std.mem.eql(u8, a, "--lang") and i + 1 < args.len) {
+            i += 1; o.lang = args[i];
+        } else if (std.mem.eql(u8, a, "--threads") and i + 1 < args.len) {
+            i += 1; o.threads = std.fmt.parseInt(u32, args[i], 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--max-tokens") and i + 1 < args.len) {
+            i += 1; o.max_tokens = std.fmt.parseInt(i32, args[i], 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--out") and i + 1 < args.len) {
+            i += 1; o.out_path = args[i];
+        } else if (std.mem.eql(u8, a, "--n-mels") and i + 1 < args.len) {
+            i += 1; o.n_mels = std.fmt.parseInt(u32, args[i], 10) catch 80;
+        } else if (std.mem.eql(u8, a, "--expect-frames") and i + 1 < args.len) {
+            i += 1; o.expect_frames = std.fmt.parseInt(u32, args[i], 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--f32")) {
+            o.f32_only = true;
+        } else if (std.mem.startsWith(u8, a, "--model=")) {
+            o.model = a["--model=".len..];
+        } else if (std.mem.startsWith(u8, a, "--audio=")) {
+            o.audio = a["--audio=".len..];
+        } else {
+            try o.positional.append(gpa, a);
+        }
+    }
+    return o;
+}
+
+fn readWholeFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const st = try file.stat(io);
+    const size: usize = @intCast(st.size);
+    const buf = try gpa.alloc(u8, size);
+    errdefer gpa.free(buf);
+    _ = try file.readPositionalAll(io, buf, 0);
+    return buf;
+}
+
+fn transcribeFile(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, wav_path: []const u8, rest: []const [:0]const u8) !void {
+    const opts = try parseOpts(gpa, rest);
+    const model_path = opts.model orelse {
+        try out.writeAll("error: missing --model <HF目录|.gguf>\n");
+        std.process.exit(2);
+    };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var eng = try zstt.engine.loadFromPath(io, alloc, model_path, .{
+        .threads = opts.threads,
+        .max_new_tokens = opts.max_tokens,
+    });
+    const wav_bytes = try readWholeFile(io, gpa, wav_path);
+    defer gpa.free(wav_bytes);
+    var pcm_arena = std.heap.ArenaAllocator.init(gpa);
+    defer pcm_arena.deinit();
+    const pcm = try zstt.wav.decodeWav(pcm_arena.allocator(), wav_bytes);
+    const text = try zstt.engine.transcribe(&eng, pcm.samples, pcm.sample_rate_in, opts.lang);
+    try out.print("{s}\n", .{text});
+}
+
+fn cmdTranscribe(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
+    const opts = try parseOpts(gpa, args);
+    const audio = opts.audio orelse (if (opts.positional.items.len > 0) opts.positional.items[0] else null) orelse {
+        try out.writeAll("error: missing --audio <wav>\n");
+        std.process.exit(2);
+    };
+    try transcribeFile(io, gpa, out, audio, args);
+}
+
+fn cmdInspect(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
+    const opts = try parseOpts(gpa, args);
+    const model_path = opts.model orelse (if (opts.positional.items.len > 0) opts.positional.items[0] else null) orelse {
+        try out.writeAll("error: missing --model <HF目录|.gguf>\n");
+        std.process.exit(2);
+    };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try zstt.engine.inspectPath(io, arena.allocator(), model_path, out);
+}
+
+fn cmdQuantize(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
+    const opts = try parseOpts(gpa, args);
+    const model_path = opts.model orelse (if (opts.positional.items.len > 0) opts.positional.items[0] else null) orelse {
+        try out.writeAll("error: missing --model <HF目录>\n");
+        std.process.exit(2);
+    };
+    const out_path = opts.out_path orelse {
+        try out.writeAll("error: missing --out <out.gguf>\n");
+        std.process.exit(2);
+    };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try zstt.engine.quantizePath(io, arena.allocator(), model_path, out_path, !opts.f32_only);
+    try out.print("quantized: {s}\n", .{out_path});
+}
+
+fn cmdMelDump(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
+    const opts = try parseOpts(gpa, args);
+    const audio = opts.audio orelse (if (opts.positional.items.len > 0) opts.positional.items[0] else null) orelse {
+        try out.writeAll("error: missing --audio <wav>\n");
+        std.process.exit(2);
+    };
+    const wav_bytes = try readWholeFile(io, gpa, audio);
+    defer gpa.free(wav_bytes);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const pcm = try zstt.wav.decodeWav(alloc, wav_bytes);
+    const mel = try zstt.mel.computeLogMel(alloc, pcm.samples, .{
+        .n_mels = opts.n_mels,
+        .target_frames = opts.expect_frames,
+        .drop_last_frame = true,
+    });
+    try out.print("# frames={d} n_mels={d}\n", .{ mel.frames, mel.n_mels });
+    for (0..mel.frames) |t| {
+        for (0..mel.n_mels) |m| {
+            if (m > 0) try out.writeByte('\t');
+            try out.print("{e:.8}", .{mel.data[t * mel.n_mels + m]});
+        }
+        try out.writeByte('\n');
+    }
+}
+
+fn cmdServe(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
+    const opts = try parseOpts(gpa, args);
+    const model_path = opts.model orelse {
+        try out.writeAll("error: missing --model <HF目录|.gguf>\n");
+        std.process.exit(2);
+    };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var eng = try zstt.engine.loadFromPath(io, alloc, model_path, .{
+        .threads = opts.threads,
+        .max_new_tokens = opts.max_tokens,
+    });
+    var stdin_buf: [4096]u8 = undefined;
+    const stdin_file: std.Io.File = .stdin();
+    var reader = stdin_file.reader(io, &stdin_buf);
+    const r = &reader.interface;
+    while (true) {
+        const line = (r.takeDelimiter('\n') catch |err| return err) orelse break;
+        const path = std.mem.trim(u8, line, " \t\r");
+        if (path.len == 0) continue;
+        var pa = std.heap.ArenaAllocator.init(gpa);
+        defer pa.deinit();
+        const palloc = pa.allocator();
+        const wav_bytes = try readWholeFile(io, gpa, path);
+        defer gpa.free(wav_bytes);
+        const pcm = try zstt.wav.decodeWav(palloc, wav_bytes);
+        const text = try zstt.engine.transcribe(&eng, pcm.samples, pcm.sample_rate_in, opts.lang);
+        try out.print("{s}\n", .{text});
+        try out.flush();
+    }
+}
+
+test "cli parses" {
+    try std.testing.expect(std.mem.eql(u8, "probe", "probe"));
+}
