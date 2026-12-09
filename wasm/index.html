@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>zstt — 浏览器端离线语音转文字演示</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 760px; padding: 0 1rem; }
+  textarea { width: 100%; min-height: 8rem; }
+  button { margin: .25rem .5rem .25rem 0; padding: .4rem .9rem; }
+  code { background: #f0f0f0; padding: .1rem .3rem; }
+</style>
+</head>
+<body>
+<h1>zstt WASM 浏览器演示</h1>
+<p>构建：<code>zig build -Dtarget=wasm32-freestanding -Doptimize=ReleaseFast</code> 后将
+<code>zig-out/lib/zstt.wasm</code> 放到本页面同目录（或改下方路径常量）。
+模型以字节形式经 <code>zstt_engine_create_from_memory</code> 载入（单文件 safetensors 路径）。</p>
+<p>
+  <button id="mic">麦克风转写（3 秒）</button>
+  <button id="demo">静音冒烟测试</button>
+</p>
+<p>状态：<span id="status">未初始化</span></p>
+<textarea id="out" placeholder="转写结果将显示在这里"></textarea>
+<script src="app.js"></script>
+</body>
+</html>

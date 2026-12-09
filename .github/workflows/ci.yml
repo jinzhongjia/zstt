@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-and-cross:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig 0.17.1
+        shell: bash
+        run: |
+          if ! command -v zig >/dev/null 2>&1; then
+            OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+            ARCH="$(uname -m)"
+            case "$ARCH" in arm64|aarch64) ARCH=aarch64 ;; x86_64) ARCH=x86_64 ;; esac
+            curl -fsSL "https://ziglang.org/download/0.17.1/zig-$ARCH-$OS-0.17.1.tar.xz" -o /tmp/zig.tar.xz
+            tar -xf /tmp/zig.tar.xz -C /tmp
+            echo "/tmp/zig-$ARCH-$OS-0.17.1" >> "$GITHUB_PATH"
+          fi
+          zig version
+      - name: Unit + integration tests
+        run: zig build test --summary all
+      - name: Native release build
+        run: zig build -Doptimize=ReleaseFast
+      - name: Cross-compile matrix
+        shell: bash
+        run: |
+          set -e
+          for t in x86_64-windows-gnu aarch64-macos x86_64-macos x86_64-linux-musl aarch64-linux-musl wasm32-freestanding wasm32-wasi; do
+            echo "== $t =="
+            zig build -Dtarget=$t -Doptimize=ReleaseFast
+          done
+      - name: Parity scripts (stdlib only)
+        run: |
+          zig build -Doptimize=ReleaseFast
+          python3 tools/parity_loader.py
+          python3 tools/parity_mel.py
+      - name: C ABI smoke (host only)
+        if: runner.os == 'macOS'
+        run: |
+          cc -Iinclude examples/c/smoke.c -Lzig-out/lib -lzstt -Wl,-rpath,$PWD/zig-out/lib -o /tmp/zstt_c_smoke
+          /tmp/zstt_c_smoke
