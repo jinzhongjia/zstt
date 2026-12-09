@@ -317,6 +317,7 @@ fn melParamsFor(self: *Engine) melmod.Params {
         },
         .cohere_asr_v2 => {
             p.n_mels = self.config.cohere.n_mels;
+            p.drop_last_frame = true;
             p.pad_mode = .zero;
             p.n_fft = 512;
             p.win_length = 400;
