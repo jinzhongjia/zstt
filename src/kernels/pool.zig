@@ -17,12 +17,18 @@ pub fn cpuCount() usize {
 fn Worker(comptime Ctx: type) type {
     return struct {
         ctx: *Ctx,
-        start: usize,
-        end: usize,
+        n: usize,
+        block: usize,
+        next: *std.atomic.Value(usize),
         row_fn: *const fn (*Ctx, usize) void,
         fn run(self: *@This()) void {
-            var i = self.start;
-            while (i < self.end) : (i += 1) self.row_fn(self.ctx, i);
+            while (true) {
+                const start = self.next.fetchAdd(self.block, .monotonic);
+                if (start >= self.n) break;
+                const end = @min(start + self.block, self.n);
+                var i = start;
+                while (i < end) : (i += 1) self.row_fn(self.ctx, i);
+            }
         }
     };
 }
@@ -35,50 +41,35 @@ pub fn parRows(comptime Ctx: type, ctx: *Ctx, n: usize, threads: usize, comptime
         return;
     }
     if (want > n) want = n;
+    const block = @max(1, (n + want * 4 - 1) / (want * 4));
+    var next = std.atomic.Value(usize).init(0);
     const W = Worker(Ctx);
     const row_ptr: *const fn (*Ctx, usize) void = row_fn;
     var workers: std.ArrayList(W) = .empty;
     defer workers.deinit(std.heap.page_allocator);
     var handles: std.ArrayList(std.Thread) = .empty;
     defer handles.deinit(std.heap.page_allocator);
-    const chunk = (n + want - 1) / want;
-    workers.ensureTotalCapacity(std.heap.page_allocator, want) catch {
+    workers.ensureTotalCapacity(std.heap.page_allocator, want - 1) catch {
         for (0..n) |i| row_fn(ctx, i);
         return;
     };
-    handles.ensureTotalCapacity(std.heap.page_allocator, want) catch {
+    handles.ensureTotalCapacity(std.heap.page_allocator, want - 1) catch {
         for (0..n) |i| row_fn(ctx, i);
         return;
     };
-    var done_up_to: usize = 0;
-    var spawned_all = true;
-    {
-        var t: usize = 0;
-        while (t < want) : (t += 1) {
-            const start = t * chunk;
-            if (start >= n) break;
-            const end = @min(start + chunk, n);
-            workers.append(std.heap.page_allocator, .{ .ctx = ctx, .start = start, .end = end, .row_fn = row_ptr }) catch {
-                spawned_all = false;
-                break;
-            };
-            const ti = workers.items.len - 1;
-            const h = std.Thread.spawn(.{}, W.run, .{&workers.items[ti]}) catch {
-                spawned_all = false;
-                break;
-            };
-            handles.append(std.heap.page_allocator, h) catch {
-                spawned_all = false;
-                break;
-            };
-            done_up_to = end;
-        }
+    var w = W{ .ctx = ctx, .n = n, .block = block, .next = &next, .row_fn = row_ptr };
+    var t: usize = 1;
+    while (t < want) : (t += 1) {
+        workers.append(std.heap.page_allocator, .{ .ctx = ctx, .n = n, .block = block, .next = &next, .row_fn = row_ptr }) catch break;
+        const ti = workers.items.len - 1;
+        const h = std.Thread.spawn(.{}, W.run, .{&workers.items[ti]}) catch break;
+        handles.append(std.heap.page_allocator, h) catch {
+            h.join();
+            break;
+        };
     }
+    w.run();
     for (handles.items) |h| h.join();
-    if (!spawned_all) {
-        var i = done_up_to;
-        while (i < n) : (i += 1) row_fn(ctx, i);
-    }
 }
 
 test "parRows determinism" {
