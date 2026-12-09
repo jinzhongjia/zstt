@@ -630,6 +630,7 @@ pub fn transcribe(
         if (common.isEos(params.eos_ids, next)) break;
         try out_ids.append(alloc, next);
         try history.append(alloc, next);
+        if (common.isDegenerateLoop(history.items)) break;
         try ctx.run(next, logits);
     }
     return out_ids.toOwnedSlice(alloc) catch return error.OutOfMemory;

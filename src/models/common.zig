@@ -199,7 +199,32 @@ pub fn applyNoRepeatNgram(logits: []f32, history: []const u32, ngram: u32) void 
     }
 }
 
+pub fn isDegenerateLoop(history: []const u32) bool {
+    if (history.len < 12) return false;
+    const tail = history[history.len - 12 ..];
+    for (1..5) |p| {
+        var ok = true;
+        for (12 - p..12) |i| {
+            if (tail[i] != tail[i - p]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
 pub fn isEos(eos_ids: []const u32, id: u32) bool {
     for (eos_ids) |e| if (e == id) return true;
     return false;
+}
+
+test "isDegenerateLoop" {
+    try std.testing.expect(!isDegenerateLoop(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 }));
+    try std.testing.expect(isDegenerateLoop(&.{ 9, 9, 9, 9, 1, 2, 1, 2, 1, 2, 1, 2 }));
+    try std.testing.expect(isDegenerateLoop(&.{ 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5 }));
+    try std.testing.expect(isDegenerateLoop(&.{ 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3 }));
+    try std.testing.expect(!isDegenerateLoop(&.{ 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 5 }));
+    try std.testing.expect(!isDegenerateLoop(&.{ 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2 }));
 }

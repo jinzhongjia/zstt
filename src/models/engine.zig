@@ -645,6 +645,7 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
         if (common.isEos(params.eos_ids, next)) break;
         try out_ids.append(alloc, next);
         try history.append(alloc, next);
+        if (common.isDegenerateLoop(history.items)) break;
         var xbuf: [2048]f32 = undefined;
         if (hidden > xbuf.len) return error.DimensionMismatch;
         dispatch.copyRow(xbuf[0..hidden], m.embed, next);
