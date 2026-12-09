@@ -334,6 +334,112 @@ pub fn matMulBlockBf16(a: []const f32, k: usize, n: usize, w: dt.TensorView, bia
     matMulBlockImpl(.bf16, a, k, n, w, bias, out, row_begin, row_end, col_begin, col_end);
 }
 
+/// Packed-B GEMM: pkd layout is panels of (2 cols × 8 K) f32 values,
+/// panel index = cb * num_kb + kb, element = panel*16 + j*8 + t (zero padded).
+pub fn matMulPackedF32Range(pkd: []const f32, a: []const f32, k: usize, n: usize, bias: ?[]const f32, out: []f32, col_begin: usize, col_end: usize) void {
+    const rows = @divTrunc(out.len, n);
+    const kb_count = (k + 7) / 8;
+    const V = @Vector(8, f32);
+    var r: usize = 0;
+    while (r < rows) : (r += 4) {
+        const rows_here = @min(4, rows - r);
+        var c: usize = col_begin;
+        while (c < col_end) : (c += 2) {
+            const cb = c / 2;
+            if (rows_here == 4) {
+                var acc00: V = @splat(0);
+                var acc01: V = @splat(0);
+                var acc10: V = @splat(0);
+                var acc11: V = @splat(0);
+                var acc20: V = @splat(0);
+                var acc21: V = @splat(0);
+                var acc30: V = @splat(0);
+                var acc31: V = @splat(0);
+                for (0..kb_count) |kb| {
+                    const base = (cb * kb_count + kb) * 16;
+                    const a0: V = blk: {
+                        const off = (r * k + kb * 8);
+                        if (kb * 8 + 8 <= k) break :blk a[off..][0..8].*;
+                        var arr: [8]f32 = @splat(0);
+                        for (0..8) |t| {
+                            if (kb * 8 + t < k) arr[t] = a[off + t];
+                        }
+                        break :blk arr;
+                    };
+                    const a1: V = blk: {
+                        const off = ((r + 1) * k + kb * 8);
+                        if (kb * 8 + 8 <= k) break :blk a[off..][0..8].*;
+                        var arr: [8]f32 = @splat(0);
+                        for (0..8) |t| {
+                            if (kb * 8 + t < k) arr[t] = a[off + t];
+                        }
+                        break :blk arr;
+                        };
+                    const a2: V = blk: {
+                        const off = ((r + 2) * k + kb * 8);
+                        if (kb * 8 + 8 <= k) break :blk a[off..][0..8].*;
+                        var arr: [8]f32 = @splat(0);
+                        for (0..8) |t| {
+                            if (kb * 8 + t < k) arr[t] = a[off + t];
+                        }
+                        break :blk arr;
+                        };
+                    const a3: V = blk: {
+                        const off = ((r + 3) * k + kb * 8);
+                        if (kb * 8 + 8 <= k) break :blk a[off..][0..8].*;
+                        var arr: [8]f32 = @splat(0);
+                        for (0..8) |t| {
+                            if (kb * 8 + t < k) arr[t] = a[off + t];
+                        }
+                        break :blk arr;
+                        };
+                    const w0: V = pkd[base..][0..8].*;
+                    const w1: V = pkd[base + 8 ..][0..8].*;
+                    acc00 += a0 * w0;
+                    acc01 += a0 * w1;
+                    acc10 += a1 * w0;
+                    acc11 += a1 * w1;
+                    acc20 += a2 * w0;
+                    acc21 += a2 * w1;
+                    acc30 += a3 * w0;
+                    acc31 += a3 * w1;
+                }
+                const b0: f32 = if (bias) |b| b[c] else 0;
+                const b1: f32 = if (bias) |b| b[c + 1] else 0;
+                out[r * n + c] = @reduce(.Add, acc00) + b0;
+                if (c + 1 < n) out[r * n + c + 1] = @reduce(.Add, acc01) + b1;
+                out[(r + 1) * n + c] = @reduce(.Add, acc10) + b0;
+                if (c + 1 < n) out[(r + 1) * n + c + 1] = @reduce(.Add, acc11) + b1;
+                out[(r + 2) * n + c] = @reduce(.Add, acc20) + b0;
+                if (c + 1 < n) out[(r + 2) * n + c + 1] = @reduce(.Add, acc21) + b1;
+                out[(r + 3) * n + c] = @reduce(.Add, acc30) + b0;
+                if (c + 1 < n) out[(r + 3) * n + c + 1] = @reduce(.Add, acc31) + b1;
+            } else {
+                for (0..rows_here) |ri| {
+                    var acc0: f32 = if (bias) |b| b[c] else 0;
+                    var acc1: f32 = if (bias) |b| b[c + 1] else 0;
+                    for (0..kb_count) |kb| {
+                        const base = (cb * kb_count + kb) * 16;
+                        for (0..8) |t| {
+                            const kk = kb * 8 + t;
+                            if (kk >= k) break;
+                            const av = a[(r + ri) * k + kk];
+                            acc0 += av * pkd[base + t];
+                            if (c + 1 < n) acc1 += av * pkd[base + 8 + t];
+                        }
+                    }
+                    out[(r + ri) * n + c] = acc0;
+                    if (c + 1 < n) out[(r + ri) * n + c + 1] = acc1;
+                }
+            }
+        }
+    }
+}
+
+pub fn matMulPackedF32(pkd: []const f32, a: []const f32, k: usize, n: usize, bias: ?[]const f32, out: []f32) void {
+    matMulPackedF32Range(pkd, a, k, n, bias, out, 0, n);
+}
+
 pub fn matMul(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32) void {
     matMulImpl(use_vector, a, k, n, w, bias, out);
 }
