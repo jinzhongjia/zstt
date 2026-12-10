@@ -158,6 +158,25 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
     const n_freqs = n_fft / 2 + 1;
     const fb = try buildFilterbank(alloc, p);
     defer alloc.free(fb);
+    // Sparse support of each filterbank row: triangular mel filters are
+    // nonzero on a short contiguous bin range, but the dense matrix is
+    // (n_mels x n_freqs). Skipping the exact-zero weights outside
+    // [start, end) sums the same terms in the same order.
+    const fb_ranges = try alloc.alloc(usize, @as(usize, p.n_mels) * 2);
+    defer alloc.free(fb_ranges);
+    for (0..p.n_mels) |m| {
+        const row = fb[m * n_freqs ..][0..n_freqs];
+        var start: usize = n_freqs;
+        var end: usize = n_freqs;
+        for (row, 0..) |w, k| {
+            if (w != 0) {
+                if (start == n_freqs) start = k;
+                end = k + 1;
+            }
+        }
+        fb_ranges[m * 2] = start;
+        fb_ranges[m * 2 + 1] = end;
+    }
     const win_len: usize = win_len0;
     var src_samples = samples;
     var emphasized: ?[]f32 = null;
@@ -199,6 +218,20 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
     }
     const tw_table = try fft.buildTable(alloc, n_fft);
     defer alloc.free(tw_table);
+    // Real-input packing: the FFT input is real-valued, so for even
+    // n_fft a half-size complex FFT of even/odd-packed samples plus an
+    // O(n_fft/2) recovery yields the same power spectrum (to FP
+    // rounding) at roughly half the FFT cost.
+    const use_pack = n_fft >= 2 and n_fft % 2 == 0;
+    const half_n: usize = n_fft / 2;
+    const packed_in = try alloc.alloc(fft.C32, if (use_pack) half_n else 0);
+    defer alloc.free(packed_in);
+    const packed_out = try alloc.alloc(fft.C32, if (use_pack) half_n else 0);
+    defer alloc.free(packed_out);
+    const packed_scratch = try alloc.alloc(fft.C32, if (use_pack) half_n else 0);
+    defer alloc.free(packed_scratch);
+    const half_table = try fft.buildTable(alloc, if (use_pack) half_n else 0);
+    defer alloc.free(half_table);
 
     const data = try alloc.alloc(f32, frames * @as(usize, p.n_mels));
     errdefer alloc.free(data);
@@ -226,50 +259,120 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
             for (0..p.n_mels) |m| data[t * @as(usize, p.n_mels) + m] = log_floor;
             continue;
         }
-        for (buf_in) |*x| x.* = .{};
-        for (0..win_len) |i| {
-            const src_signed: i64 = win_start + @as(i64, @intCast(i));
-            var v: f32 = 0;
-            if (src_signed >= 0 and src_signed < len_i64) {
-                v = src_samples[@intCast(src_signed)];
-            } else if (src_samples.len > 0) {
-                const reflectFn: *const fn (i64, usize) usize = if (p.kaldi_mel) &kaldiReflectIndex else &reflectIndex;
-                switch (p.pad_mode) {
-                    .zero => {},
-                    .reflect_start => if (src_signed < 0) {
-                        v = src_samples[reflectFn(src_signed, src_samples.len)];
-                    },
-                    .reflect_both => {
-                        v = src_samples[reflectFn(src_signed, src_samples.len)];
-                    },
+        const interior = win_start >= 0 and win_end <= len_i64;
+        if (interior) {
+            // Fast path (all but the first/last frame): the window lies
+            // fully inside the signal, so no per-sample bounds/reflect
+            // logic and no frame_buf round-trip are needed. Only the
+            // zero-padding outside [fft_offset, fft_offset+win_len) is reset.
+            @memset(buf_in[0..fft_offset], .{});
+            @memset(buf_in[fft_offset + win_len ..], .{});
+            const src_slice = src_samples[@intCast(win_start)..][0..win_len];
+            const dst_slice = buf_in[fft_offset..][0..win_len];
+            if (p.remove_dc_frame) {
+                var mean: f32 = 0;
+                for (src_slice) |v| mean += v;
+                mean /= @as(f32, @floatFromInt(win_len));
+                if (p.preemphasis != 0) {
+                    // Streaming equivalent of the old backward in-place
+                    // pass: each sample uses the previous DC-removed
+                    // value (and itself for i==0), all unmodified.
+                    var prev_dc: f32 = 0;
+                    for (src_slice, win, dst_slice, 0..) |v, w, *dst, i| {
+                        const dc = v - mean;
+                        const prev = if (i == 0) dc else prev_dc;
+                        dst.* = .{ .re = (dc - p.preemphasis * prev) * w, .im = 0 };
+                        prev_dc = dc;
+                    }
+                } else {
+                    for (src_slice, win, dst_slice) |v, w, *dst| {
+                        dst.* = .{ .re = (v - mean) * w, .im = 0 };
+                    }
+                }
+            } else {
+                for (src_slice, win, dst_slice) |v, w, *dst| {
+                    dst.* = .{ .re = v * w, .im = 0 };
                 }
             }
-            frame_buf[i] = v;
-        }
-        if (p.remove_dc_frame) {
-            var mean: f32 = 0;
-            for (frame_buf) |v| mean += v;
-            mean /= @as(f32, @floatFromInt(win_len));
-            for (frame_buf) |*v| v.* -= mean;
-            if (p.preemphasis != 0) {
-                var i: usize = win_len;
-                while (i > 0) {
-                    i -= 1;
-                    frame_buf[i] -= p.preemphasis * (if (i == 0) frame_buf[0] else frame_buf[i - 1]);
+        } else {
+            for (buf_in) |*x| x.* = .{};
+            for (0..win_len) |i| {
+                const src_signed: i64 = win_start + @as(i64, @intCast(i));
+                var v: f32 = 0;
+                if (src_signed >= 0 and src_signed < len_i64) {
+                    v = src_samples[@intCast(src_signed)];
+                } else if (src_samples.len > 0) {
+                    const reflectFn: *const fn (i64, usize) usize = if (p.kaldi_mel) &kaldiReflectIndex else &reflectIndex;
+                    switch (p.pad_mode) {
+                        .zero => {},
+                        .reflect_start => if (src_signed < 0) {
+                            v = src_samples[reflectFn(src_signed, src_samples.len)];
+                        },
+                        .reflect_both => {
+                            v = src_samples[reflectFn(src_signed, src_samples.len)];
+                        },
+                    }
+                }
+                frame_buf[i] = v;
+            }
+            if (p.remove_dc_frame) {
+                var mean: f32 = 0;
+                for (frame_buf) |v| mean += v;
+                mean /= @as(f32, @floatFromInt(win_len));
+                for (frame_buf) |*v| v.* -= mean;
+                if (p.preemphasis != 0) {
+                    var i: usize = win_len;
+                    while (i > 0) {
+                        i -= 1;
+                        frame_buf[i] -= p.preemphasis * (if (i == 0) frame_buf[0] else frame_buf[i - 1]);
+                    }
                 }
             }
+            for (0..win_len) |i| {
+                buf_in[fft_offset + i] = .{ .re = frame_buf[i] * win[i], .im = 0 };
+            }
         }
-        for (0..win_len) |i| {
-            buf_in[fft_offset + i] = .{ .re = frame_buf[i] * win[i], .im = 0 };
-        }
-        fft.transformWithTable(buf_in, buf_out, scratch, tw_table);
-        for (0..n_freqs) |k| {
-            power[k] = buf_out[k].re * buf_out[k].re + buf_out[k].im * buf_out[k].im;
+        if (use_pack) {
+            for (0..half_n) |i| {
+                packed_in[i] = .{ .re = buf_in[2 * i].re, .im = buf_in[2 * i + 1].re };
+            }
+            fft.transformWithTable(packed_in, packed_out, packed_scratch, half_table);
+            for (0..half_n) |k| {
+                const yk = packed_out[k];
+                const ymk = if (k == 0) packed_out[0] else packed_out[half_n - k];
+                // E[k] = (Y[k] + conj(Y[-k]))/2, O[k] = (Y[k] - conj(Y[-k]))/(2i)
+                const e_re = 0.5 * (yk.re + ymk.re);
+                const e_im = 0.5 * (yk.im - ymk.im);
+                const o_re = 0.5 * (yk.im + ymk.im);
+                const o_im = -0.5 * (yk.re - ymk.re);
+                var t_re = o_re;
+                var t_im = o_im;
+                if (k != 0) {
+                    const w = tw_table[k];
+                    t_re = o_re * w.re - o_im * w.im;
+                    t_im = o_re * w.im + o_im * w.re;
+                }
+                const xr = e_re + t_re;
+                const xi = e_im + t_im;
+                power[k] = xr * xr + xi * xi;
+                if (k == 0) {
+                    const xr2 = e_re - t_re;
+                    const xi2 = e_im - t_im;
+                    power[half_n] = xr2 * xr2 + xi2 * xi2;
+                }
+            }
+        } else {
+            fft.transformWithTable(buf_in, buf_out, scratch, tw_table);
+            for (buf_out[0..n_freqs], power) |c, *pw| {
+                pw.* = c.re * c.re + c.im * c.im;
+            }
         }
         for (0..p.n_mels) |m| {
             var acc: f32 = 0;
-            const row = fb[m * n_freqs ..][0..n_freqs];
-            for (row, 0..) |wgt, k| acc += wgt * power[k];
+            const s = fb_ranges[m * 2];
+            const e = fb_ranges[m * 2 + 1];
+            const row = fb[m * n_freqs + s ..][0 .. e - s];
+            for (row, power[s..e]) |wgt, pv| acc += wgt * pv;
             data[t * @as(usize, p.n_mels) + m] = switch (p.log_kind) {
                 .log10 => @log10(@max(acc, 1e-10)),
                 .ln => @log(acc + 5.9604645e-8),
@@ -280,22 +383,43 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
     if (p.per_bin_normalize and data.len > 0) {
         const valid: usize = if (p.target_frames > 0) frames else @min(frames, src_samples.len / @max(hop, 1));
         if (valid > 1) {
-            for (0..p.n_mels) |m| {
-                var mean: f32 = 0;
-                for (0..valid) |t| mean += data[t * @as(usize, p.n_mels) + m];
-                mean /= @as(f32, @floatFromInt(valid));
-                var varr: f32 = 0;
-                for (0..valid) |t| {
-                    const dv = data[t * @as(usize, p.n_mels) + m] - mean;
-                    varr += dv * dv;
+            // Row-major passes instead of per-bin column passes over the
+            // strided (frames x n_mels) layout. Each bin's accumulator
+            // still sees its values in the same t-ascending order, so
+            // the arithmetic is bitwise identical to the column version;
+            // data is frames*n_mels and is now streamed sequentially.
+            const nm: usize = p.n_mels;
+            const stats = try alloc.alloc(f32, nm * 2);
+            defer alloc.free(stats);
+            const means = stats[0..nm];
+            const denoms = stats[nm..][0..nm];
+            @memset(means, 0);
+            @memset(denoms, 0);
+            for (0..valid) |t| {
+                const row = data[t * nm ..][0..nm];
+                for (row, means) |v, *mean| mean.* += v;
+            }
+            const valid_f: f32 = @floatFromInt(valid);
+            for (means) |*mean| mean.* /= valid_f;
+            for (0..valid) |t| {
+                const row = data[t * nm ..][0..nm];
+                for (row, means, denoms) |v, mean, *varr| {
+                    const dv = v - mean;
+                    varr.* += dv * dv;
                 }
-                varr /= @as(f32, @floatFromInt(valid - 1));
-                const denom = @sqrt(varr) + 1e-5;
-                for (0..valid) |t| {
-                    const idx = t * @as(usize, p.n_mels) + m;
-                    data[idx] = (data[idx] - mean) / denom;
+            }
+            const var_denom: f32 = @floatFromInt(valid - 1);
+            for (denoms) |*varr| {
+                varr.* = @sqrt(varr.* / var_denom) + 1e-5;
+            }
+            for (0..valid) |t| {
+                const row = data[t * nm ..][0..nm];
+                for (row, means, denoms) |*v, mean, denom| {
+                    v.* = (v.* - mean) / denom;
                 }
-                for (valid..frames) |t| data[t * @as(usize, p.n_mels) + m] = 0;
+            }
+            for (valid..frames) |t| {
+                @memset(data[t * nm ..][0..nm], 0);
             }
         }
     } else if (p.normalize and data.len > 0) {
