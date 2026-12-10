@@ -1499,6 +1499,8 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
     try history.appendSlice(alloc, seq.items);
     var out_ids: std.ArrayList(u32) = .empty;
     errdefer out_ids.deinit(alloc);
+    // Sized by the model's hidden dim (1024 for Qwen3-ASR-0.6B, 2048 for
+    // the 1.7B): one reused embedding row per decode step.
     const xbuf = try alloc.alloc(f32, hidden);
     var step: u32 = 0;
     while (step < params.max_new_tokens) : (step += 1) {
@@ -1982,14 +1984,15 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     // (bf16/f16 chunks are 128KiB, blocked chunks smaller).
     const raw = try std.heap.page_allocator.alloc(u8, 262144);
     defer std.heap.page_allocator.free(raw);
-    if (cfg.family == .fun_asr_nano) {
-        // `lm_head.weight` is tied to `embed_tokens.weight` in this
-        // checkpoint. Skip exporting it only when the materialized f32
-        // data is bit-identical (same shape, same bytes); the loader
-        // then falls back to embed_tokens for the logits projection
-        // (`lm_head orelse embed` in the LLM paths). An untied
-        // checkpoint keeps its distinct lm_head entry. The comparison
-        // streams both views through chunk scratch instead of
+    if (cfg.family == .fun_asr_nano or cfg.family == .qwen3_asr) {
+        // `lm_head.weight` is tied to `embed_tokens.weight` in these
+        // checkpoints (verified byte-identical in both Qwen3-ASR
+        // safetensors exports). Skip exporting it only when the
+        // materialized f32 data is bit-identical (same shape, same
+        // bytes); the loader then falls back to embed_tokens for the
+        // logits projection (`lm_head orelse embed` in the LLM paths).
+        // An untied checkpoint keeps its distinct lm_head entry. The
+        // comparison streams both views through chunk scratch instead of
         // materializing either tensor.
         var lm_idx: ?usize = null;
         var emb_idx: ?usize = null;
