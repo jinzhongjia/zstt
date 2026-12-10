@@ -4,7 +4,7 @@ const dt = @import("dtype.zig");
 
 pub const LoadError = dt.LoadError;
 
-pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, nemotron_asr, sensevoice, fun_asr_nano, moonshine, zipformer, xasr_onnx, unknown };
+pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, nemotron_asr, sensevoice, fun_asr_nano, moonshine, zipformer, xasr_onnx, parakeet_tdt, unknown };
 
 pub const FrontendCfg = struct {
     sample_rate: u32 = 16000,
@@ -94,6 +94,31 @@ pub const NemotronCfg = struct {
     sliding_window: u32 = 57,
     default_lookahead: u32 = 3,
     prompt_dict: []const PromptEntry = &.{},
+};
+
+pub const ParakeetTdtCfg = struct {
+    d_model: u32 = 0,
+    encoder_layers: u32 = 0,
+    encoder_heads: u32 = 0,
+    intermediate: u32 = 0,
+    conv_kernel: u32 = 9,
+    subsample_channels: u32 = 256,
+    subsample_kernel: u32 = 3,
+    subsample_stride: u32 = 2,
+    subsampling_factor: u32 = 8,
+    n_mels: u32 = 128,
+    vocab_size: u32 = 0,
+    blank_id: u32 = 0,
+    decoder_hidden: u32 = 0,
+    decoder_layers: u32 = 0,
+    max_symbols_per_step: u32 = 10,
+    attention_bias: bool = false,
+    convolution_bias: bool = false,
+    scale_input: bool = false,
+    joint_act_relu: bool = true,
+    /// TDT duration table; head width is vocab_size + num_durations.
+    durations: [8]u32 = .{ 0, 1, 2, 3, 4, 0, 0, 0 },
+    num_durations: u32 = 5,
 };
 
 pub const SenseCfg = struct {
@@ -194,6 +219,7 @@ pub const ModelConfig = struct {
     moonshine: MoonshineCfg = .{},
     zipformer: ZipCfg = .{},
     xasr_onnx: XasrOnnxCfg = .{},
+    parakeet: ParakeetTdtCfg = .{},
     eos_ids: []const u32 = &.{},
     suppress_ids: []const u32 = &.{},
     begin_suppress_ids: []const u32 = &.{},
@@ -237,6 +263,7 @@ pub fn detectFamily(root: json.Value) Family {
         if (std.mem.indexOf(u8, s, "cohere") != null) return .cohere_asr_v2;
         if (std.mem.indexOf(u8, s, "qwen3_asr") != null or std.mem.indexOf(u8, s, "Qwen3ASR") != null) return .qwen3_asr;
         if (std.mem.indexOf(u8, s, "nemotron") != null) return .nemotron_asr;
+        if (std.mem.eql(u8, s, "parakeet_tdt")) return .parakeet_tdt;
         if (std.mem.eql(u8, s, "sensevoice")) return .sensevoice;
         if (std.mem.indexOf(u8, s, "FunASRNano") != null or std.mem.indexOf(u8, s, "fun_asr_nano") != null) return .fun_asr_nano;
         if (std.mem.eql(u8, s, "moonshine")) return .moonshine;
@@ -252,6 +279,7 @@ pub fn detectFamily(root: json.Value) Family {
                     if (std.mem.indexOf(u8, s, "Cohere") != null or std.mem.indexOf(u8, s, "cohere") != null) return .cohere_asr_v2;
                     if (std.mem.indexOf(u8, s, "Qwen3ASR") != null) return .qwen3_asr;
                     if (std.mem.indexOf(u8, s, "Nemotron") != null) return .nemotron_asr;
+                    if (std.mem.indexOf(u8, s, "ParakeetForTDT") != null) return .parakeet_tdt;
                     if (std.mem.indexOf(u8, s, "FunASRNano") != null) return .fun_asr_nano;
                     if (std.mem.indexOf(u8, s, "Moonshine") != null) return .moonshine;
                     if (std.mem.indexOf(u8, s, "Zipformer") != null) return .zipformer;
@@ -401,6 +429,57 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             };
             if (cfg.nemotron.d_model == 0 or cfg.nemotron.encoder_layers == 0 or cfg.nemotron.vocab_size == 0 or cfg.nemotron.decoder_hidden == 0) return error.InvalidConfig;
             cfg.frontend.n_mels = cfg.nemotron.n_mels;
+        },
+        .parakeet_tdt => {
+            const ec = subObj(root, "encoder_config") orelse root;
+            var pc = ParakeetTdtCfg{
+                .d_model = try uintAny(ec, &.{ "hidden_size", "d_model" }, 0),
+                .encoder_layers = try uintAny(ec, &.{ "num_hidden_layers", "encoder_layers", "num_layers" }, 0),
+                .encoder_heads = try uintAny(ec, &.{ "num_attention_heads", "encoder_attention_heads" }, 0),
+                .intermediate = try uintAny(ec, &.{"intermediate_size"}, 0),
+                .conv_kernel = try uintAny(ec, &.{"conv_kernel_size"}, 9),
+                .subsample_channels = try uintAny(ec, &.{"subsampling_conv_channels"}, 256),
+                .subsample_kernel = try uintAny(ec, &.{"subsampling_conv_kernel_size"}, 3),
+                .subsample_stride = try uintAny(ec, &.{"subsampling_conv_stride"}, 2),
+                .subsampling_factor = try uintAny(ec, &.{"subsampling_factor"}, 8),
+                .n_mels = try uintAny(ec, &.{"num_mel_bins"}, 128),
+                .vocab_size = try uintField(root, "vocab_size", 0),
+                .blank_id = try uintField(root, "blank_token_id", 0),
+                .decoder_hidden = try uintField(root, "decoder_hidden_size", 0),
+                .decoder_layers = try uintField(root, "num_decoder_layers", 0),
+                .max_symbols_per_step = try uintField(root, "max_symbols_per_step", 10),
+            };
+            if (ec.get("attention_bias")) |v| if (v.asBool()) |b| {
+                pc.attention_bias = b;
+            };
+            if (ec.get("convolution_bias")) |v| if (v.asBool()) |b| {
+                pc.convolution_bias = b;
+            };
+            if (ec.get("scale_input")) |v| if (v.asBool()) |b| {
+                pc.scale_input = b;
+            };
+            if (root.get("hidden_act")) |v| {
+                if (v.asString()) |s| pc.joint_act_relu = std.mem.eql(u8, s, "relu");
+            }
+            if (root.get("durations")) |v| {
+                if (v.* == .array) {
+                    var n: u32 = 0;
+                    for (v.array) |e| {
+                        if (n >= pc.durations.len) return error.InvalidConfig;
+                        const x = e.asInt() orelse return error.InvalidConfig;
+                        if (x < 0 or x > 1000) return error.InvalidConfig;
+                        pc.durations[n] = @intCast(x);
+                        n += 1;
+                    }
+                    if (n == 0) return error.InvalidConfig;
+                    pc.num_durations = n;
+                }
+            }
+            if (pc.d_model == 0 or pc.encoder_layers == 0 or pc.vocab_size == 0 or pc.decoder_hidden == 0 or pc.decoder_layers == 0) return error.InvalidConfig;
+            if (pc.encoder_heads == 0 or pc.d_model % pc.encoder_heads != 0) return error.InvalidConfig;
+            if (pc.blank_id >= pc.vocab_size) return error.InvalidConfig;
+            cfg.parakeet = pc;
+            cfg.frontend.n_mels = pc.n_mels;
         },
         .sensevoice => {
             const sc = subObj(root, "sensevoice_config") orelse root;
@@ -823,6 +902,36 @@ test "nemotron and sensevoice config parsing" {
     try std.testing.expectEqual(@as(u32, 512), y.sensevoice.output_size);
     try std.testing.expectEqual(@as(u32, 560), y.sensevoice.input_size);
     try std.testing.expectEqual(@as(u32, 160), y.frontend.hop);
+}
+
+test "parakeet_tdt config parsing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try parseConfig(a,
+        \\{"model_type":"parakeet_tdt","architectures":["ParakeetForTDT"],"vocab_size":8193,"blank_token_id":8192,"decoder_hidden_size":640,"num_decoder_layers":2,"hidden_act":"relu","max_symbols_per_step":10,"durations":[0,1,2,3,4],"encoder_config":{"hidden_size":1024,"num_hidden_layers":24,"num_attention_heads":8,"intermediate_size":4096,"conv_kernel_size":9,"subsampling_conv_channels":256,"num_mel_bins":128,"attention_bias":false,"convolution_bias":false,"scale_input":false}}
+    );
+    try std.testing.expectEqual(Family.parakeet_tdt, p.family);
+    try std.testing.expectEqual(@as(u32, 1024), p.parakeet.d_model);
+    try std.testing.expectEqual(@as(u32, 24), p.parakeet.encoder_layers);
+    try std.testing.expectEqual(@as(u32, 8192), p.parakeet.blank_id);
+    try std.testing.expectEqual(@as(u32, 640), p.parakeet.decoder_hidden);
+    try std.testing.expectEqual(@as(u32, 5), p.parakeet.num_durations);
+    try std.testing.expectEqual(@as(u32, 3), p.parakeet.durations[3]);
+    try std.testing.expectEqual(@as(u32, 128), p.frontend.n_mels);
+    try std.testing.expect(!p.parakeet.attention_bias);
+    try std.testing.expect(p.parakeet.joint_act_relu);
+    // Detection through the architectures field alone.
+    const p2 = try parseConfig(a,
+        \\{"architectures":["ParakeetForTDT"],"vocab_size":8193,"blank_token_id":8192,"decoder_hidden_size":640,"num_decoder_layers":2,"encoder_config":{"hidden_size":1024,"num_hidden_layers":24,"num_attention_heads":8}}
+    );
+    try std.testing.expectEqual(Family.parakeet_tdt, p2.family);
+    // Missing durations fall back to the standard TDT table.
+    try std.testing.expectEqual(@as(u32, 5), p2.parakeet.num_durations);
+    // blank outside vocab is rejected.
+    try std.testing.expectError(error.InvalidConfig, parseConfig(a,
+        \\{"model_type":"parakeet_tdt","vocab_size":100,"blank_token_id":100,"decoder_hidden_size":640,"num_decoder_layers":2,"encoder_config":{"hidden_size":1024,"num_hidden_layers":24,"num_attention_heads":8}}
+    ));
 }
 
 test "fun_asr_nano yaml parsing" {
