@@ -128,12 +128,17 @@ const MatMulBlockCtx = struct {
     rows: usize,
 };
 
+/// f32 blocks are 4 columns wide (5x4 register tile), bf16 stays 2 wide.
+const f32_block_cols: usize = 4;
+
 fn matMulBlockFn(ctx: *MatMulBlockCtx, block: usize) void {
-    const c0 = block * 2;
-    const c1 = @min(c0 + 2, ctx.n);
     if (ctx.w.dtype == .bf16) {
+        const c0 = block * 2;
+        const c1 = @min(c0 + 2, ctx.n);
         kern.matMulBlockBf16(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
     } else {
+        const c0 = block * f32_block_cols;
+        const c1 = @min(c0 + f32_block_cols, ctx.n);
         kern.matMulBlockF32(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
     }
 }
@@ -209,7 +214,8 @@ pub fn matMulPar(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]
             return;
         }
         var bctx = MatMulBlockCtx{ .a = a, .k = k, .n = n, .w = w, .bias = bias, .out = out, .rows = rows };
-        pool.parRows(MatMulBlockCtx, &bctx, (n + 1) / 2, threads, matMulBlockFn);
+        const blocks = if (w.dtype == .f32) (n + f32_block_cols - 1) / f32_block_cols else (n + 1) / 2;
+        pool.parRows(MatMulBlockCtx, &bctx, blocks, threads, matMulBlockFn);
         return;
     }
     var ctx = MatMulCtx{ .a = a, .k = k, .n = n, .w = w, .bias = bias, .out = out, .rows = rows };
