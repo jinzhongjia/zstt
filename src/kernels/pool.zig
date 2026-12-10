@@ -86,12 +86,16 @@ fn computeDefaultThreads() usize {
 }
 
 // ---------------------------------------------------------------------------
-// Persistent worker pool.
+// Worker pool and reentrant fallback.
 //
-// Worker threads are spawned once and reused. A parRows call posts a
-// stack-allocated job, runs rows itself, and returns only after every
-// participant has finished touching the job, so the caller's ctx can go away
-// safely.
+// Top-level parRows calls reuse a persistent worker pool. Worker threads are
+// spawned once and reused. A parRows call posts a stack-allocated job, runs
+// rows itself, and returns only after every participant has finished touching
+// the job, so the caller's ctx can go away safely.
+//
+// Reentrant calls (from a pool participant or from a fallback thread) cannot
+// use the pool: the top-level submitter holds `call_lock` while it waits. They
+// use the legacy spawn-per-call path instead, which never touches pool state.
 //
 // Invariants:
 //  * Only the thread holding `call_lock` posts a job, so jobs never overlap.
@@ -100,8 +104,8 @@ fn computeDefaultThreads() usize {
 //    was not counted in.
 //  * `pending` is pre-charged with the main thread plus every reserved worker.
 //    It reaches zero only when all of them are done.
-//  * A thread already participating in a job (`in_job`) runs nested calls
-//    inline, so reentrant parRows can never deadlock.
+//  * A thread already participating in a job (`in_job`) never submits to the
+//    pool, so reentrant parRows can never deadlock.
 //
 // Zig 0.17 has no std.Thread.Mutex and std.Io.Mutex needs an Io instance, so
 // synchronization uses std.atomic.Mutex plus spin hints and sched_yield.
@@ -328,14 +332,83 @@ fn runPool(comptime Ctx: type, ctx: *Ctx, n: usize, want: usize, comptime row_fn
     executor.state_lock.unlock();
 }
 
+// ---------------------------------------------------------------------------
+// Reentrant fallback: the original spawn-per-call implementation.
+//
+// Used whenever the caller already participates in a job (`in_job`): the
+// pool's submitter holds `call_lock` while waiting, so a nested call must not
+// touch pool state. Every spawned thread marks itself in_job so deeper
+// nesting keeps using this path too.
+// ---------------------------------------------------------------------------
+
+fn LegacyWorker(comptime Ctx: type) type {
+    return struct {
+        ctx: *Ctx,
+        n: usize,
+        block: usize,
+        next: *std.atomic.Value(usize),
+        row_fn: *const fn (*Ctx, usize) void,
+        fn run(self: *@This()) void {
+            while (true) {
+                const start = self.next.fetchAdd(self.block, .monotonic);
+                if (start >= self.n) break;
+                const end = @min(start + self.block, self.n);
+                var i = start;
+                while (i < end) : (i += 1) self.row_fn(self.ctx, i);
+            }
+        }
+        fn runEntry(self: *@This()) void {
+            PoolTls.in_job = true;
+            self.run();
+            PoolTls.in_job = false;
+        }
+    };
+}
+
+fn parRowsFallback(comptime Ctx: type, ctx: *Ctx, n: usize, want: usize, comptime row_fn: anytype) void {
+    const block = @max(1, (n + want * 4 - 1) / (want * 4));
+    var next = std.atomic.Value(usize).init(0);
+    const W = LegacyWorker(Ctx);
+    const row_ptr: *const fn (*Ctx, usize) void = row_fn;
+    var workers: std.ArrayList(W) = .empty;
+    defer workers.deinit(std.heap.page_allocator);
+    var handles: std.ArrayList(std.Thread) = .empty;
+    defer handles.deinit(std.heap.page_allocator);
+    workers.ensureTotalCapacity(std.heap.page_allocator, want - 1) catch {
+        for (0..n) |i| row_fn(ctx, i);
+        return;
+    };
+    handles.ensureTotalCapacity(std.heap.page_allocator, want - 1) catch {
+        for (0..n) |i| row_fn(ctx, i);
+        return;
+    };
+    var w = W{ .ctx = ctx, .n = n, .block = block, .next = &next, .row_fn = row_ptr };
+    var t: usize = 1;
+    while (t < want) : (t += 1) {
+        workers.append(std.heap.page_allocator, .{ .ctx = ctx, .n = n, .block = block, .next = &next, .row_fn = row_ptr }) catch break;
+        const ti = workers.items.len - 1;
+        const h = std.Thread.spawn(.{}, W.runEntry, .{&workers.items[ti]}) catch break;
+        handles.append(std.heap.page_allocator, h) catch {
+            h.join();
+            break;
+        };
+    }
+    w.run();
+    for (handles.items) |h| h.join();
+}
+
 pub fn parRows(comptime Ctx: type, ctx: *Ctx, n: usize, threads: usize, comptime row_fn: anytype) void {
     var want = threads;
     if (want == 0) want = defaultThreads();
     if (supports_threads) {
-        if (want > 1 and n > 0 and !PoolTls.in_job) {
+        if (want > 1 and n > 0) {
             if (want > n) want = n;
             if (want > 1) {
-                runPool(Ctx, ctx, n, want, row_fn);
+                if (PoolTls.in_job) {
+                    parRowsFallback(Ctx, ctx, n, want, row_fn);
+                } else {
+                    runPool(Ctx, ctx, n, want, row_fn);
+                }
                 return;
             }
         }
@@ -382,13 +455,43 @@ test "parRows reentrancy from participants" {
         fn row(ctx: *@This(), i: usize) void {
             var inner = Inner{ .out = ctx.out, .base = i * 4 };
             // Called from a worker (or from main while it participates):
-            // must run inline instead of enqueueing another job.
+            // must complete without deadlock and fill every row exactly once,
+            // whichever path (pool or spawned fallback) executes it.
             parRows(Inner, &inner, 4, 4, Inner.row);
         }
     };
     var out: [40]usize = undefined;
     var c = Outer{ .out = out[0..] };
     parRows(Outer, &c, 10, 4, Outer.row);
+    for (out, 0..) |v, i| try std.testing.expectEqual(i, v);
+}
+
+test "parRows deep reentrancy" {
+    const L3 = struct {
+        out: []usize,
+        base: usize,
+        fn row(ctx: *@This(), i: usize) void {
+            ctx.out[ctx.base + i] = ctx.base + i;
+        }
+    };
+    const L2 = struct {
+        out: []usize,
+        base: usize,
+        fn row(ctx: *@This(), i: usize) void {
+            var c = L3{ .out = ctx.out, .base = (ctx.base + i) * 4 };
+            parRows(L3, &c, 4, 4, L3.row);
+        }
+    };
+    const L1 = struct {
+        out: []usize,
+        fn row(ctx: *@This(), i: usize) void {
+            var c = L2{ .out = ctx.out, .base = i * 4 };
+            parRows(L2, &c, 4, 4, L2.row);
+        }
+    };
+    var out: [64]usize = undefined;
+    var c = L1{ .out = out[0..] };
+    parRows(L1, &c, 4, 4, L1.row);
     for (out, 0..) |v, i| try std.testing.expectEqual(i, v);
 }
 
@@ -413,6 +516,41 @@ test "parRows concurrent external callers" {
         }
     };
     var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Caller.run, .{});
+    for (threads) |t| t.join();
+}
+
+test "parRows nested stress from eight callers" {
+    const Inner = struct {
+        out: []u64,
+        fn row(ctx: *@This(), i: usize) void {
+            ctx.out[i] = @as(u64, i) + 1;
+        }
+    };
+    const Outer = struct {
+        out: []u64,
+        fn row(ctx: *@This(), i: usize) void {
+            var tmp: [16]u64 = undefined;
+            var inner = Inner{ .out = tmp[0..] };
+            parRows(Inner, &inner, tmp.len, 4, Inner.row);
+            var sum: u64 = 0;
+            for (tmp) |v| sum += v;
+            ctx.out[i] = sum;
+        }
+    };
+    const expected: u64 = 16 * 17 / 2;
+    const Caller = struct {
+        fn run() void {
+            var out: [32]u64 = undefined;
+            var c = Outer{ .out = out[0..] };
+            var round: usize = 0;
+            while (round < 20) : (round += 1) {
+                parRows(Outer, &c, out.len, 2 + round % 4, Outer.row);
+                for (out) |v| std.debug.assert(v == expected);
+            }
+        }
+    };
+    var threads: [8]std.Thread = undefined;
     for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Caller.run, .{});
     for (threads) |t| t.join();
 }
