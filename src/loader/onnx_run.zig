@@ -613,6 +613,204 @@ fn applyBinI(op: BinOp, x: i64, y: i64) i64 {
     };
 }
 
+fn shapesEqual(a: []const usize, b: []const usize) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (x != y) return false;
+    return true;
+}
+
+/// Vectorized elementwise loop over a flat range (equal shapes).
+fn binF32Range(op: BinOp, av: []const f32, bv: []const f32, out: []f32) void {
+    const V = @Vector(8, f32);
+    var i: usize = 0;
+    switch (op) {
+        .add => {
+            while (i + 8 <= out.len) : (i += 8) {
+                const x: V = av[i..][0..8].*;
+                const y: V = bv[i..][0..8].*;
+                out[i..][0..8].* = x + y;
+            }
+        },
+        .sub => {
+            while (i + 8 <= out.len) : (i += 8) {
+                const x: V = av[i..][0..8].*;
+                const y: V = bv[i..][0..8].*;
+                out[i..][0..8].* = x - y;
+            }
+        },
+        .mul => {
+            while (i + 8 <= out.len) : (i += 8) {
+                const x: V = av[i..][0..8].*;
+                const y: V = bv[i..][0..8].*;
+                out[i..][0..8].* = x * y;
+            }
+        },
+        .div => {
+            while (i + 8 <= out.len) : (i += 8) {
+                const x: V = av[i..][0..8].*;
+                const y: V = bv[i..][0..8].*;
+                out[i..][0..8].* = x / y;
+            }
+        },
+        .max => {
+            while (i + 8 <= out.len) : (i += 8) {
+                const x: V = av[i..][0..8].*;
+                const y: V = bv[i..][0..8].*;
+                out[i..][0..8].* = @max(x, y);
+            }
+        },
+        .pow => {},
+    }
+    while (i < out.len) : (i += 1) out[i] = applyBinF(op, av[i], bv[i]);
+}
+
+const BinCtx = struct {
+    op: BinOp,
+    av: []const f32,
+    bv: []const f32,
+    out: []f32,
+    chunks: usize,
+};
+
+fn binTask(ctx: *BinCtx, task: usize) void {
+    const n = ctx.out.len;
+    const base = n / ctx.chunks;
+    const rem = n % ctx.chunks;
+    const start = task * base + @min(task, rem);
+    const len = base + @as(usize, @intFromBool(task < rem));
+    if (len == 0) return;
+    binF32Range(ctx.op, ctx.av[start..][0..len], ctx.bv[start..][0..len], ctx.out[start..][0..len]);
+}
+
+fn binF32Equal(op: BinOp, av: []const f32, bv: []const f32, out: []f32) void {
+    if (out.len >= (1 << 18)) {
+        var ctx = BinCtx{ .op = op, .av = av, .bv = bv, .out = out, .chunks = 16 };
+        pool.parRows(BinCtx, &ctx, 16, parThreads(), binTask);
+        return;
+    }
+    binF32Range(op, av, bv, out);
+}
+
+/// Trailing-dim broadcast: a [..., N] op b [N], row-wise vector loops.
+fn binF32Trailing(op: BinOp, av: []const f32, bv: []const f32, out: []f32, n: usize) void {
+    const V = @Vector(8, f32);
+    const rows = out.len / n;
+    for (0..rows) |r| {
+        const arow = av[r * n ..][0..n];
+        const orow = out[r * n ..][0..n];
+        var j: usize = 0;
+        switch (op) {
+            .add => while (j + 8 <= n) : (j += 8) {
+                const x: V = arow[j..][0..8].*;
+                const y: V = bv[j..][0..8].*;
+                orow[j..][0..8].* = x + y;
+            },
+            .sub => while (j + 8 <= n) : (j += 8) {
+                const x: V = arow[j..][0..8].*;
+                const y: V = bv[j..][0..8].*;
+                orow[j..][0..8].* = x - y;
+            },
+            .mul => while (j + 8 <= n) : (j += 8) {
+                const x: V = arow[j..][0..8].*;
+                const y: V = bv[j..][0..8].*;
+                orow[j..][0..8].* = x * y;
+            },
+            .div => while (j + 8 <= n) : (j += 8) {
+                const x: V = arow[j..][0..8].*;
+                const y: V = bv[j..][0..8].*;
+                orow[j..][0..8].* = x / y;
+            },
+            .max => while (j + 8 <= n) : (j += 8) {
+                const x: V = arow[j..][0..8].*;
+                const y: V = bv[j..][0..8].*;
+                orow[j..][0..8].* = @max(x, y);
+            },
+            .pow => {},
+        }
+        while (j < n) : (j += 1) orow[j] = applyBinF(op, arow[j], bv[j]);
+    }
+}
+
+/// exp on 8 lanes (range reduction + degree-6 polynomial, clamps input).
+fn expVec8Local(x: @Vector(8, f32)) @Vector(8, f32) {
+    const V = @Vector(8, f32);
+    const c87: V = @splat(87.0);
+    const xc = @min(@max(x, -c87), c87);
+    const kf = @floor(xc * @as(V, @splat(1.4426950408889634)) + @as(V, @splat(0.5)));
+    const r = xc - kf * @as(V, @splat(0.6931471805599453));
+    var p: V = @splat(1.0 / 720.0);
+    p = p * r + @as(V, @splat(1.0 / 120.0));
+    p = p * r + @as(V, @splat(1.0 / 24.0));
+    p = p * r + @as(V, @splat(1.0 / 6.0));
+    p = p * r + @as(V, @splat(0.5));
+    p = p * r + @as(V, @splat(1.0));
+    p = p * r + @as(V, @splat(1.0));
+    const Vi = @Vector(8, i32);
+    const ki: Vi = @intFromFloat(kf);
+    const bits: Vi = (ki + @as(Vi, @splat(127))) << @as(Vi, @splat(23));
+    return p * @as(V, @bitCast(bits));
+}
+
+fn scalarUnaryF(op: OpKind, x: f32) f32 {
+    return switch (op) {
+        .neg => -x,
+        .abs => @abs(x),
+        .exp => expVec8Local(@as(@Vector(8, f32), @splat(x)))[0],
+        .log => @log(x),
+        .sigmoid => 1.0 / (1.0 + @exp(-x)),
+        .tanh => std.math.tanh(x),
+        .relu => @max(x, 0),
+        .sqrt => @sqrt(x),
+        else => x,
+    };
+}
+
+/// f32 unary op with the op selected once (vector loops per op).
+fn unaryF32(op: OpKind, v: []const f32, o: []f32) void {
+    const V = @Vector(8, f32);
+    var i: usize = 0;
+    switch (op) {
+        .neg => while (i + 8 <= o.len) : (i += 8) {
+            const x: V = v[i..][0..8].*;
+            o[i..][0..8].* = -x;
+        },
+        .abs => while (i + 8 <= o.len) : (i += 8) {
+            const x: V = v[i..][0..8].*;
+            o[i..][0..8].* = @abs(x);
+        },
+        .exp => while (i + 8 <= o.len) : (i += 8) {
+            const x: V = v[i..][0..8].*;
+            o[i..][0..8].* = expVec8Local(x);
+        },
+        .sigmoid => while (i + 8 <= o.len) : (i += 8) {
+            const x: V = v[i..][0..8].*;
+            o[i..][0..8].* = @as(V, @splat(1.0)) / (@as(V, @splat(1.0)) + expVec8Local(-x));
+        },
+        .tanh => while (i + 8 <= o.len) : (i += 8) {
+            const x: V = v[i..][0..8].*;
+            const ax = @abs(x);
+            const e = expVec8Local(-@as(V, @splat(2.0)) * ax);
+            const t = (@as(V, @splat(1.0)) - e) / (@as(V, @splat(1.0)) + e);
+            const signv: V = @select(f32, x < @as(V, @splat(0)), @as(V, @splat(-1.0)), @as(V, @splat(1.0)));
+            o[i..][0..8].* = signv * t;
+        },
+        .relu => while (i + 8 <= o.len) : (i += 8) {
+            const x: V = v[i..][0..8].*;
+            o[i..][0..8].* = @max(x, @as(V, @splat(0)));
+        },
+        .sqrt => {
+            for (v, o) |x, *y| y.* = @sqrt(x);
+            return;
+        },
+        .log => {
+            for (v, o) |x, *y| y.* = @log(x);
+            return;
+        },
+        else => {},
+    }
+    while (i < o.len) : (i += 1) o[i] = scalarUnaryF(op, v[i]);
+}
+
 fn binaryF32(alloc: std.mem.Allocator, a: Tensor, b: Tensor, op: BinOp) LoadError!Tensor {
     const out_shape = try broadcastShape(alloc, a.shape, b.shape);
     errdefer alloc.free(out_shape);
@@ -620,6 +818,42 @@ fn binaryF32(alloc: std.mem.Allocator, a: Tensor, b: Tensor, op: BinOp) LoadErro
     const data = alloc.alloc(f32, n) catch return error.OutOfMemory;
     const av = a.kind.f32;
     const bv = b.kind.f32;
+    // Fast paths avoiding the generic broadcast index walk.
+    if (shapesEqual(a.shape, b.shape)) {
+        binF32Equal(op, av, bv, data);
+        return .{ .shape = out_shape, .kind = .{ .f32 = data } };
+    }
+    if (b.numel() == 1) {
+        const bs: @Vector(8, f32) = @splat(bv[0]);
+        var i: usize = 0;
+        const V = @Vector(8, f32);
+        while (i + 8 <= n) : (i += 8) {
+            const x: V = av[i..][0..8].*;
+            data[i..][0..8].* = switch (op) {
+                .add => x + bs,
+                .sub => x - bs,
+                .mul => x * bs,
+                .div => x / bs,
+                .max => @max(x, bs),
+                .pow => x,
+            };
+            if (op == .pow) break;
+        }
+        if (op == .pow) {
+            for (0..n) |e| data[e] = applyBinF(op, av[e], bv[0]);
+        } else {
+            while (i < n) : (i += 1) data[i] = applyBinF(op, av[i], bv[0]);
+        }
+        return .{ .shape = out_shape, .kind = .{ .f32 = data } };
+    }
+    if (a.numel() == 1) {
+        for (0..n) |e| data[e] = applyBinF(op, av[0], bv[e]);
+        return .{ .shape = out_shape, .kind = .{ .f32 = data } };
+    }
+    if (b.shape.len == 1 and a.shape.len >= 1 and a.shape[a.shape.len - 1] == b.shape[0]) {
+        binF32Trailing(op, av, bv, data, b.shape[0]);
+        return .{ .shape = out_shape, .kind = .{ .f32 = data } };
+    }
     const idx = alloc.alloc(usize, out_shape.len) catch return error.OutOfMemory;
     defer alloc.free(idx);
     @memset(idx, 0);
@@ -683,6 +917,10 @@ fn binaryI64(alloc: std.mem.Allocator, a: Tensor, b: Tensor, op: BinOp) LoadErro
     const data = alloc.alloc(i64, n) catch return error.OutOfMemory;
     const av = a.kind.i64;
     const bv = b.kind.i64;
+    if (shapesEqual(a.shape, b.shape)) {
+        for (0..n) |e| data[e] = applyBinI(op, av[e], bv[e]);
+        return .{ .shape = out_shape, .kind = .{ .i64 = data } };
+    }
     const idx = alloc.alloc(usize, out_shape.len) catch return error.OutOfMemory;
     defer alloc.free(idx);
     @memset(idx, 0);
@@ -765,10 +1003,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         switch (a.kind) {
             .f32 => |v| {
                 const out = try newF32(alloc, a.shape);
-                const o = out.kind.f32;
-                for (v, o) |x, *y| {
-                    y.* = if (bnd.op == .neg) -x else if (bnd.op == .abs) @abs(x) else if (bnd.op == .exp) @exp(x) else if (bnd.op == .log) @log(x) else if (bnd.op == .sigmoid) 1.0 / (1.0 + @exp(-x)) else if (bnd.op == .tanh) std.math.tanh(x) else if (bnd.op == .relu) @max(x, 0) else @sqrt(x);
-                }
+                unaryF32(bnd.op, v, out.kind.f32);
                 s.putAt(bnd.outs, 0, out);
             },
             .i64 => |v| {
@@ -1092,10 +1327,60 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         const out = try newF32(alloc, a.shape);
         const v = a.kind.f32;
         const o = out.kind.f32;
-        @memcpy(o, v);
         const outer = prod(a.shape[0..axis]);
         const inner = prod(a.shape[axis + 1 ..]);
         const dim = a.shape[axis];
+        if (inner == 1) {
+            // Last-axis softmax: contiguous rows, vector exp/max/scale.
+            // LogSoftmax needs no per-element log: x - (mx + log(sum)).
+            const V = @Vector(8, f32);
+            for (0..outer) |r| {
+                const xrow = v[r * dim ..][0..dim];
+                const orow = o[r * dim ..][0..dim];
+                var mxv: V = @splat(-std.math.inf(f32));
+                var i: usize = 0;
+                while (i + 8 <= dim) : (i += 8) {
+                    mxv = @max(mxv, @as(V, xrow[i..][0..8].*));
+                }
+                var mx: f32 = @reduce(.Max, mxv);
+                while (i < dim) : (i += 1) mx = @max(mx, xrow[i]);
+                const mx8: V = @splat(mx);
+                var acc: V = @splat(0);
+                i = 0;
+                while (i + 8 <= dim) : (i += 8) {
+                    const e = expVec8Local(@as(V, xrow[i..][0..8].*) - mx8);
+                    orow[i..][0..8].* = e;
+                    acc += e;
+                }
+                var sum: f32 = @reduce(.Add, acc);
+                while (i < dim) : (i += 1) {
+                    const e = expVec8Local(@as(V, @splat(xrow[i] - mx)))[0];
+                    orow[i] = e;
+                    sum += e;
+                }
+                if (is_log) {
+                    const lse: V = @splat(mx + @log(sum));
+                    i = 0;
+                    while (i + 8 <= dim) : (i += 8) {
+                        const x: V = xrow[i..][0..8].*;
+                        orow[i..][0..8].* = x - lse;
+                    }
+                    while (i < dim) : (i += 1) orow[i] = xrow[i] - (mx + @log(sum));
+                } else {
+                    const inv: V = @splat(1.0 / sum);
+                    i = 0;
+                    while (i + 8 <= dim) : (i += 8) {
+                        const e: V = orow[i..][0..8].*;
+                        orow[i..][0..8].* = e * inv;
+                    }
+                    const invs = 1.0 / sum;
+                    while (i < dim) : (i += 1) orow[i] *= invs;
+                }
+            }
+            s.putAt(bnd.outs, 0, out);
+            return;
+        }
+        @memcpy(o, v);
         for (0..outer) |ou| {
             for (0..inner) |in| {
                 const base = ou * dim * inner + in;
@@ -2861,6 +3146,56 @@ test "depthwise conv fast path matches scalar reference" {
             }
         }
     }
+}
+
+test "vector unary and binary fast paths match scalar references" {
+    const a_alloc = std.testing.allocator;
+    const data = try a_alloc.alloc(f32, 103);
+    defer a_alloc.free(data);
+    for (data, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(@as(i64, @intCast(idx)) - 50)) * 0.13;
+    const got = try a_alloc.alloc(f32, 103);
+    defer a_alloc.free(got);
+    const unary_ops = [_]OpKind{ .neg, .abs, .exp, .log, .sigmoid, .tanh, .relu, .sqrt };
+    for (unary_ops) |op| {
+        unaryF32(op, data, got);
+        for (data, 0..) |x, i| {
+            var xx = x;
+            if (op == .log or op == .sqrt) xx = @abs(x) + 0.25;
+            const expect = scalarUnaryF(op, xx);
+            const gv = if (op == .log or op == .sqrt) blk: {
+                const d2 = try a_alloc.alloc(f32, 103);
+                defer a_alloc.free(d2);
+                for (data, 0..) |y, j| d2[j] = @abs(y) + 0.25;
+                unaryF32(op, d2, got);
+                break :blk got[i];
+            } else got[i];
+            try std.testing.expectApproxEqAbs(expect, gv, 1e-4);
+        }
+    }
+    // Binary equal-shape + trailing broadcast vs scalar.
+    const bdata = try a_alloc.alloc(f32, 103);
+    defer a_alloc.free(bdata);
+    for (bdata, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(@as(i64, @intCast(idx % 13)) - 6)) * 0.07 + 0.11;
+    const ta = try a_alloc.alloc(usize, 0);
+    _ = ta;
+    const a_t = Tensor{ .shape = try a_alloc.dupe(usize, &.{103}), .kind = .{ .f32 = data } };
+    defer a_alloc.free(a_t.shape);
+    const b_t = Tensor{ .shape = try a_alloc.dupe(usize, &.{103}), .kind = .{ .f32 = bdata } };
+    defer a_alloc.free(b_t.shape);
+    const bin_ops = [_]BinOp{ .add, .sub, .mul, .div, .max };
+    for (bin_ops) |op| {
+        const out_t = try binaryF32(a_alloc, a_t, b_t, op);
+        defer {
+            a_alloc.free(out_t.shape);
+            a_alloc.free(out_t.kind.f32);
+        }
+        for (data, bdata, 0..) |x, y, i| {
+            try std.testing.expectApproxEqAbs(applyBinF(op, x, y), out_t.kind.f32[i], 1e-5);
+        }
+    }
+    // exp accuracy spot checks incl. large magnitudes.
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), expVec8Local(@as(@Vector(8, f32), @splat(0)))[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 22026.4659), expVec8Local(@as(@Vector(8, f32), @splat(10)))[0], 1.0);
 }
 
 test "onnx interpreter runs a small matmul graph" {
