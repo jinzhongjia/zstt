@@ -1482,8 +1482,10 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         for (mapped.items) |*mm| mm.deinit(aalloc);
         mapped.deinit(aalloc);
     }
+    var native_pt_path: ?[]const u8 = null;
     if (native_sensevoice or native_funasr) {
         const pt_path = try pathJoin(aalloc, in_dir, "model.pt");
+        native_pt_path = pt_path;
         const pt_map = tryMapFile(io, aalloc, pt_path) orelse return error.InvalidHeader;
         try mapped.append(aalloc, pt_map);
         try torchzip.loadTorchZip(aalloc, mapped.items[mapped.items.len - 1].bytes, &table);
@@ -1495,37 +1497,330 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     } else {
         try loadDirWeights(io, aalloc, in_dir, &table, &mapped);
     }
-    var entries: std.ArrayList(gguf.WriteEntry) = .empty;
-    defer entries.deinit(aalloc);
+    // Positional-read source for tensor payloads. The table views point
+    // into mmap'd weight files; reading payload chunks through those
+    // views faults every source page into the process RSS (on macOS
+    // `ru_maxrss` counts the clean file pages and no madvise advice
+    // drops them, measured). Re-reading each chunk with pread into a
+    // bounded buffer keeps source bytes in the kernel page cache
+    // instead, so export RSS stays at the anonymous working set.
+    // `source_paths` mirrors `loadDirWeights` discovery (same order as
+    // `mapped` was built) and is verified per file (size + leading
+    // bytes) before use; on any mismatch the export falls back to
+    // reading through the mmap views, which is always correct.
+    const SourceDiscovery = struct {
+        fn canOpen(io_: std.Io, path: []const u8) bool {
+            const f = std.Io.Dir.cwd().openFile(io_, path, .{}) catch return false;
+            f.close(io_);
+            return true;
+        }
+        fn discover(io_: std.Io, alloc: std.mem.Allocator, in_dir_: []const u8) ?[][]const u8 {
+            const index_path = pathJoin(alloc, in_dir_, "model.safetensors.index.json") catch return null;
+            if (tryReadFile(io_, alloc, index_path)) |index_bytes| {
+                var weight_map = st.parseIndexWeightMap(alloc, index_bytes) catch return null;
+                defer weight_map.deinit();
+                var seen = std.StringHashMap(void).init(alloc);
+                defer seen.deinit();
+                var paths: std.ArrayList([]const u8) = .empty;
+                var wit = weight_map.valueIterator();
+                while (wit.next()) |fname| {
+                    if (seen.contains(fname.*)) continue;
+                    seen.put(fname.*, {}) catch return null;
+                    const shard_path = pathJoin(alloc, in_dir_, fname.*) catch return null;
+                    paths.append(alloc, shard_path) catch return null;
+                }
+                return paths.toOwnedSlice(alloc) catch return null;
+            }
+            const single = pathJoin(alloc, in_dir_, "model.safetensors") catch return null;
+            if (canOpen(io_, single)) {
+                const one = alloc.alloc([]const u8, 1) catch return null;
+                one[0] = single;
+                return one;
+            }
+            for ([_][]const u8{ "pretrained.pt", "model.pt" }) |fname| {
+                const cand = pathJoin(alloc, in_dir_, fname) catch return null;
+                if (canOpen(io_, cand)) {
+                    const one = alloc.alloc([]const u8, 1) catch return null;
+                    one[0] = cand;
+                    return one;
+                }
+            }
+            return null;
+        }
+    };
+    const SourcedReader = struct {
+        io: std.Io,
+        files: []const std.Io.File,
+        mapped_items: []const platform.Mapped,
+
+        const Loc = struct { file_idx: usize, base_offset: usize };
+        const RawChunk = struct { got: usize, raw_len: usize };
+
+        fn locate(self: @This(), view: dt.TensorView) ?Loc {
+            if (view.bytes.len == 0 or self.files.len != self.mapped_items.len) return null;
+            const start = @intFromPtr(view.bytes.ptr);
+            const end = start +| view.bytes.len;
+            if (end < start) return null;
+            for (self.mapped_items, 0..) |m, idx| {
+                const base = @intFromPtr(m.bytes.ptr);
+                const limit = base + m.bytes.len;
+                if (start >= base and end <= limit) {
+                    return .{ .file_idx = idx, .base_offset = start - base };
+                }
+            }
+            return null;
+        }
+
+        fn readRaw(self: @This(), loc: Loc, view: dt.TensorView, start_elem: usize, want: usize, raw: []u8) LoadError!RawChunk {
+            const total = try view.numel();
+            if (start_elem >= total) return .{ .got = 0, .raw_len = 0 };
+            const got = @min(want, total - start_elem);
+            const raw_len: usize = blk: {
+                if (view.dtype.blockInfo()) |bi| {
+                    if (got % bi.elems != 0 or start_elem % bi.elems != 0) return error.DimensionMismatch;
+                    const r = @mulWithOverflow(got / bi.elems, bi.bytes);
+                    if (r[1] != 0) return error.ShapeOverflow;
+                    break :blk r[0];
+                }
+                const es = view.dtype.elemSize() orelse return error.UnsupportedDtype;
+                const r = @mulWithOverflow(got, es);
+                if (r[1] != 0) return error.ShapeOverflow;
+                break :blk r[0];
+            };
+            if (raw_len > raw.len) return error.DimensionMismatch;
+            const in_tensor: usize = blk: {
+                if (view.dtype.blockInfo()) |bi| {
+                    const r = @mulWithOverflow(start_elem / bi.elems, bi.bytes);
+                    if (r[1] != 0) return error.ShapeOverflow;
+                    break :blk r[0];
+                }
+                const es = view.dtype.elemSize() orelse return error.UnsupportedDtype;
+                const r = @mulWithOverflow(start_elem, es);
+                if (r[1] != 0) return error.ShapeOverflow;
+                break :blk r[0];
+            };
+            const off = @addWithOverflow(loc.base_offset, in_tensor);
+            if (off[1] != 0) return error.ShapeOverflow;
+            _ = self.files[loc.file_idx].readPositionalAll(self.io, raw[0..raw_len], off[0]) catch return error.InvalidHeader;
+            return .{ .got = got, .raw_len = raw_len };
+        }
+
+        fn fillChunk(self: @This(), view: dt.TensorView, start_elem: usize, dst: []f32, raw: []u8) LoadError!usize {
+            const loc = self.locate(view) orelse return error.DimensionMismatch;
+            const rc = try self.readRaw(loc, view, start_elem, dst.len, raw);
+            if (rc.got == 0) return 0;
+            var wv = view;
+            wv.bytes = raw[0..rc.raw_len];
+            wv.shape = .{ rc.got, 0, 0, 0 };
+            wv.ndim = 1;
+            const filled = try gguf.fillF32Chunk(wv, 0, dst[0..rc.got]);
+            if (filled != rc.got) return error.DimensionMismatch;
+            return rc.got;
+        }
+    };
+    var source_files: std.ArrayList(std.Io.File) = .empty;
+    defer {
+        for (source_files.items) |sf| sf.close(io);
+        source_files.deinit(aalloc);
+    }
+    var sourced_ok = false;
+    {
+        const source_paths: ?[][]const u8 = if (native_pt_path) |pp| blk: {
+            const one = aalloc.alloc([]const u8, 1) catch break :blk null;
+            one[0] = pp;
+            break :blk one;
+        } else SourceDiscovery.discover(io, aalloc, in_dir);
+        if (source_paths) |paths| {
+            if (paths.len == mapped.items.len) {
+                sourced_ok = true;
+                for (paths, 0..) |path, idx| {
+                    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch {
+                        sourced_ok = false;
+                        break;
+                    };
+                    source_files.append(aalloc, f) catch {
+                        f.close(io);
+                        sourced_ok = false;
+                        break;
+                    };
+                    const fst = f.stat(io) catch {
+                        sourced_ok = false;
+                        break;
+                    };
+                    if (fst.size != mapped.items[idx].bytes.len) {
+                        sourced_ok = false;
+                        break;
+                    }
+                    var probe: [64]u8 = undefined;
+                    const pn = @min(probe.len, mapped.items[idx].bytes.len);
+                    _ = f.readPositionalAll(io, probe[0..pn], 0) catch {
+                        sourced_ok = false;
+                        break;
+                    };
+                    if (!std.mem.eql(u8, probe[0..pn], mapped.items[idx].bytes[0..pn])) {
+                        sourced_ok = false;
+                        break;
+                    }
+                }
+                if (sourced_ok and source_files.items.len != mapped.items.len) sourced_ok = false;
+            }
+        }
+        if (!sourced_ok) {
+            for (source_files.items) |sf| sf.close(io);
+            source_files.clearRetainingCapacity();
+        }
+    }
+    const sourced = SourcedReader{ .io = io, .files = source_files.items, .mapped_items = mapped.items };
+    // Streaming export: keep only per-tensor descriptors (name, exported
+    // shape, source view, quantize flag) here. Payloads are converted
+    // and quantized in bounded chunks straight from the source views at
+    // write time (below), so no whole-model f32 image is ever held.
+    const Desc = struct {
+        name: []const u8,
+        shape: []const usize,
+        view: dt.TensorView,
+        header: gguf.HeaderEntry,
+    };
+    var descs: std.ArrayList(Desc) = .empty;
+    defer descs.deinit(aalloc);
     var it = table.map.iterator();
     while (it.next()) |e| {
         const v = e.value_ptr.*;
-        const data = try v.materializeF32(aalloc);
         // GGUF has no 0-dim tensors: export scalars as length-1 vectors.
         const shape = if (v.ndim == 0) try aalloc.dupe(usize, &.{1}) else try aalloc.dupe(usize, v.shape[0..v.ndim]);
         const do_q = quantize_q8 and v.ndim == 2 and v.dim(1) % 32 == 0;
-        try entries.append(aalloc, .{ .name = e.key_ptr.*, .shape = shape, .data = data, .quantize_q8_0 = do_q });
+        const numel = try v.numel();
+        try descs.append(aalloc, .{
+            .name = e.key_ptr.*,
+            .shape = shape,
+            .view = v,
+            .header = .{ .name = e.key_ptr.*, .shape = shape, .numel = numel, .quantize_q8_0 = do_q },
+        });
     }
+    // Sequential-access hint for the mmap'd source: once a tensor's
+    // bytes have been consumed, drop its page-aligned interior pages so
+    // file-backed pages do not accumulate in RSS for the rest of the
+    // export. Only whole pages strictly inside the byte range are
+    // released (boundary pages shared with neighbouring tensors are
+    // left alone), and only for ranges inside a real mmap mapping
+    // (`mmap_ptr`, never heap copies). Linux uses MADV_DONTNEED and
+    // Darwin MADV_FREE; on both, re-accessing a released file-backed
+    // page faults it back from the file, so correctness never depends
+    // on the hint. Other targets simply skip it. Best-effort: failures
+    // are ignored.
+    const SourceReleaser = struct {
+        fn release(mapped_items: []const platform.Mapped, bytes: []const u8) void {
+            if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos or builtin.os.tag == .ios or builtin.os.tag == .tvos or builtin.os.tag == .watchos or builtin.os.tag == .visionos or builtin.os.tag == .maccatalyst) {
+                if (bytes.len == 0) return;
+                const page = std.heap.pageSize();
+                if (page == 0) return;
+                const start_addr = @intFromPtr(bytes.ptr);
+                const raw_end = start_addr +| bytes.len;
+                if (raw_end < start_addr) return;
+                const aligned_start = std.mem.alignForward(usize, start_addr, page);
+                const aligned_end = std.mem.alignBackward(usize, raw_end, page);
+                if (aligned_end <= aligned_start) return;
+                for (mapped_items) |m| {
+                    if (m.mmap_ptr == null) continue;
+                    const base = @intFromPtr(m.bytes.ptr);
+                    const limit = base + m.bytes.len;
+                    if (aligned_start >= base and aligned_end <= limit) {
+                        const ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(aligned_start);
+                        const is_darwin = builtin.os.tag == .macos or builtin.os.tag == .ios or builtin.os.tag == .tvos or builtin.os.tag == .watchos or builtin.os.tag == .visionos or builtin.os.tag == .maccatalyst;
+                        const advice: u32 = if (is_darwin) @as(u32, std.posix.MADV.FREE) else @as(u32, std.posix.MADV.DONTNEED);
+                        std.posix.madvise(ptr, aligned_end - aligned_start, advice) catch {};
+                        return;
+                    }
+                }
+            }
+        }
+    };
+    // Reused conversion scratch: 64K elements (256KiB), a multiple of
+    // the 32-element q8_0 block, shared by the dedup comparison and by
+    // every tensor payload (released at function exit, never per-tensor
+    // reallocation).
+    const scratch = try std.heap.page_allocator.alloc(f32, 65536);
+    defer std.heap.page_allocator.free(scratch);
+    // Raw chunk buffer for positional source reads: 65536 f32 elements
+    // are 256KiB, the largest raw chunk the sourced reader can request
+    // (bf16/f16 chunks are 128KiB, blocked chunks smaller).
+    const raw = try std.heap.page_allocator.alloc(u8, 262144);
+    defer std.heap.page_allocator.free(raw);
     if (cfg.family == .fun_asr_nano) {
         // `lm_head.weight` is tied to `embed_tokens.weight` in this
         // checkpoint. Skip exporting it only when the materialized f32
         // data is bit-identical (same shape, same bytes); the loader
         // then falls back to embed_tokens for the logits projection
         // (`lm_head orelse embed` in the LLM paths). An untied
-        // checkpoint keeps its distinct lm_head entry.
+        // checkpoint keeps its distinct lm_head entry. The comparison
+        // streams both views through chunk scratch instead of
+        // materializing either tensor.
         var lm_idx: ?usize = null;
         var emb_idx: ?usize = null;
-        for (entries.items, 0..) |entry, idx| {
-            if (std.mem.endsWith(u8, entry.name, "lm_head.weight")) lm_idx = idx;
-            if (std.mem.endsWith(u8, entry.name, "embed_tokens.weight")) emb_idx = idx;
+        for (descs.items, 0..) |desc, idx| {
+            if (std.mem.endsWith(u8, desc.name, "lm_head.weight")) lm_idx = idx;
+            if (std.mem.endsWith(u8, desc.name, "embed_tokens.weight")) emb_idx = idx;
         }
         if (lm_idx != null and emb_idx != null) {
-            const lm = entries.items[lm_idx.?];
-            const emb = entries.items[emb_idx.?];
-            if (std.mem.eql(usize, lm.shape, emb.shape) and
-                std.mem.eql(u8, std.mem.sliceAsBytes(lm.data), std.mem.sliceAsBytes(emb.data)))
-            {
-                _ = entries.swapRemove(lm_idx.?);
+            const lm = descs.items[lm_idx.?];
+            const emb = descs.items[emb_idx.?];
+            if (std.mem.eql(usize, lm.shape, emb.shape)) {
+                const scratch2 = try std.heap.page_allocator.alloc(f32, scratch.len);
+                defer std.heap.page_allocator.free(scratch2);
+                // Prefer the positional source (no mmap pages faulted):
+                // identical raw chunks under the same dtype are equal
+                // without conversion; any differing chunk falls back to
+                // comparing the converted f32 chunk bit-for-bit, which
+                // preserves the materialized-equality semantics exactly
+                // (including cross-dtype pairs). Without a verified
+                // positional source, compare through the mmap views.
+                var equal: bool = false;
+                var compared = false;
+                if (sourced_ok) {
+                    if (sourced.locate(lm.view)) |loc_lm| {
+                        if (sourced.locate(emb.view)) |loc_emb| {
+                            const raw2 = try std.heap.page_allocator.alloc(u8, raw.len);
+                            defer std.heap.page_allocator.free(raw2);
+                            equal = true;
+                            compared = true;
+                            const total = try lm.view.numel();
+                            if ((try emb.view.numel()) != total) {
+                                equal = false;
+                            } else {
+                                var start: usize = 0;
+                                while (start < total) {
+                                    const ra = try sourced.readRaw(loc_lm, lm.view, start, scratch.len, raw);
+                                    const rb = try sourced.readRaw(loc_emb, emb.view, start, scratch.len, raw2);
+                                    if (ra.got != rb.got or ra.got == 0) {
+                                        equal = false;
+                                        break;
+                                    }
+                                    if (lm.view.dtype == emb.view.dtype and ra.raw_len == rb.raw_len and
+                                        std.mem.eql(u8, raw[0..ra.raw_len], raw2[0..rb.raw_len]))
+                                    {
+                                        start += ra.got;
+                                        continue;
+                                    }
+                                    const ga = try sourced.fillChunk(lm.view, start, scratch, raw);
+                                    const gb = try sourced.fillChunk(emb.view, start, scratch2, raw2);
+                                    if (ga != gb or !std.mem.eql(u8, std.mem.sliceAsBytes(scratch[0..ga]), std.mem.sliceAsBytes(scratch2[0..gb]))) {
+                                        equal = false;
+                                        break;
+                                    }
+                                    start += ga;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!compared) {
+                    equal = try gguf.tensorViewsEqualF32(lm.view, emb.view, scratch, scratch2);
+                    SourceReleaser.release(mapped.items, lm.view.bytes);
+                    SourceReleaser.release(mapped.items, emb.view.bytes);
+                }
+                if (equal) {
+                    _ = descs.swapRemove(lm_idx.?);
+                }
             }
         }
     }
@@ -1727,20 +2022,51 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try str_arrays.append(aalloc, .{ .k = "tokenizer.ggml.tokens", .values = tokens });
         try str_arrays.append(aalloc, .{ .k = "tokenizer.ggml.merges", .values = merges_list });
     }
-    const bytes = try gguf.writeGgufMeta(aalloc, arch_name, metas.items, str_metas.items, str_arrays.items, entries.items);
+    // Two-pass streaming write: header (with all tensor offsets computed
+    // from metadata alone) first, then one tensor payload at a time,
+    // each converted/quantized in bounded chunks from its source view.
+    // Payload writes stay bounded (<=1MiB direct slices, 256KiB scratch
+    // conversions), so multi-GB f32 exports never need a whole-file
+    // in-memory image or a single huge write.
+    const headers = try aalloc.alloc(gguf.HeaderEntry, descs.items.len);
+    for (descs.items, 0..) |desc, idx| headers[idx] = desc.header;
+    const offsets = try gguf.computeOffsets(aalloc, headers);
     const f = std.Io.Dir.cwd().createFile(io, out_path, .{}) catch return error.InvalidHeader;
     defer f.close(io);
-    var wbuf: [8192]u8 = undefined;
+    var wbuf: [65536]u8 = undefined;
     var fw = f.writer(io, &wbuf);
-    // Write in bounded chunks: a single write of a multi-GB f32 export
-    // (>3GB for Fun-ASR-Nano) fails in the positional file writer.
-    var off: usize = 0;
-    while (off < bytes.len) {
-        const end = @min(off + (16 << 20), bytes.len);
-        fw.interface.writeAll(bytes[off..end]) catch return error.InvalidHeader;
-        off = end;
+    var sw = gguf.StreamWriter{ .w = &fw.interface };
+    try gguf.writeHeader(&sw, arch_name, metas.items, str_metas.items, str_arrays.items, headers, offsets);
+    for (descs.items) |desc| {
+        try sw.beginTensor();
+        var wrote_sourced = false;
+        if (sourced_ok) {
+            if (sourced.locate(desc.view) != null) {
+                // Positional-read chunks (see SourcedReader): raw source
+                // bytes are pread into `raw`, converted into `scratch`
+                // through the same chunk filler the mmap path uses, then
+                // written f32 or q8_0-quantized from scratch. The mmap
+                // view itself is never dereferenced on this path.
+                var start: usize = 0;
+                while (start < desc.header.numel) {
+                    const got = try sourced.fillChunk(desc.view, start, scratch, raw);
+                    if (got == 0) break;
+                    if (desc.header.isQuantized()) {
+                        try gguf.writeQ8_0Slice(&sw, scratch[0..got]);
+                    } else {
+                        try gguf.writeF32Slice(&sw, scratch[0..got]);
+                    }
+                    start += got;
+                }
+                wrote_sourced = true;
+            }
+        }
+        if (!wrote_sourced) {
+            try gguf.writeTensorViewPayload(&sw, desc.view, desc.header, scratch);
+            SourceReleaser.release(mapped.items, desc.view.bytes);
+        }
     }
-    fw.interface.flush() catch return error.InvalidHeader;
+    try sw.flush();
 }
 
 pub const ERR_OK: i32 = 0;
