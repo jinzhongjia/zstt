@@ -103,7 +103,7 @@ def reference_mel(samples, n_mels, target_frames):
 
 
 def main():
-    exe = sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/zstt"
+    exe = sys.argv[1] if len(sys.argv) > 1 else ("zig-out/bin/zstt.exe" if os.name == "nt" else "zig-out/bin/zstt")
     if not os.path.exists(exe):
         raise SystemExit(f"zstt binary not found: {exe} (run zig build first)")
     raw = [0.5 * math.sin(2 * math.pi * 440.0 * i / SR) + 0.25 * math.sin(2 * math.pi * 1234.0 * i / SR)
