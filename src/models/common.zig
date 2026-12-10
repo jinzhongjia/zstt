@@ -15,6 +15,7 @@ pub const DecodeParams = struct {
     repetition_penalty: f32 = 1.0,
     no_repeat_ngram: u32 = 0,
     threads: u32 = 0,
+    cohere_mode: []const u8 = "verbatim",
     debug_dump: bool = false,
     io: ?std.Io = null,
 };
@@ -208,6 +209,7 @@ pub fn attention(
         80 => attentionDH(80, out, q, kk, vv, tq, tk, d, heads, causal, q_offset, scores),
         96 => attentionDH(96, out, q, kk, vv, tq, tk, d, heads, causal, q_offset, scores),
         128 => attentionDH(128, out, q, kk, vv, tq, tk, d, heads, causal, q_offset, scores),
+        160 => attentionDH(160, out, q, kk, vv, tq, tk, d, heads, causal, q_offset, scores),
         else => attentionGeneric(out, q, kk, vv, tq, tk, d, heads, dh, causal, q_offset, scores),
     }
 }
