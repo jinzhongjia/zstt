@@ -1,7 +1,6 @@
 // Unicode general-category range tables used by the byte-level BPE
 // pre-tokenizer. Generated from Python unicodedata (Unicode 17.0.0).
 // Ranges are inclusive and sorted; lookup is binary search.
-
 pub const letter_ranges = [_]struct { lo: u21, hi: u21 }{
     .{ .lo = 0x41, .hi = 0x5a },
     .{ .lo = 0x61, .hi = 0x7a },
@@ -688,7 +687,6 @@ pub const letter_ranges = [_]struct { lo: u21, hi: u21 }{
     .{ .lo = 0x30000, .hi = 0x3134a },
     .{ .lo = 0x31350, .hi = 0x33479 },
 };
-
 pub const number_ranges = [_]struct { lo: u21, hi: u21 }{
     .{ .lo = 0x30, .hi = 0x39 },
     .{ .lo = 0xb2, .hi = 0xb3 },
@@ -837,4 +835,3 @@ pub const number_ranges = [_]struct { lo: u21, hi: u21 }{
     .{ .lo = 0x1f100, .hi = 0x1f10c },
     .{ .lo = 0x1fbf0, .hi = 0x1fbf9 },
 };
-
