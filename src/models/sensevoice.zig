@@ -4,6 +4,7 @@ const st = @import("../loader/safetensors.zig");
 const cfgmod = @import("../loader/config.zig");
 const melmod = @import("../frontend/mel.zig");
 const dispatch = @import("../kernels/dispatch.zig");
+const pool = @import("../kernels/pool.zig");
 const common = @import("common.zig");
 
 const LoadError = dt.LoadError;
@@ -27,6 +28,52 @@ fn reqF32Prefixed(table: st.TensorTable, alloc: std.mem.Allocator, prefix: []con
 fn reqViewPrefixed(table: st.TensorTable, alloc: std.mem.Allocator, prefix: []const u8, field: []const u8) LoadError!dt.TensorView {
     const name = try fmtAlloc(alloc, "{s}{s}", .{ prefix, field });
     return reqView(table, name);
+}
+
+/// Parallel bf16 block GEMM over 2-column blocks: the same kernel and
+/// partitioning `dispatch.matMulPar` uses for its non-packed bf16 path,
+/// without the per-call weight packing (a fresh multi-MB page allocation,
+/// memset and scalar dequantize of every weight on every call — pure
+/// overhead when each weight matrix is used once per utterance, as in
+/// the Fun-ASR encoder/adaptor and LLM prefill). Per-element arithmetic
+/// is identical to the block kernel `dispatch` itself would run.
+const MatMulBlockCtx = struct {
+    a: []const f32,
+    k: usize,
+    n: usize,
+    w: dt.TensorView,
+    bias: ?[]const f32,
+    out: []f32,
+    rows: usize,
+};
+
+fn matMulBlockRowFn(ctx: *MatMulBlockCtx, block: usize) void {
+    const c0 = block * 2;
+    const c1 = @min(c0 + 2, ctx.n);
+    dispatch.simd.matMulBlockBf16(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
+}
+
+/// Row-count window in which the CPU block path measured faster than
+/// both the packed-panel path and (for the LLM prefill) a per-process
+/// GPU upload + submission, at 4 threads. Larger row counts keep the
+/// dispatched path, where GPU upload amortizes over more reuse.
+const cpu_block_max_rows: usize = 256;
+
+/// `dispatch.matMulPar`, except that bf16 GEMMs in the packed-panel
+/// eligibility window (and within `cpu_block_max_rows` rows) run the
+/// plain parallel bf16 block kernel instead of packing the weights on
+/// every call. All other shapes/dtypes delegate unchanged.
+pub fn matMulParFast(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, threads: usize) void {
+    const rows = if (n == 0) 0 else @divTrunc(out.len, n);
+    if (w.dtype == .bf16 and dispatch.useSimd() and rows >= 32 and rows <= cpu_block_max_rows) {
+        const work = @as(u128, rows) * @as(u128, n) * @as(u128, k);
+        if (work >= (1 << 24)) {
+            var ctx = MatMulBlockCtx{ .a = a, .k = k, .n = n, .w = w, .bias = bias, .out = out, .rows = rows };
+            pool.parRows(MatMulBlockCtx, &ctx, (n + 1) / 2, threads, matMulBlockRowFn);
+            return;
+        }
+    }
+    dispatch.matMulPar(a, k, n, w, bias, out, threads);
 }
 
 const SanmLayer = struct {
@@ -189,16 +236,29 @@ pub fn encode(self: *const EncoderModel, alloc: std.mem.Allocator, mel: melmod.M
     const scale: f32 = @floatCast(@sqrt(@as(f64, @floatFromInt(cfg.output_size))));
     for (x) |*v| v.* *= scale;
     addSinusoidal(x, lfr.frames, in_dim);
-    x = try sanmLayer(cfg, alloc, &self.first_layer, x, lfr.frames, in_dim, threads);
+    // Fun-path encoder: skip the per-call packed-panel (and GPU upload)
+    // overhead in dispatch for these single-use bf16 GEMMs, and reuse
+    // one scratch pool + ping-pong residual buffers across all layers.
+    var scratch = try allocSanmScratch(alloc, cfg, lfr.frames, in_dim);
+    const buf_a = try alloc.alloc(f32, lfr.frames * cfg.output_size);
+    const buf_b = try alloc.alloc(f32, lfr.frames * cfg.output_size);
+    var use_a = true;
+    var cur: []f32 = try sanmLayer(cfg, alloc, &self.first_layer, x, lfr.frames, in_dim, threads, true, &scratch, buf_a);
+    use_a = false;
     for (self.layers) |*layer| {
-        x = try sanmLayer(cfg, alloc, layer, x, lfr.frames, cfg.output_size, threads);
+        const out_buf: []f32 = if (use_a) buf_a else buf_b;
+        cur = try sanmLayer(cfg, alloc, layer, cur, lfr.frames, cfg.output_size, threads, true, &scratch, out_buf);
+        use_a = !use_a;
     }
     const h = try alloc.alloc(f32, lfr.frames * cfg.output_size);
-    dispatch.layerNormRows(h, x, self.after_norm_w, self.after_norm_b, 1e-5, cfg.output_size, threads);
-    @memcpy(x, h);
+    dispatch.layerNormRows(h, cur, self.after_norm_w, self.after_norm_b, 1e-5, cfg.output_size, threads);
+    cur = h;
     for (self.tp_layers) |*layer| {
-        x = try sanmLayer(cfg, alloc, layer, x, lfr.frames, cfg.output_size, threads);
+        const out_buf: []f32 = if (use_a) buf_a else buf_b;
+        cur = try sanmLayer(cfg, alloc, layer, cur, lfr.frames, cfg.output_size, threads, true, &scratch, out_buf);
+        use_a = !use_a;
     }
+    x = cur;
     const out = try alloc.alloc(f32, lfr.frames * cfg.output_size);
     dispatch.layerNormRows(out, x, self.tp_norm_w, self.tp_norm_b, 1e-5, cfg.output_size, threads);
     return .{ .data = out, .frames = lfr.frames };
@@ -253,6 +313,49 @@ fn addSinusoidal(x: []f32, tokens: usize, depth: usize) void {
     }
 }
 
+/// Reusable per-layer temporaries for `encode` (Fun path): allocated
+/// once for the whole encoder instead of ~14 fresh arena buffers per
+/// layer (70 layers), which faulted in hundreds of MB of fresh pages
+/// and thrashed cache. Every buffer is fully overwritten each layer
+/// before it is read, so reuse does not change results. The standalone
+/// SenseVoice path passes no scratch and keeps allocating per layer.
+const SanmScratch = struct {
+    h: []f32,
+    qkv: []f32,
+    qbuf: []f32,
+    kbuf: []f32,
+    vbuf: []f32,
+    vt: []f32,
+    fsmn_conv: []f32,
+    fsmn: []f32,
+    att: []f32,
+    scores: []f32,
+    attn_out: []f32,
+    h2: []f32,
+    ff: []f32,
+    tmp: []f32,
+};
+
+fn allocSanmScratch(alloc: std.mem.Allocator, cfg: Cfg, tokens: usize, max_in_dim: usize) LoadError!SanmScratch {
+    const out_dim = cfg.output_size;
+    return .{
+        .h = try alloc.alloc(f32, tokens * @max(max_in_dim, out_dim)),
+        .qkv = try alloc.alloc(f32, tokens * 3 * out_dim),
+        .qbuf = try alloc.alloc(f32, tokens * out_dim),
+        .kbuf = try alloc.alloc(f32, tokens * out_dim),
+        .vbuf = try alloc.alloc(f32, tokens * out_dim),
+        .vt = try alloc.alloc(f32, out_dim * tokens),
+        .fsmn_conv = try alloc.alloc(f32, out_dim * tokens),
+        .fsmn = try alloc.alloc(f32, tokens * out_dim),
+        .att = try alloc.alloc(f32, tokens * out_dim),
+        .scores = try alloc.alloc(f32, tokens),
+        .attn_out = try alloc.alloc(f32, tokens * out_dim),
+        .h2 = try alloc.alloc(f32, tokens * out_dim),
+        .ff = try alloc.alloc(f32, tokens * cfg.linear_units),
+        .tmp = try alloc.alloc(f32, tokens * out_dim),
+    };
+}
+
 fn sanmLayer(
     cfg_in: Cfg,
     alloc: std.mem.Allocator,
@@ -261,53 +364,98 @@ fn sanmLayer(
     tokens: usize,
     in_dim: usize,
     threads: u32,
+    cpu_block: bool,
+    scratch: ?*SanmScratch,
+    out_buf: ?[]f32,
 ) LoadError![]f32 {
+    const mm = struct {
+        fn f(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, thr: u32, fast: bool) void {
+            if (fast) {
+                matMulParFast(a, k, n, w, bias, out, thr);
+            } else {
+                dispatch.matMulPar(a, k, n, w, bias, out, thr);
+            }
+        }
+    }.f;
     const cfg = cfg_in;
     const out_dim: usize = cfg.output_size;
     const eps: f32 = 1e-5;
-    const h = try alloc.alloc(f32, tokens * in_dim);
+    var h: []f32 = undefined;
+    var qkv: []f32 = undefined;
+    var qbuf: []f32 = undefined;
+    var kbuf: []f32 = undefined;
+    var vbuf: []f32 = undefined;
+    var vt: []f32 = undefined;
+    var fsmn_conv: []f32 = undefined;
+    var fsmn: []f32 = undefined;
+    var att: []f32 = undefined;
+    var scores: []f32 = undefined;
+    var attn_out: []f32 = undefined;
+    var x: []f32 = undefined;
+    var h2: []f32 = undefined;
+    var ff: []f32 = undefined;
+    var tmp: []f32 = undefined;
+    if (scratch) |s| {
+        h = s.h[0 .. tokens * in_dim];
+        qkv = s.qkv[0 .. tokens * 3 * out_dim];
+        qbuf = s.qbuf[0 .. tokens * out_dim];
+        kbuf = s.kbuf[0 .. tokens * out_dim];
+        vbuf = s.vbuf[0 .. tokens * out_dim];
+        vt = s.vt[0 .. out_dim * tokens];
+        fsmn_conv = s.fsmn_conv[0 .. out_dim * tokens];
+        fsmn = s.fsmn[0 .. tokens * out_dim];
+        att = s.att[0 .. tokens * out_dim];
+        scores = s.scores[0..tokens];
+        attn_out = s.attn_out[0 .. tokens * out_dim];
+        x = out_buf.?;
+        h2 = s.h2[0 .. tokens * out_dim];
+        ff = s.ff[0 .. tokens * cfg.linear_units];
+        tmp = s.tmp[0 .. tokens * out_dim];
+    } else {
+        h = try alloc.alloc(f32, tokens * in_dim);
+        qkv = try alloc.alloc(f32, tokens * 3 * out_dim);
+        qbuf = try alloc.alloc(f32, tokens * out_dim);
+        kbuf = try alloc.alloc(f32, tokens * out_dim);
+        vbuf = try alloc.alloc(f32, tokens * out_dim);
+        vt = try alloc.alloc(f32, out_dim * tokens);
+        fsmn_conv = try alloc.alloc(f32, out_dim * tokens);
+        fsmn = try alloc.alloc(f32, tokens * out_dim);
+        att = try alloc.alloc(f32, tokens * out_dim);
+        scores = try alloc.alloc(f32, tokens);
+        attn_out = try alloc.alloc(f32, tokens * out_dim);
+        x = try alloc.alloc(f32, tokens * out_dim);
+        h2 = try alloc.alloc(f32, tokens * out_dim);
+        ff = try alloc.alloc(f32, tokens * cfg.linear_units);
+        tmp = try alloc.alloc(f32, tokens * out_dim);
+    }
     dispatch.layerNormRows(h, x_in, layer.norm1_w, layer.norm1_b, eps, in_dim, threads);
-    const qkv = try alloc.alloc(f32, tokens * 3 * out_dim);
-    dispatch.matMulPar(h, in_dim, 3 * out_dim, layer.qkv_w, layer.qkv_b, qkv, threads);
-    const qbuf = try alloc.alloc(f32, tokens * out_dim);
-    const kbuf = try alloc.alloc(f32, tokens * out_dim);
-    const vbuf = try alloc.alloc(f32, tokens * out_dim);
+    mm(h, in_dim, 3 * out_dim, layer.qkv_w, layer.qkv_b, qkv, threads, cpu_block);
     for (0..tokens) |t| {
         @memcpy(qbuf[t * out_dim ..][0..out_dim], qkv[t * 3 * out_dim ..][0..out_dim]);
         @memcpy(kbuf[t * out_dim ..][0..out_dim], qkv[t * 3 * out_dim + out_dim ..][0..out_dim]);
         @memcpy(vbuf[t * out_dim ..][0..out_dim], qkv[t * 3 * out_dim + 2 * out_dim ..][0..out_dim]);
     }
     // FSMN memory branch over v (depthwise conv over time, kernel cfg.kernel_size).
-    const vt = try alloc.alloc(f32, out_dim * tokens);
     for (0..tokens) |t| {
         for (0..out_dim) |c| vt[c * tokens + t] = vbuf[t * out_dim + c];
     }
-    const fsmn_conv = try alloc.alloc(f32, out_dim * tokens);
     dispatch.depthwiseConv1d(fsmn_conv, vt, layer.fsmn_w, out_dim, tokens, cfg.kernel_size, 1, cfg.kernel_size / 2, null, tokens);
-    const fsmn = try alloc.alloc(f32, tokens * out_dim);
     for (0..tokens) |t| {
         for (0..out_dim) |c| fsmn[t * out_dim + c] = fsmn_conv[c * tokens + t] + vbuf[t * out_dim + c];
     }
-    const att = try alloc.alloc(f32, tokens * out_dim);
-    const scores = try alloc.alloc(f32, tokens);
     common.attention(att, qbuf, kbuf, vbuf, tokens, tokens, out_dim, cfg.attention_heads, false, 0, scores);
-    const attn_out = try alloc.alloc(f32, tokens * out_dim);
-    dispatch.matMulPar(att, out_dim, out_dim, layer.out_w, layer.out_b, attn_out, threads);
+    mm(att, out_dim, out_dim, layer.out_w, layer.out_b, attn_out, threads, cpu_block);
     dispatch.addInPlace(attn_out, fsmn);
-    const x = try alloc.alloc(f32, tokens * out_dim);
     if (in_dim == out_dim) {
         @memcpy(x, x_in);
         dispatch.addInPlace(x, attn_out);
     } else {
         @memcpy(x, attn_out);
     }
-    const h2 = try alloc.alloc(f32, tokens * out_dim);
     dispatch.layerNormRows(h2, x, layer.norm2_w, layer.norm2_b, eps, out_dim, threads);
-    const ff = try alloc.alloc(f32, tokens * cfg.linear_units);
-    dispatch.matMulPar(h2, out_dim, cfg.linear_units, layer.ff1_w, layer.ff1_b, ff, threads);
+    mm(h2, out_dim, cfg.linear_units, layer.ff1_w, layer.ff1_b, ff, threads, cpu_block);
     dispatch.reluInPlace(ff);
-    const tmp = try alloc.alloc(f32, tokens * out_dim);
-    dispatch.matMulPar(ff, cfg.linear_units, out_dim, layer.ff2_w, layer.ff2_b, tmp, threads);
+    mm(ff, cfg.linear_units, out_dim, layer.ff2_w, layer.ff2_b, tmp, threads, cpu_block);
     dispatch.addInPlace(x, tmp);
     return x;
 }
@@ -335,15 +483,15 @@ pub fn transcribe(
     const scale: f32 = @floatCast(@sqrt(@as(f64, @floatFromInt(cfg.output_size))));
     for (x) |*v| v.* *= scale;
     addSinusoidal(x, tokens, in_dim);
-    x = try sanmLayer(cfg, alloc, &self.first_layer, x, tokens, in_dim, threads);
+    x = try sanmLayer(cfg, alloc, &self.first_layer, x, tokens, in_dim, threads, false, null, null);
     for (self.layers) |*layer| {
-        x = try sanmLayer(cfg, alloc, layer, x, tokens, cfg.output_size, threads);
+        x = try sanmLayer(cfg, alloc, layer, x, tokens, cfg.output_size, threads, false, null, null);
     }
     const h = try alloc.alloc(f32, tokens * cfg.output_size);
     dispatch.layerNormRows(h, x, self.after_norm_w, self.after_norm_b, 1e-5, cfg.output_size, threads);
     @memcpy(x, h);
     for (self.tp_layers) |*layer| {
-        x = try sanmLayer(cfg, alloc, layer, x, tokens, cfg.output_size, threads);
+        x = try sanmLayer(cfg, alloc, layer, x, tokens, cfg.output_size, threads, false, null, null);
     }
     dispatch.layerNormRows(h, x, self.tp_norm_w, self.tp_norm_b, 1e-5, cfg.output_size, threads);
     const vocab: usize = self.ctc_w.dim(0);
@@ -389,4 +537,35 @@ test "sensevoice lang query and lfr" {
     try std.testing.expectEqualSlices(f32, &[_]f32{ 0, 1, 0, 1, 2, 3 }, out.data[0..6]);
     try std.testing.expectEqualSlices(f32, &[_]f32{ 2, 3, 4, 5, 6, 7 }, out.data[6..12]);
     try std.testing.expectEqualSlices(f32, &[_]f32{ 6, 7, 8, 9, 10, 11 }, out.data[12..18]);
+}
+
+test "matMulParFast bf16 block path matches dispatched reference" {
+    const a = std.testing.allocator;
+    // Inside the fast-path window: rows in [32, 256], work >= 2^24.
+    const rows: usize = 40;
+    const k: usize = 1024;
+    const n: usize = 512;
+    const amat = try a.alloc(f32, rows * k);
+    defer a.free(amat);
+    for (amat, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.019) * 0.4;
+    const wbytes = try a.alloc(u8, n * k * 2);
+    defer a.free(wbytes);
+    for (0..n * k) |i| {
+        const v: f32 = @cos(@as(f32, @floatFromInt(i)) * 0.007) * 0.05;
+        const bits: u32 = @bitCast(v);
+        const h: u16 = @truncate(bits >> 16);
+        wbytes[i * 2] = @truncate(h);
+        wbytes[i * 2 + 1] = @truncate(h >> 8);
+    }
+    const w = dt.TensorView{ .bytes = wbytes, .dtype = .bf16, .shape = .{ n, k, 0, 0 }, .ndim = 2 };
+    const bias = try a.alloc(f32, n);
+    defer a.free(bias);
+    for (bias, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 13)) * 0.01;
+    const expect = try a.alloc(f32, rows * n);
+    defer a.free(expect);
+    const got = try a.alloc(f32, rows * n);
+    defer a.free(got);
+    dispatch.simd.matMulScalar(amat, k, n, w, bias, expect);
+    matMulParFast(amat, k, n, w, bias, got, 4);
+    for (expect, got) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-4);
 }
