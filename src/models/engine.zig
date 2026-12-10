@@ -1128,7 +1128,7 @@ fn melParamsFor(self: *Engine) melmod.Params {
     return p;
 }
 
-fn decodeParamsFor(self: *Engine, alloc: std.mem.Allocator) common.DecodeParams {
+fn decodeParamsFor(self: *Engine, alloc: std.mem.Allocator, tok: *tokenizer_mod.Tokenizer) common.DecodeParams {
     var max_new: u32 = self.config.max_new_tokens;
     if (self.options.max_new_tokens > 0) max_new = @intCast(self.options.max_new_tokens);
     var params = common.DecodeParams{
@@ -1145,7 +1145,7 @@ fn decodeParamsFor(self: *Engine, alloc: std.mem.Allocator) common.DecodeParams 
     if (self.options.hotwords.len > 0 and self.options.hotword_boost != 0) {
         var seqs: std.ArrayList([]const u32) = .empty;
         for (self.options.hotwords) |hw| {
-            const ids = self.tokenizer.encodeGreedy(hw) catch continue;
+            const ids = tok.encodeGreedy(hw) catch continue;
             seqs.append(alloc, ids) catch break;
         }
         params.hotword_seqs = seqs.items;
@@ -1309,24 +1309,32 @@ fn transcribeChunksParallel(self: *Engine, alloc: std.mem.Allocator, samples: []
 }
 
 fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f32, lang: []const u8, result_alloc: std.mem.Allocator, inner_threads: u32) ![]const u8 {
-    var params = decodeParamsFor(self, alloc);
+    // Encode/decode scratch goes through the tokenizer's allocator, which
+    // the engine wires to the load-time arena. Parallel chunk workers share
+    // one engine but must never allocate from one unsynchronized arena, so
+    // every segment tokenizes through a copy rebound to this chunk's arena.
+    // The vocab/merge tables are immutable after load, so sharing them
+    // read-only across workers is safe.
+    var tok = self.tokenizer;
+    tok.alloc = alloc;
+    var params = decodeParamsFor(self, alloc, &tok);
     if (inner_threads != 0) params.threads = inner_threads;
     if (self.config.family == .moonshine) {
         const m = &(self.moonshine_model orelse return error.UnsupportedFormat);
         const ids = try moonshine.transcribe(m, alloc, samples, params);
-        const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
+        const text = try decodeSkippingSpecials(alloc, &tok, ids);
         return try trimText(result_alloc, text);
     }
     if (self.config.family == .zipformer) {
         const m = &(self.zipformer_model orelse return error.UnsupportedFormat);
         const ids = try zipformer.transcribe(m, alloc, samples, params);
-        const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
+        const text = try decodeSkippingSpecials(alloc, &tok, ids);
         return try trimText(result_alloc, text);
     }
     if (self.config.family == .xasr_onnx) {
         const m = &(self.xasr_onnx_model orelse return error.UnsupportedFormat);
-        const ids = try m.transcribe(alloc, samples, &self.tokenizer, params);
-        const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
+        const ids = try m.transcribe(alloc, samples, &tok, params);
+        const text = try decodeSkippingSpecials(alloc, &tok, ids);
         return try trimText(result_alloc, text);
     }
     const p = melParamsFor(self);
@@ -1335,14 +1343,14 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
     switch (self.config.family) {
         .whisper => {
             const m = &(self.whisper_model orelse return error.UnsupportedFormat);
-            ids = try whisper.transcribe(m, alloc, mel, &self.tokenizer, lang, params);
-            const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
+            ids = try whisper.transcribe(m, alloc, mel, &tok, lang, params);
+            const text = try decodeSkippingSpecials(alloc, &tok, ids);
             return try trimText(result_alloc, text);
         },
         .cohere_asr_v2 => {
             const m = &(self.cohere_model orelse return error.UnsupportedFormat);
-            ids = try cohere.transcribe(m, alloc, mel, &self.tokenizer, lang, params);
-            const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
+            ids = try cohere.transcribe(m, alloc, mel, &tok, lang, params);
+            const text = try decodeSkippingSpecials(alloc, &tok, ids);
             var cleaned: std.ArrayList(u8) = .empty;
             defer cleaned.deinit(alloc);
             var i: usize = 0;
@@ -1361,26 +1369,26 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
         },
         .qwen3_asr => {
             const m = &(self.qwen_model orelse return error.UnsupportedFormat);
-            const text = try transcribeQwen(self, alloc, m, mel, lang, params);
+            const text = try transcribeQwen(self, alloc, m, mel, lang, params, &tok);
             return try trimText(result_alloc, text);
         },
         .nemotron_asr => {
             const m = &(self.nemotron_model orelse return error.UnsupportedFormat);
             ids = try nemotron.transcribe(m, alloc, mel, lang, params.threads, params.debug_dump);
-            const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
+            const text = try decodeSkippingSpecials(alloc, &tok, ids);
             return try trimText(result_alloc, text);
         },
         .sensevoice => {
             const m = &(self.sensevoice_model orelse return error.UnsupportedFormat);
             ids = try sensevoice.transcribe(m, alloc, mel, lang, params.threads);
-            const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
+            const text = try decodeSkippingSpecials(alloc, &tok, ids);
             return try trimText(result_alloc, text);
         },
         .fun_asr_nano => {
             const m = &(self.fun_model orelse return error.UnsupportedFormat);
             // Hotwords act as LLM prompt context (FunASR get_prompt);
             // hotword_boost is intentionally ignored for this model.
-            const text = try funasr_nano.transcribe(m, alloc, mel, &self.tokenizer, lang, self.options.hotwords, params.threads);
+            const text = try funasr_nano.transcribe(m, alloc, mel, &tok, lang, self.options.hotwords, params.threads);
             return try trimText(result_alloc, text);
         },
         .moonshine => return error.UnsupportedFormat,
@@ -1414,8 +1422,7 @@ fn qwenLangName(code: []const u8) []const u8 {
     return code;
 }
 
-fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenModel, mel: melmod.Mel, lang: []const u8, params: common.DecodeParams) ![]const u8 {
-    const tok = &self.tokenizer;
+fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenModel, mel: melmod.Mel, lang: []const u8, params: common.DecodeParams, tok: *tokenizer_mod.Tokenizer) ![]const u8 {
     const enc = try qwen.encodeAudio(m, alloc, mel, params.threads);
     const hidden: usize = self.config.qwen.hidden_size;
     if (enc.data.len != enc.len * hidden) return error.DimensionMismatch;
