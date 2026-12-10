@@ -8,7 +8,13 @@ pub const WavError = error{
 };
 
 pub const Decoded = struct {
+    /// Samples resampled to 16 kHz (see decodeWav).
     samples: []const f32,
+    /// Rate of `samples`, always 16000 after decodeWav resampling.
+    /// Callers must pass this (not the file header rate) as the rate
+    /// of `samples`; reporting the header rate here caused engine
+    /// transcribe to resample a second time and garble non-16 kHz
+    /// input.
     sample_rate_in: u32,
 };
 
@@ -126,44 +132,116 @@ pub fn decodeWav(alloc: std.mem.Allocator, bytes: []const u8) WavError!Decoded {
     }
 
     if (sample_rate == 16000) return .{ .samples = mono, .sample_rate_in = sample_rate };
-    const resampled = try resampleLinear(alloc, mono, sample_rate, 16000);
+    const resampled = try resample(alloc, mono, sample_rate, 16000);
     alloc.free(mono);
-    return .{ .samples = resampled, .sample_rate_in = sample_rate };
+    // Samples are now 16 kHz; report the rate of the returned
+    // samples so engine.transcribe does not resample them again.
+    return .{ .samples = resampled, .sample_rate_in = 16000 };
 }
 
-pub fn resampleLinear(alloc: std.mem.Allocator, in: []const f32, src_rate: u32, dst_rate: u32) error{OutOfMemory}![]f32 {
-    if (src_rate == dst_rate) {
+/// Bandlimited resampling with a Blackman-windowed sinc kernel.
+///
+/// Linear interpolation has no anti-alias filter on downsampling and
+/// strong spectral images on upsampling; raw-waveform frontends
+/// (Moonshine) and even mel frontends degrade badly on 8 kHz or
+/// 44.1 kHz input through it. The kernel width scales with the rate
+/// ratio so the cutoff tracks min(src, dst) Nyquist either way, and
+/// weights are renormalized over in-bounds taps so DC is preserved
+/// at the edges.
+///
+/// Kernel weights depend only on the fractional output position,
+/// which cycles with `dst/gcd(src,dst)` distinct phases (1 for
+/// 48k->16k, 441 for 44.1k->16k), so a polyphase table is built once
+/// and per-output work is plain multiply-adds (~32 ratio-scaled taps
+/// per sample). Rates whose phase count would make the table huge
+/// fall back to computing weights on the fly.
+pub fn resample(alloc: std.mem.Allocator, in: []const f32, src_rate: u32, dst_rate: u32) error{OutOfMemory}![]f32 {
+    if (in.len == 0) return try alloc.alloc(f32, 0);
+    if (src_rate == dst_rate or src_rate == 0 or dst_rate == 0) {
         const out = try alloc.alloc(f32, in.len);
         @memcpy(out, in);
         return out;
     }
-    if (in.len == 0) return try alloc.alloc(f32, 0);
     const out_len64 = (in.len - 1) * @as(u64, dst_rate) / src_rate + 1;
     const out_len: usize = @intCast(out_len64);
     const out = try alloc.alloc(f32, out_len);
-    // Exact rational stepping: output i reads position
-    // i*src_rate/dst_rate = idx + rem/dst_rate, maintained with integer
-    // adds instead of a floating multiply + floor per sample.
-    const base_step: usize = src_rate / dst_rate;
-    const rem_step: u32 = src_rate % dst_rate;
-    const dst_f: f32 = @floatFromInt(dst_rate);
-    var idx: usize = 0;
-    var rem: u32 = 0;
+    const ratio: f64 = @as(f64, @floatFromInt(dst_rate)) / @as(f64, @floatFromInt(src_rate));
+    // Ideal lowpass cutoff in cycles per input sample.
+    const cutoff: f64 = 0.5 * @min(1.0, ratio);
+    // Kernel half-width: 16 sinc lobes on each side.
+    const half: f64 = 8.0 / cutoff;
+    const k_half: i64 = @intFromFloat(@ceil(half));
+    const taps: usize = @intCast(2 * k_half + 1);
+    const weight = struct {
+        fn f(cutoff_: f64, half_: f64, d: f64) f64 {
+            const u: f64 = d / half_;
+            if (@abs(u) >= 1.0) return 0;
+            const x: f64 = 2.0 * cutoff_ * d;
+            const sinc: f64 = if (@abs(x) < 1e-12) 1.0 else @sin(std.math.pi * x) / (std.math.pi * x);
+            const window: f64 = 0.42 + 0.5 * @cos(std.math.pi * u) + 0.08 * @cos(2.0 * std.math.pi * u);
+            return 2.0 * cutoff_ * sinc * window;
+        }
+    }.f;
+    // Polyphase table when the phase count is sane.
+    var g: u64 = src_rate;
+    var b_: u64 = dst_rate;
+    while (b_ != 0) {
+        const t = g % b_;
+        g = b_;
+        b_ = t;
+    }
+    const phases: usize = @intCast(@as(u64, dst_rate) / g);
+    var table: ?[]f64 = null;
+    if (@as(u128, phases) * taps <= (1 << 22)) {
+        const tab = alloc.alloc(f64, phases * taps) catch return error.OutOfMemory;
+        errdefer alloc.free(tab);
+        for (0..phases) |p| {
+            const frac: f64 = @as(f64, @floatFromInt(p * g)) / @as(f64, @floatFromInt(dst_rate));
+            for (0..taps) |j| {
+                const d: f64 = @as(f64, @floatFromInt(@as(i64, @intCast(j)) - k_half)) - frac;
+                tab[p * taps + j] = weight(cutoff, half, d);
+            }
+        }
+        table = tab;
+    }
+    defer if (table) |tab| alloc.free(tab);
+    const n_in: i64 = @intCast(in.len);
     for (0..out_len) |i| {
-        const frac: f32 = @as(f32, @floatFromInt(rem)) / dst_f;
-        if (idx + 1 < in.len) {
-            out[i] = in[idx] * (1 - frac) + in[idx + 1] * frac;
+        var sum: f64 = 0;
+        var wsum: f64 = 0;
+        if (table) |tab| {
+            // Exact rational position: pos = i*src/dst.
+            const total: u64 = @as(u64, @intCast(i)) * src_rate;
+            const center: i64 = @intCast(total / dst_rate);
+            const phase: usize = @intCast((total % dst_rate) / g);
+            const row = tab[phase * taps ..][0..taps];
+            for (row, 0..) |h, j| {
+                if (h == 0) continue;
+                const idx: i64 = center + @as(i64, @intCast(j)) - k_half;
+                if (idx < 0 or idx >= n_in) continue;
+                sum += h * @as(f64, in[@intCast(idx)]);
+                wsum += h;
+            }
         } else {
-            out[i] = in[in.len - 1];
+            const pos: f64 = @as(f64, @floatFromInt(i)) / ratio;
+            const lo64: i64 = @intFromFloat(@floor(pos - half));
+            const hi64: i64 = @intFromFloat(@ceil(pos + half));
+            var idx = lo64;
+            while (idx <= hi64) : (idx += 1) {
+                if (idx < 0 or idx >= n_in) continue;
+                const h: f64 = weight(cutoff, half, @as(f64, @floatFromInt(idx)) - pos);
+                sum += h * @as(f64, in[@intCast(idx)]);
+                wsum += h;
+            }
         }
-        rem += rem_step;
-        idx += base_step;
-        if (rem >= dst_rate) {
-            rem -= dst_rate;
-            idx += 1;
-        }
+        out[i] = if (wsum != 0) @floatCast(sum / wsum) else 0;
     }
     return out;
+}
+
+/// Backwards-compatible alias for `resample` (now bandlimited, not linear).
+pub fn resampleLinear(alloc: std.mem.Allocator, in: []const f32, src_rate: u32, dst_rate: u32) error{OutOfMemory}![]f32 {
+    return resample(alloc, in, src_rate, dst_rate);
 }
 
 pub fn encodeWav16(alloc: std.mem.Allocator, samples: []const f32) error{OutOfMemory}![]u8 {
@@ -222,23 +300,77 @@ test "wav roundtrip and resample" {
     defer a.free(r);
     try std.testing.expectEqual(@as(usize, 800), r.len);
     try std.testing.expectError(error.InvalidWav, decodeWav(a, "not a wav file at all......"));
+    // Regression: decodeWav resamples to 16 kHz and must report the
+    // rate of the returned samples. Reporting the header rate made
+    // engine.transcribe resample a second time, garbling all
+    // non-16 kHz input. Patch the header to 8 kHz (same payload,
+    // half the rate = double the duration after resampling).
+    const wav8k = try a.dupe(u8, wav);
+    defer a.free(wav8k);
+    std.mem.writeInt(u32, wav8k[24..][0..4], 8000, .little);
+    std.mem.writeInt(u32, wav8k[28..][0..4], 16000, .little);
+    const dec8 = try decodeWav(a, wav8k);
+    defer a.free(dec8.samples);
+    try std.testing.expectEqual(@as(u32, 16000), dec8.sample_rate_in);
+    try std.testing.expect(dec8.samples.len >= 3198 and dec8.samples.len <= 3202);
 }
 
-test "resample rational stepping matches formula" {
+test "resample preserves DC and reconstructs in-band sines" {
     const a = std.testing.allocator;
-    var samples: [1000]f32 = undefined;
-    for (&samples, 0..) |*s, i| s.* = @sin(@as(f32, @floatFromInt(i)) * 0.07) + 0.3 * @cos(@as(f32, @floatFromInt(i)) * 0.013);
-    const rates = [_][2]u32{ .{ 32000, 16000 }, .{ 44100, 16000 }, .{ 16000, 48000 }, .{ 8000, 16000 }, .{ 22050, 44100 }, .{ 16000, 8000 } };
-    for (rates) |r| {
-        const out = try resampleLinear(a, samples[0..], r[0], r[1]);
+    // DC must survive any rate pair (edge renormalization).
+    var dc: [512]f32 = undefined;
+    @memset(dc[0..], 0.25);
+    const dc_rates = [_][2]u32{ .{ 32000, 16000 }, .{ 44100, 16000 }, .{ 16000, 48000 }, .{ 8000, 16000 }, .{ 22050, 44100 }, .{ 16000, 8000 } };
+    for (dc_rates) |r| {
+        const out = try resample(a, &dc, r[0], r[1]);
         defer a.free(out);
-        const step: f64 = @as(f64, @floatFromInt(r[0])) / @as(f64, @floatFromInt(r[1]));
-        for (out, 0..) |v, i| {
-            const posf = @as(f64, @floatFromInt(i)) * step;
-            const idx: usize = @intFromFloat(@floor(posf));
-            const frac: f32 = @floatCast(posf - @floor(posf));
-            const expect: f32 = if (idx + 1 < samples.len) samples[idx] * (1 - frac) + samples[idx + 1] * frac else samples[samples.len - 1];
-            try std.testing.expectApproxEqAbs(expect, v, 1e-6);
+        for (out) |v| try std.testing.expectApproxEqAbs(@as(f32, 0.25), v, 1e-5);
+    }
+    // A sine below both Nyqists must reconstruct analytically away
+    // from the edges (linear interpolation fails this on upsampling
+    // by leaving image energy, and on 44.1k->16k by aliasing).
+    const Case = struct { src: u32, dst: u32, freq: f64 };
+    const cases = [_]Case{
+        .{ .src = 8000, .dst = 16000, .freq = 1000 },
+        .{ .src = 44100, .dst = 16000, .freq = 1000 },
+        .{ .src = 48000, .dst = 16000, .freq = 2500 },
+        .{ .src = 16000, .dst = 48000, .freq = 3000 },
+        .{ .src = 22050, .dst = 16000, .freq = 700 },
+    };
+    for (cases) |c| {
+        const n: usize = @intCast(c.src);
+        const input = try a.alloc(f32, n);
+        defer a.free(input);
+        for (input, 0..) |*v, i| {
+            v.* = @floatCast(@sin(2.0 * std.math.pi * c.freq * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(c.src))));
+        }
+        const out = try resample(a, input, c.src, c.dst);
+        defer a.free(out);
+        // Interior only: skip roughly one kernel half-width at each end.
+        const margin: usize = @intCast(64 * c.dst / c.src + 64);
+        if (out.len <= 2 * margin) continue;
+        for (out[margin .. out.len - margin], margin..) |v, i| {
+            const expect: f32 = @floatCast(@sin(2.0 * std.math.pi * c.freq * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(c.dst))));
+            try std.testing.expectApproxEqAbs(expect, v, 0.02);
         }
     }
+}
+
+test "resample suppresses above-Nyquist energy on downsampling" {
+    const a = std.testing.allocator;
+    // 10 kHz sine at 44.1 kHz: above the 16 kHz Nyquist (8 kHz), so a
+    // proper anti-alias filter must remove it (linear interpolation
+    // folds it back near 6 kHz at near-full amplitude).
+    const n: usize = 44100;
+    const input = try a.alloc(f32, n);
+    defer a.free(input);
+    for (input, 0..) |*v, i| {
+        v.* = @floatCast(@sin(2.0 * std.math.pi * 10000.0 * @as(f64, @floatFromInt(i)) / 44100.0));
+    }
+    const out = try resample(a, input, 44100, 16000);
+    defer a.free(out);
+    var acc: f64 = 0;
+    for (out[1000 .. out.len - 1000]) |v| acc += @as(f64, v) * @as(f64, v);
+    const rms: f64 = @sqrt(acc / @as(f64, @floatFromInt(out.len - 2000)));
+    try std.testing.expect(rms < 0.05);
 }

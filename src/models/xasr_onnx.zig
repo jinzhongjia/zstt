@@ -44,6 +44,10 @@ pub const XasrOnnx = struct {
     join_graph: ?onnx.Graph = null,
     join: ?onnx_run.Session = null,
     t_in: usize,
+    /// Offline CTC exports (inputs x/x_lens, outputs log_probs/
+    /// log_probs_len) run the whole utterance in one graph pass
+    /// instead of the streaming chunk/state loop.
+    offline_ctc: bool = false,
     enc_dim: usize,
     dec_dim: usize,
     join_dim: usize,
@@ -75,6 +79,16 @@ pub const XasrOnnx = struct {
         }
         if (cfg.is_ctc) {
             if (self.enc_out_dim == 0) return error.InvalidConfig;
+            // Offline exports take x/x_lens and produce log_probs in
+            // one pass (no cached_* state inputs); streaming exports
+            // take processed_lens plus cached state tensors.
+            var has_x_lens = false;
+            var has_stream_state = false;
+            for (eg.inputs) |vi| {
+                if (std.mem.eql(u8, vi.name, "x_lens")) has_x_lens = true;
+                if (std.mem.startsWith(u8, vi.name, "cached_")) has_stream_state = true;
+            }
+            self.offline_ctc = has_x_lens and !has_stream_state;
             return self;
         }
         self.dec_graph = try onnx.parse(alloc, dec_bytes);
@@ -112,7 +126,47 @@ pub const XasrOnnx = struct {
         try sess.setInput(name, .{ .shape = sh, .kind = .{ .i64 = data }, .owned = owned_data });
     }
 
+    fn runEncoderOffline(self: *XasrOnnx, alloc: std.mem.Allocator, feats: []const f32, n_frames: usize) LoadError![]const f32 {
+        try self.enc.resetRun();
+        try setVecInput(&self.enc, alloc, "x", &.{ 1, n_frames, self.cfg.feature_dim }, @constCast(feats[0 .. n_frames * self.cfg.feature_dim]), false);
+        var lens: [1]i64 = .{@intCast(n_frames)};
+        if (self.encInput("x_lens") != null) {
+            try setI64Input(&self.enc, alloc, "x_lens", &.{1}, &lens, false);
+        }
+        for (self.enc_graph.inputs) |vi| {
+            if (std.mem.eql(u8, vi.name, "x") or std.mem.eql(u8, vi.name, "x_lens")) continue;
+            const shape = alloc.alloc(usize, vi.dims.len) catch return error.OutOfMemory;
+            var n: usize = 1;
+            for (vi.dims, 0..) |d, i| {
+                shape[i] = if (d < 0) 1 else @intCast(d);
+                n *= shape[i];
+            }
+            if (vi.dtype == 7) {
+                const data = alloc.alloc(i64, n) catch return error.OutOfMemory;
+                @memset(data, 0);
+                try setI64Input(&self.enc, alloc, vi.name, shape, data, true);
+            } else {
+                const data = alloc.alloc(f32, n) catch return error.OutOfMemory;
+                @memset(data, 0);
+                try setVecInput(&self.enc, alloc, vi.name, shape, data, true);
+            }
+        }
+        try self.enc.run();
+        const eo_name = outputName(self.enc_graph, "log_probs");
+        const eo = self.enc.get(eo_name) orelse return error.MissingTensor;
+        if (eo.kind != .f32) return error.UnsupportedFormat;
+        if (self.enc_out_dim == 0 or eo.kind.f32.len % self.enc_out_dim != 0) return error.DimensionMismatch;
+        var rows: usize = eo.kind.f32.len / self.enc_out_dim;
+        if (self.enc.get("log_probs_len")) |ll| {
+            if (ll.kind == .i64 and ll.kind.i64.len >= 1 and ll.kind.i64[0] >= 0) {
+                rows = @min(rows, @as(usize, @intCast(ll.kind.i64[0])));
+            }
+        }
+        return alloc.dupe(f32, eo.kind.f32[0 .. rows * self.enc_out_dim]) catch return error.OutOfMemory;
+    }
+
     fn runEncoderChunks(self: *XasrOnnx, alloc: std.mem.Allocator, feats: []const f32, n_frames: usize) LoadError![]const f32 {
+        if (self.offline_ctc) return self.runEncoderOffline(alloc, feats, n_frames);
         var states: std.StringHashMap(State) = .init(alloc);
         var plens: [1]i64 = .{0};
         for (self.enc_graph.inputs) |vi| {
@@ -136,7 +190,7 @@ pub const XasrOnnx = struct {
             while (it.next()) |e| try setVecInput(&self.enc, alloc, e.key_ptr.*, e.value_ptr.shape, e.value_ptr.data, false);
             try setI64Input(&self.enc, alloc, "processed_lens", &.{1}, &plens, false);
             try self.enc.run();
-            const eo_name = outputName(self.enc_graph, "encoder_out");
+            const eo_name = outputName(self.enc_graph, if (self.cfg.is_ctc) "log_probs" else "encoder_out");
             const eo = self.enc.get(eo_name) orelse return error.MissingTensor;
             if (eo.kind != .f32) return error.UnsupportedFormat;
             out.appendSlice(alloc, eo.kind.f32) catch return error.OutOfMemory;
@@ -183,8 +237,10 @@ pub const XasrOnnx = struct {
 
     pub fn transcribe(self: *XasrOnnx, alloc: std.mem.Allocator, samples: []const f32, tok: *tokenizer_mod.Tokenizer, params: common.DecodeParams) LoadError![]const u32 {
         _ = tok;
-        // sherpa-onnx appends 0.66 s of silence so the last chunk is emitted.
-        const pad: usize = @intFromFloat(self.cfg.tail_padding * 16000.0);
+        // Streaming exports need sherpa-onnx's 0.66 s tail silence so
+        // the last chunk is emitted; offline exports take the exact
+        // utterance length via x_lens and must not be padded.
+        const pad: usize = if (self.offline_ctc) 0 else @intFromFloat(self.cfg.tail_padding * 16000.0);
         const padded = alloc.alloc(f32, samples.len + pad) catch return error.OutOfMemory;
         @memcpy(padded[0..samples.len], samples);
         @memset(padded[samples.len..], 0);

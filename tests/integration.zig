@@ -519,6 +519,67 @@ test "toy zipformer end-to-end + determinism" {
     try std.testing.expectEqualStrings(t1, t4);
 }
 
+test "zipformer preset inference from tensor shapes" {
+    // Minimal standard-head-dim (qhd=32, phd=4, vhd=12) shape table:
+    // only the tensors inferZipformerConfig reads, sized like a real
+    // 2-stack Zipformer2 checkpoint (stack1 downsampled by 2).
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var entries: std.ArrayList(zstt.safetensors.TestEntry) = .empty;
+    defer entries.deinit(alloc);
+    var seed: u32 = 5150;
+    try toyAdd(&entries, alloc, "model.encoder_embed.conv.0.weight", &.{ 8, 1, 3, 3 }, 72, &seed, 0.05);
+    // Stack 0: ds=1 path, 2 layers, dim=192, ff=512, kernel=31.
+    for (0..2) |j| {
+        const b = try std.fmt.allocPrint(alloc, "model.encoder.encoders.0.layers.{d}.", .{j});
+        try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}self_attn_weights.in_proj.weight", .{b}), 272, 192, &seed);
+        try toyAdd(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}self_attn_weights.linear_pos.weight", .{b}), &.{ 16, 48 }, 16 * 48, &seed, 0.05);
+        try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}self_attn1.in_proj.weight", .{b}), 48, 192, &seed);
+        try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}feed_forward2.in_proj.weight", .{b}), 512, 192, &seed);
+        try toyAdd(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}conv_module1.depthwise_conv.chunkwise_conv.weight", .{b}), &.{ 192, 1, 31 }, 192 * 31, &seed, 0.05);
+    }
+    // Stack 1: ds=2 (.encoder.layers. path), 1 layer, dim=256, ff=768, kernel=15.
+    try toyAdd(&entries, alloc, "model.encoder.encoders.1.downsample.bias", &.{2}, 2, &seed, 0.01);
+    {
+        const b = "model.encoder.encoders.1.encoder.layers.0.";
+        try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}self_attn_weights.in_proj.weight", .{b}), 272, 256, &seed);
+        try toyAdd(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}self_attn_weights.linear_pos.weight", .{b}), &.{ 16, 48 }, 16 * 48, &seed, 0.05);
+        try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}self_attn1.in_proj.weight", .{b}), 48, 256, &seed);
+        try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}feed_forward2.in_proj.weight", .{b}), 768, 256, &seed);
+        try toyAdd(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}conv_module1.depthwise_conv.chunkwise_conv.weight", .{b}), &.{ 256, 1, 15 }, 256 * 15, &seed, 0.05);
+    }
+    try toyLin(&entries, alloc, "model.ctc_output.1.weight", 1000, 256, &seed);
+    const weights = try zstt.safetensors.writeSafetensorsForTest(alloc, entries.items);
+    var table = zstt.safetensors.TensorTable.init(alloc);
+    defer table.deinit();
+    try zstt.safetensors.loadSafetensorsFile(alloc, weights, &table);
+    const cfg = try zstt.engine.inferZipformerConfig(alloc, table);
+    try std.testing.expectEqual(zstt.config_mod.Family.zipformer, cfg.family);
+    try std.testing.expectEqual(@as(u32, 2), cfg.zipformer.num_stacks);
+    try std.testing.expectEqual(@as(u32, 192), cfg.zipformer.encoder_dim[0]);
+    try std.testing.expectEqual(@as(u32, 256), cfg.zipformer.encoder_dim[1]);
+    try std.testing.expectEqual(@as(u32, 2), cfg.zipformer.num_layers[0]);
+    try std.testing.expectEqual(@as(u32, 1), cfg.zipformer.num_layers[1]);
+    try std.testing.expectEqual(@as(u32, 1), cfg.zipformer.downsampling_factor[0]);
+    try std.testing.expectEqual(@as(u32, 2), cfg.zipformer.downsampling_factor[1]);
+    try std.testing.expectEqual(@as(u32, 4), cfg.zipformer.num_heads[0]);
+    try std.testing.expectEqual(@as(u32, 4), cfg.zipformer.num_heads[1]);
+    try std.testing.expectEqual(@as(u32, 512), cfg.zipformer.ff_dim[0]);
+    try std.testing.expectEqual(@as(u32, 768), cfg.zipformer.ff_dim[1]);
+    try std.testing.expectEqual(@as(u32, 31), cfg.zipformer.cnn_kernel[0]);
+    try std.testing.expectEqual(@as(u32, 15), cfg.zipformer.cnn_kernel[1]);
+    try std.testing.expectEqual(@as(u32, 32), cfg.zipformer.query_head_dim);
+    try std.testing.expectEqual(@as(u32, 4), cfg.zipformer.pos_head_dim);
+    try std.testing.expectEqual(@as(u32, 12), cfg.zipformer.value_head_dim);
+    try std.testing.expectEqual(@as(u32, 48), cfg.zipformer.pos_dim);
+    try std.testing.expectEqual(@as(u32, 32), cfg.zipformer.chunk_frames);
+    try std.testing.expectEqual(@as(u32, 256), cfg.zipformer.left_context_frames);
+    try std.testing.expectEqual(@as(u32, 1000), cfg.zipformer.vocab_size);
+    try std.testing.expect(cfg.zipformer.is_ctc);
+    try std.testing.expect(!cfg.zipformer.use_model_avg);
+}
+
 test "c abi from memory" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

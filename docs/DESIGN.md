@@ -37,14 +37,19 @@ validated at load; malformed files return errors, never panic.
   (SenseVoice `.bpe.model`, parsed as protobuf).
 - ONNX is also a first-class weight format for models that are only
   published there: `loader/onnx.zig` parses the ONNX protobuf (nodes,
-  attributes, initializers, input shapes, metadata) and `loader/onnx_run.zig`
-  executes the graph with runtime shape inference over f32/i64 tensors
-  (34 op types: broadcast elementwise, Shape/Gather/Slice/Concat/Reshape/
-  Transpose/Expand/Tile/Where, MatMul/Gemm/Conv/Softmax, ...). The X-ASR
-  encoder/decoder/joiner ONNX exports run directly this way; the first
-  encoder chunk matches onnxruntime to 2e-6. It is slower than the native
-  `.pt`/GGUF paths but supports ONNX-only checkpoints (X-ASR punctuation
-  deployment).
+  attributes including subgraph attributes, initializers, input shapes,
+  metadata) and `loader/onnx_run.zig` executes the graph with runtime
+  shape inference over f32/i64 tensors (broadcast elementwise,
+  Shape/Gather/Slice/Concat/Reshape/Transpose/Expand/Tile/Where,
+  MatMul/Gemm/Conv/Softmax, If subgraphs with outer-tensor captures,
+  Mod/Less/ScatterND/Identity/Sin/Cos/Atan/Sign, ...). Both streaming
+  exports (chunked, with `cached_*` state inputs and `processed_lens`)
+  and offline exports (single pass with `x`/`x_lens` inputs and
+  `log_probs`/`log_probs_len` outputs, e.g. sherpa-onnx's offline
+  Zipformer2 CTC models) run this way. The X-ASR encoder/decoder/joiner
+  ONNX exports run directly; the first encoder chunk matches
+  onnxruntime to 2e-6. It is slower than the native `.pt`/GGUF paths
+  but supports ONNX-only checkpoints (X-ASR punctuation deployment).
 
 Tensor views are `{bytes, dtype, shape[4], ndim}` into the mapping. Small
 tensors (norms/biases) are materialized to f32 in an arena at load; large
@@ -52,7 +57,10 @@ matrices are read in their source dtype by the kernels.
 
 ## Frontend
 
-- WAV decode (PCM 8/16/24/32, float32), downmix, linear resample to 16 kHz.
+- WAV decode (PCM 8/16/24/32, float32), downmix, bandlimited resample
+  to 16 kHz (Blackman-windowed sinc, cutoff tracks the lower Nyquist;
+  `decodeWav` returns 16 kHz samples and reports 16000 as their rate,
+  so `engine.transcribe` never resamples twice).
 - Generic mixed-radix FFT (any size incl. 400) with precomputed twiddle table.
 - Slaney log-mel, `log10(max(x,1e-10))`, dynamic range `max-8`, `(x+4)/4`.
   Whisper: 80/128 mel, reflect-start padding, pad/trim to 3000 frames
@@ -148,6 +156,27 @@ builds are CPU-only, since Zig's built-in ELF loader cannot resolve
   the deployment ONNX bundle ships a separate, punctuation-finetuned checkpoint
   with its own `tokens.txt` - use the token table that matches the checkpoint
   (the `.pt` transcribes zh/en test audio correctly with `lang_5000` tokens).
+  A `config.json` is optional for these checkpoints: when it is
+  absent, `loadFromPath`/`inspect`/`quantize` preset-infer the
+  Zipformer config from tensor shapes (`inferZipformerConfig` in
+  `engine.zig` - stack dims/layers/heads/FF/kernel/downsampling
+  from shapes, raw `model.*` weights preferred over a training
+  checkpoint's `model_avg.*`, runtime chunk/left preset to 32/256).
+  A user-supplied `config.json` always takes precedence; wrong dims
+  in one fail cleanly with `DimensionMismatch`. For the public
+  training checkpoint (`checkpoint-408000`, whose `model_avg`
+  average is still degraded mid-training), the preset therefore
+  uses the raw `model` weights - equivalent to this explicit
+  config:
+  `encoder_dim=[192,256,512,768,512,256]`,
+  `num_encoder_layers=[2,2,4,5,4,2]`, `downsampling_factor=[1,2,4,8,4,2]`,
+  `num_heads=[4,4,4,8,4,4]`, `feedforward_dim=[512,768,1536,2048,1536,768]`,
+  `cnn_module_kernel=[31,31,15,15,15,31]`, query/value/pos head dims
+  32/12/4, `pos_dim=48`, `decoder_dim=joiner_dim=512`, `vocab_size=5000`,
+  `blank_id=0`, `context_size=2`, `chunk_frames=16`,
+  `left_context_frames=64`, `"is_ctc": false`, `"has_encoder_proj": true`.
+  An `export.py`-averaged `pretrained.pt` instead keys its averaged
+  weights under `model_avg.*`; set `"use_model_avg": true` for those.
   Hotwords are supported at decode time (`--hotword`, `--hotword-boost`): the
   hotword text is greedily tokenized against the token table, a token trie is
   built, and the logits of tokens continuing the longest matched prefix are
@@ -165,6 +194,12 @@ ownership to the caller (`zstt_free_text`).
 - `zig build test`: unit tests (FFT vs naive DFT, mel, kernels scalar vs
   vector, loaders, malformed-input mutation) plus a toy-whisper end-to-end
   regression with thread-count determinism. Real weights are never committed.
+  A few tests optionally run against local real-weight fixtures when
+  present (otherwise they skip): set `ZSTT_ONNX_DIR` to a directory
+  holding `encoder-160ms.onnx`/`decoder-160ms.onnx` plus
+  `chunk_feats.raw`/`chunk_enc.raw` onnxruntime probes, and
+  `ZSTT_FUNASR_MODEL_DIR`/`ZSTT_FUNASR_AUDIO_DIR` to a Fun-ASR-Nano-2512
+  directory and its oracle wav files.
 - `tools/parity_*.py`: stdlib-only checks (mel, loader, toy whisper, config).
 - Real-weight parity verified against transformers references for
   whisper-tiny, cohere-transcribe-2.0-nano, Qwen3-ASR-0.6B,
@@ -175,4 +210,6 @@ ownership to the caller (`zstt_free_text`).
   Moonshine tiny (token ids match a NumPy port of
   `MoonshineForConditionalGeneration` on the same audio; base produces the
   same transcript on the validation clip). Zipformer2 CTC Chinese matches the
-  sherpa-onnx ONNX streaming reference exactly (`好这是一个测试今天天很好`).
+  sherpa-onnx ONNX streaming reference exactly (`好这是一个测试今天天很好`);
+  the offline Zipformer2 CTC ONNX export (`x`/`x_lens`) matches the same
+  reference through the interpreter's If-subgraph path.

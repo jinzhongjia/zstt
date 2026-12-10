@@ -1209,8 +1209,24 @@ test "funasr-nano inferDims from fake tiny table" {
     try std.testing.expectError(error.DimensionMismatch, inferDims(alloc, bad));
 }
 
-const fixture_model_dir = "/private/var/folders/18/56mh_8j53vj704f_cfjpwcvw0000gn/T/opencode/models/fun-asr-nano-2512";
-const fixture_audio_dir = "/private/var/folders/18/56mh_8j53vj704f_cfjpwcvw0000gn/T/opencode/ref/funasr_oracle/audio";
+/// Real-weight fixture dirs for the optional end-to-end test below.
+/// Override with ZSTT_FUNASR_MODEL_DIR / ZSTT_FUNASR_AUDIO_DIR;
+/// fall back to the original macOS fixture locations. Missing files
+/// skip the test. Env access is test-only and libc-guarded.
+fn fixtureDir(alloc: std.mem.Allocator, env_name: []const u8, fallback: []const u8) []const u8 {
+    if (comptime @import("builtin").os.tag == .freestanding) return fallback;
+    if (comptime !@import("builtin").link_libc) return fallback;
+    if (std.process.getEnvVarOwned(alloc, env_name)) |v| return v;
+    return fallback;
+}
+
+fn fixture_model_dir(alloc: std.mem.Allocator) []const u8 {
+    return fixtureDir(alloc, "ZSTT_FUNASR_MODEL_DIR", "/private/var/folders/18/56mh_8j53vj704f_cfjpwcvw0000gn/T/opencode/models/fun-asr-nano-2512");
+}
+
+fn fixture_audio_dir(alloc: std.mem.Allocator) []const u8 {
+    return fixtureDir(alloc, "ZSTT_FUNASR_AUDIO_DIR", "/private/var/folders/18/56mh_8j53vj704f_cfjpwcvw0000gn/T/opencode/ref/funasr_oracle/audio");
+}
 
 fn fixtureSenseMelParams() melmod.Params {
     return .{
@@ -1248,16 +1264,16 @@ test "funasr-nano fixture end-to-end (skipped if absent)" {
     defer threaded.deinit();
     const io = threaded.io();
 
-    const pt_path = try std.fmt.allocPrint(alloc, "{s}/model.pt", .{fixture_model_dir});
+    const pt_path = try std.fmt.allocPrint(alloc, "{s}/model.pt", .{fixture_model_dir(alloc)});
     var mapped = platform.mapFile(io, alloc, pt_path) catch return;
     defer mapped.deinit(alloc);
 
     const tok_t0 = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
     var table = st.TensorTable.init(alloc);
     try torchzip.loadTorchZip(alloc, mapped.bytes, &table);
-    const tok_bytes = platform.readFileAlloc(io, alloc, try std.fmt.allocPrint(alloc, "{s}/Qwen3-0.6B/tokenizer.json", .{fixture_model_dir})) catch return;
+    const tok_bytes = platform.readFileAlloc(io, alloc, try std.fmt.allocPrint(alloc, "{s}/Qwen3-0.6B/tokenizer.json", .{fixture_model_dir(alloc)})) catch return;
     var tok = try tokenizer_mod.loadTokenizerJson(alloc, tok_bytes);
-    if (platform.readFileAlloc(io, alloc, try std.fmt.allocPrint(alloc, "{s}/Qwen3-0.6B/tokenizer_config.json", .{fixture_model_dir}))) |cbytes| {
+    if (platform.readFileAlloc(io, alloc, try std.fmt.allocPrint(alloc, "{s}/Qwen3-0.6B/tokenizer_config.json", .{fixture_model_dir(alloc)}))) |cbytes| {
         tokenizer_mod.mergeAddedTokens(&tok, cbytes) catch {};
     } else |_| {}
     // Inferred dims must equal the known Fun-ASR-Nano-2512 values.
@@ -1300,7 +1316,7 @@ test "funasr-nano fixture end-to-end (skipped if absent)" {
         .{ .wav = "en.wav", .lang = "auto", .hotwords = &.{"tribal chieftain"}, .want = "The tribal chieftain called for the boy, and presented him with fifty pieces of gold." },
     };
     for (cases) |c| {
-        const wav_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ fixture_audio_dir, c.wav });
+        const wav_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ fixture_audio_dir(alloc), c.wav });
         const wav_bytes = platform.readFileAlloc(io, alloc, wav_path) catch return;
         const decoded = try wavmod.decodeWav(alloc, wav_bytes);
         const mel = try melmod.computeLogMel(alloc, decoded.samples, fixtureSenseMelParams());

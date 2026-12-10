@@ -46,6 +46,8 @@ pub const Attr = union(enum) {
     floats: []const f32,
     ints: []const i64,
     strings: []const []const u8,
+    /// Subgraph (If/Loop branch). Points into the owning Graph arena.
+    g: *const GraphParts,
 };
 
 pub const Node = struct {
@@ -264,14 +266,18 @@ fn parseTensor(alloc: std.mem.Allocator, src: []const u8) LoadError!TensorProto 
 
 const AttrKV = struct { name: []const u8, value: Attr };
 
-const AttrKind = enum { none, f, i, s, t, floats, ints, strings };
+const AttrKind = enum { none, f, i, s, t, floats, ints, strings, g };
 
-fn parseAttr(alloc: std.mem.Allocator, src: []const u8) LoadError!?AttrKV {
+/// Maximum nesting depth for subgraph attributes (If branches).
+pub const max_graph_depth: usize = 8;
+
+fn parseAttr(alloc: std.mem.Allocator, src: []const u8, depth: usize) LoadError!?AttrKV {
     var name: []const u8 = "";
     var f: ?f32 = null;
     var i: ?i64 = null;
     var s: ?[]const u8 = null;
     var t: ?TensorProto = null;
+    var g: ?*const GraphParts = null;
     var atype: i64 = 0;
     var has_floats = false;
     var has_ints = false;
@@ -303,6 +309,14 @@ fn parseAttr(alloc: std.mem.Allocator, src: []const u8) LoadError!?AttrKV {
             },
             5 => {
                 if (wire == 2) t = try parseTensor(alloc, try readLen(src, &pos)) else try skipField(src, &pos, wire);
+            },
+            6 => { // g: subgraph (GraphProto), used by If branches
+                if (wire == 2) {
+                    const parts = try parseGraph(alloc, try readLen(src, &pos), depth + 1);
+                    const holder = alloc.create(GraphParts) catch return error.OutOfMemory;
+                    holder.* = parts;
+                    g = holder;
+                } else try skipField(src, &pos, wire);
             },
             7 => { // floats
                 if (wire == 2) {
@@ -348,9 +362,9 @@ fn parseAttr(alloc: std.mem.Allocator, src: []const u8) LoadError!?AttrKV {
         }
     }
 
-    // AttributeType: 1 FLOAT, 2 INT, 3 STRING, 4 TENSOR, 6 FLOATS, 7 INTS,
-    // 8 STRINGS. Anything else (graph, sparse tensor, type proto, ...) is not
-    // representable in `Attr` and is dropped.
+    // AttributeType: 1 FLOAT, 2 INT, 3 STRING, 4 TENSOR, 5 GRAPH,
+    // 6 FLOATS, 7 INTS, 8 STRINGS. Anything else (sparse tensor, type
+    // proto, ...) is not representable in `Attr` and is dropped.
     const kind: AttrKind = blk: {
         if (atype != 0) {
             break :blk switch (atype) {
@@ -358,12 +372,14 @@ fn parseAttr(alloc: std.mem.Allocator, src: []const u8) LoadError!?AttrKV {
                 2 => if (i != null) .i else .none,
                 3 => if (s != null) .s else .none,
                 4 => if (t != null) .t else .none,
+                5 => if (g != null) .g else .none,
                 6 => .floats,
                 7 => .ints,
                 8 => .strings,
                 else => .none,
             };
         }
+        if (g != null) break :blk .g;
         if (t != null) break :blk .t;
         if (s != null) break :blk .s;
         if (has_floats) break :blk .floats;
@@ -380,6 +396,7 @@ fn parseAttr(alloc: std.mem.Allocator, src: []const u8) LoadError!?AttrKV {
         .i => .{ .i = i.? },
         .s => .{ .s = s.? },
         .t => .{ .t = t.? },
+        .g => .{ .g = g.? },
         .floats => .{ .floats = floats.toOwnedSlice(alloc) catch return error.OutOfMemory },
         .ints => .{ .ints = ints.toOwnedSlice(alloc) catch return error.OutOfMemory },
         .strings => .{ .strings = strings.toOwnedSlice(alloc) catch return error.OutOfMemory },
@@ -390,7 +407,7 @@ fn parseAttr(alloc: std.mem.Allocator, src: []const u8) LoadError!?AttrKV {
 // NodeProto
 // ---------------------------------------------------------------------------
 
-fn parseNode(alloc: std.mem.Allocator, src: []const u8) LoadError!Node {
+fn parseNode(alloc: std.mem.Allocator, src: []const u8, depth: usize) LoadError!Node {
     var node = Node{ .attrs = std.StringHashMap(Attr).init(alloc) };
     var inputs: std.ArrayList([]const u8) = .empty;
     var outputs: std.ArrayList([]const u8) = .empty;
@@ -419,7 +436,7 @@ fn parseNode(alloc: std.mem.Allocator, src: []const u8) LoadError!Node {
             },
             5 => {
                 if (wire == 2) {
-                    if (try parseAttr(alloc, try readLen(src, &pos))) |kv| {
+                    if (try parseAttr(alloc, try readLen(src, &pos), depth)) |kv| {
                         node.attrs.put(kv.name, kv.value) catch return error.OutOfMemory;
                     }
                 } else try skipField(src, &pos, wire);
@@ -537,14 +554,15 @@ fn parseValueInfo(alloc: std.mem.Allocator, src: []const u8) LoadError!ValueInfo
 // GraphProto / ModelProto
 // ---------------------------------------------------------------------------
 
-const GraphParts = struct {
+pub const GraphParts = struct {
     nodes: []Node,
     initializers: []TensorProto,
     inputs: []ValueInfo,
     outputs: []ValueInfo,
 };
 
-fn parseGraph(alloc: std.mem.Allocator, src: []const u8) LoadError!GraphParts {
+fn parseGraph(alloc: std.mem.Allocator, src: []const u8, depth: usize) LoadError!GraphParts {
+    if (depth > max_graph_depth) return error.InvalidHeader;
     var nodes: std.ArrayList(Node) = .empty;
     var inits: std.ArrayList(TensorProto) = .empty;
     var inputs: std.ArrayList(ValueInfo) = .empty;
@@ -559,7 +577,7 @@ fn parseGraph(alloc: std.mem.Allocator, src: []const u8) LoadError!GraphParts {
             1 => { // node
                 if (wire == 2) {
                     if (nodes.items.len >= max_nodes) return error.InvalidHeader;
-                    nodes.append(alloc, try parseNode(alloc, try readLen(src, &pos))) catch return error.OutOfMemory;
+                    nodes.append(alloc, try parseNode(alloc, try readLen(src, &pos), depth)) catch return error.OutOfMemory;
                 } else try skipField(src, &pos, wire);
             },
             5 => { // initializer
@@ -641,7 +659,7 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) LoadError!Graph {
         }
     }
     const gsrc = graph_bytes orelse return error.InvalidHeader;
-    const parts = try parseGraph(aa, gsrc);
+    const parts = try parseGraph(aa, gsrc, 0);
     return .{
         .nodes = parts.nodes,
         .initializers = parts.initializers,
@@ -798,6 +816,56 @@ test "parse tiny onnx model with node, initializer, value infos and metadata" {
     try std.testing.expectEqual(@as(usize, 1), g.metadata.len);
     try std.testing.expectEqualStrings("model_type", g.metadata[0].key);
     try std.testing.expectEqualStrings("zipformer", g.metadata[0].value);
+}
+
+test "parse subgraph attribute (If branch)" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // Branch GraphProto: one Identity node xid -> tout, output tout.
+    var bnode: std.ArrayList(u8) = .empty;
+    try Pb.bytes(&bnode, aa, 1, "xid");
+    try Pb.bytes(&bnode, aa, 2, "tout");
+    try Pb.bytes(&bnode, aa, 4, "Identity");
+    var bout: std.ArrayList(u8) = .empty;
+    try Pb.bytes(&bout, aa, 1, "tout");
+    var branch: std.ArrayList(u8) = .empty;
+    try Pb.bytes(&branch, aa, 1, bnode.items);
+    try Pb.bytes(&branch, aa, 12, bout.items);
+
+    // AttributeProto: name="then_branch", g=<branch>, type=GRAPH(5).
+    var attr: std.ArrayList(u8) = .empty;
+    try Pb.bytes(&attr, aa, 1, "then_branch");
+    try Pb.bytes(&attr, aa, 6, branch.items);
+    try Pb.tag(&attr, aa, 20, 0);
+    try Pb.varint(&attr, aa, 5);
+
+    // NodeProto: If, input "cond", output "y", with the branch attr.
+    var node: std.ArrayList(u8) = .empty;
+    try Pb.bytes(&node, aa, 1, "cond");
+    try Pb.bytes(&node, aa, 2, "y");
+    try Pb.bytes(&node, aa, 4, "If");
+    try Pb.bytes(&node, aa, 5, attr.items);
+
+    var graph: std.ArrayList(u8) = .empty;
+    try Pb.bytes(&graph, aa, 1, node.items);
+    var model: std.ArrayList(u8) = .empty;
+    try Pb.bytes(&model, aa, 7, graph.items);
+
+    var g = try parse(a, model.items);
+    defer g.deinit();
+    try std.testing.expectEqual(@as(usize, 1), g.nodes.len);
+    const n = g.nodes[0];
+    try std.testing.expectEqualStrings("If", n.op);
+    const sub = Graph.attr(n, "then_branch").?;
+    try std.testing.expect(sub == .g);
+    try std.testing.expectEqual(@as(usize, 1), sub.g.nodes.len);
+    try std.testing.expectEqualStrings("Identity", sub.g.nodes[0].op);
+    try std.testing.expectEqualStrings("xid", sub.g.nodes[0].inputs[0]);
+    try std.testing.expectEqual(@as(usize, 1), sub.g.outputs.len);
+    try std.testing.expectEqualStrings("tout", sub.g.outputs[0].name);
 }
 
 test "malformed onnx input returns errors instead of panicking" {
