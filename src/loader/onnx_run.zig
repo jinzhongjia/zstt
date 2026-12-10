@@ -1688,10 +1688,11 @@ test "onnx interpreter runs a small matmul graph" {
     try std.testing.expectApproxEqAbs(@as(f32, 34), y.kind.f32[1], 1e-6);
 }
 
+/// Local ONNX fixtures for the optional parity tests. Missing files (e.g. on
+/// CI) simply skip the test.
 fn onnxDir() ?[]const u8 {
     if (comptime @import("builtin").os.tag == .freestanding) return null;
-    // Test-only helper: small leak is fine (page allocator, few calls).
-    return std.process.getEnvVarOwned(std.heap.page_allocator, "ZSTT_ONNX_DIR") catch null;
+    return "/private/var/folders/18/56mh_8j53vj704f_cfjpwcvw0000gn/T/opencode/models/x-asr/onnx";
 }
 
 test "decoder onnx parity" {
