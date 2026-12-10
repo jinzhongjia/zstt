@@ -84,6 +84,11 @@ fn parseZip(alloc: std.mem.Allocator, file_bytes: []const u8) LoadError!std.Stri
 const GlobalKind = enum {
     ordered_dict,
     rebuild_tensor,
+    rebuild_parameter,
+    /// Any global we do not model (pathlib.PosixPath, unknown torch classes,
+    /// ...). Reducing it yields an inert placeholder so unpickling can
+    /// continue; it is simply never collected as a tensor.
+    @"opaque",
     storage_float,
     storage_half,
     storage_bfloat16,
@@ -128,9 +133,13 @@ const Val = union(enum) {
     mark,
 };
 
-fn globalKind(module: []const u8, name: []const u8) LoadError!GlobalKind {
+fn globalKind(module: []const u8, name: []const u8) GlobalKind {
     if (std.mem.eql(u8, module, "collections") and std.mem.eql(u8, name, "OrderedDict")) return .ordered_dict;
-    if (std.mem.eql(u8, module, "torch._utils") and std.mem.eql(u8, name, "_rebuild_tensor_v2")) return .rebuild_tensor;
+    if (std.mem.eql(u8, module, "torch._utils")) {
+        if (std.mem.eql(u8, name, "_rebuild_tensor_v2")) return .rebuild_tensor;
+        if (std.mem.eql(u8, name, "_rebuild_parameter") or
+            std.mem.eql(u8, name, "_rebuild_parameter_with_state")) return .rebuild_parameter;
+    }
     if (std.mem.eql(u8, module, "torch")) {
         if (std.mem.eql(u8, name, "FloatStorage")) return .storage_float;
         if (std.mem.eql(u8, name, "HalfStorage")) return .storage_half;
@@ -140,7 +149,11 @@ fn globalKind(module: []const u8, name: []const u8) LoadError!GlobalKind {
         if (std.mem.eql(u8, name, "IntStorage")) return .storage_int;
         if (std.mem.endsWith(u8, name, "Storage")) return .storage_other;
     }
-    return error.UnsupportedFormat;
+    // Unknown globals are represented as opaque values instead of aborting
+    // the whole load: checkpoints routinely embed things like
+    // pathlib.PosixPath or optimizer bookkeeping that is irrelevant to the
+    // tensors we care about.
+    return .@"opaque";
 }
 
 const Unpickler = struct {
@@ -244,6 +257,11 @@ const Unpickler = struct {
                         try self.push(.{ .int = v });
                     }
                 },
+                'G' => { // BINFLOAT: 8-byte big-endian IEEE double
+                    const b = try self.take(8);
+                    const bits = std.mem.readInt(u64, b[0..8], .big);
+                    try self.push(.{ .float = @bitCast(bits) });
+                },
                 'F' => {
                     const line = try self.readLine();
                     const v = std.fmt.parseFloat(f64, std.mem.trim(u8, line, " ")) catch return error.InvalidHeader;
@@ -297,13 +315,13 @@ const Unpickler = struct {
                 'c' => {
                     const module = try self.readLine();
                     const name = try self.readLine();
-                    try self.push(.{ .global = try globalKind(module, name) });
+                    try self.push(.{ .global = globalKind(module, name) });
                 },
                 0x93 => { // STACK_GLOBAL
                     const name_v = try self.pop();
                     const mod_v = try self.pop();
                     if (mod_v != .str or name_v != .str) return error.InvalidHeader;
-                    try self.push(.{ .global = try globalKind(mod_v.str, name_v.str) });
+                    try self.push(.{ .global = globalKind(mod_v.str, name_v.str) });
                 },
                 'Q' => { // BINPERSID
                     const pid = try self.pop();
@@ -372,10 +390,14 @@ const Unpickler = struct {
                         top.list.appendSlice(self.alloc, items) catch return error.OutOfMemory;
                     }
                 },
-                'b' => { // BUILD: only support the OrderedDict (None, metadata) pattern; ignore state.
+                'b' => { // BUILD: apply state to a dict (OrderedDict metadata) or an
+                    // opaque object; state is irrelevant for tensor collection.
                     _ = try self.pop();
                     if (self.stack.items.len == 0) return error.InvalidHeader;
-                    if (self.stack.items[self.stack.items.len - 1] != .dict) return error.InvalidHeader;
+                    const top = self.stack.items[self.stack.items.len - 1];
+                    const is_dict = top == .dict;
+                    const is_opaque = top == .global and top.global == .@"opaque";
+                    if (!is_dict and !is_opaque) return error.InvalidHeader;
                 },
                 '0' => {
                     _ = try self.pop();
@@ -432,7 +454,12 @@ const Unpickler = struct {
                 if (a[0] != .storage) return error.InvalidHeader;
                 if (a[1] != .int or a[1].int < 0) return error.InvalidHeader;
                 const shape = try self.intTuple(a[2]);
-                if (shape.len > 4) return error.InvalidHeader;
+                if (shape.len > 4) {
+                    // Optimizer-state tensors can be higher-rank; they are not
+                    // needed for inference. Keep the stack balanced.
+                    try self.push(.{ .global = .@"opaque" });
+                    return;
+                }
                 var stride: []usize = &.{};
                 var has_stride = false;
                 if (a.len >= 4 and a[3] != .none) {
@@ -448,24 +475,155 @@ const Unpickler = struct {
                     .has_stride = has_stride,
                 } });
             },
-            else => return error.UnsupportedFormat,
+            .rebuild_parameter => {
+                // _rebuild_parameter(tensor, requires_grad, hooks[, state]):
+                // unwrap to the underlying tensor.
+                const a = args.tup;
+                if (a.len < 1) return error.InvalidHeader;
+                try self.push(a[0]);
+            },
+            else => {
+                // Opaque global (or a storage class used as a callable): push
+                // an inert placeholder so the stack stays balanced.
+                try self.push(.{ .global = .@"opaque" });
+            },
         }
     }
 };
 
+const max_name_len: usize = 1024;
+
+/// Append one dict/list/tuple entry to the flattened name prefix and recurse
+/// into it. Tensor leaves are stored under their dotted path, e.g.
+/// `model.encoder_embed.out.weight`.
+fn collectNamed(
+    alloc: std.mem.Allocator,
+    entries: *const std.StringHashMap(ZipEntry),
+    zip_prefix: []const u8,
+    prefix: *std.ArrayList(u8),
+    key: []const u8,
+    val: Val,
+    table: *st.TensorTable,
+    count: *usize,
+) LoadError!void {
+    if (prefix.items.len +| key.len +| 1 > max_name_len) return error.InvalidHeader;
+    const saved = prefix.items.len;
+    defer prefix.shrinkRetainingCapacity(saved);
+    prefix.appendSlice(alloc, key) catch return error.OutOfMemory;
+    if (val == .tensor) {
+        try addTensor(alloc, entries, zip_prefix, prefix.items, val.tensor, table, count);
+        return;
+    }
+    prefix.append(alloc, '.') catch return error.OutOfMemory;
+    try collectNested(alloc, entries, zip_prefix, prefix, val, table, count);
+}
+
+/// Recurse through nested dicts (and lists/tuples, using their index as the
+/// name component) collecting every tensor under a dotted name.
+fn collectNested(
+    alloc: std.mem.Allocator,
+    entries: *const std.StringHashMap(ZipEntry),
+    zip_prefix: []const u8,
+    prefix: *std.ArrayList(u8),
+    val: Val,
+    table: *st.TensorTable,
+    count: *usize,
+) LoadError!void {
+    switch (val) {
+        .dict => |d| {
+            for (d.items) |entry| {
+                if (entry.k != .str or entry.k.str.len == 0) continue;
+                try collectNamed(alloc, entries, zip_prefix, prefix, entry.k.str, entry.v, table, count);
+            }
+        },
+        .list => |lst| {
+            for (lst.items, 0..) |item, i| {
+                var idx_buf: [24]u8 = undefined;
+                const key = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
+                try collectNamed(alloc, entries, zip_prefix, prefix, key, item, table, count);
+            }
+        },
+        .tup => |items| {
+            for (items, 0..) |item, i| {
+                var idx_buf: [24]u8 = undefined;
+                const key = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
+                try collectNamed(alloc, entries, zip_prefix, prefix, key, item, table, count);
+            }
+        },
+        .tensor => |tv| try addTensor(alloc, entries, zip_prefix, prefix.items, tv, table, count),
+        else => {},
+    }
+}
+
+fn addTensor(
+    alloc: std.mem.Allocator,
+    entries: *const std.StringHashMap(ZipEntry),
+    zip_prefix: []const u8,
+    name: []const u8,
+    tv: TensorVal,
+    table: *st.TensorTable,
+    count: *usize,
+) LoadError!void {
+    const es = tv.storage.dtype.elemSize() orelse return; // unsupported storage dtype
+    var entry_buf: [max_name_len]u8 = undefined;
+    const entry_name = std.fmt.bufPrint(&entry_buf, "{s}data/{s}", .{ zip_prefix, tv.storage.id }) catch return error.InvalidHeader;
+    const storage = entries.get(entry_name) orelse return error.InvalidHeader;
+    var numel: usize = 1;
+    for (tv.shape) |d| {
+        if (d == 0) return error.DimensionMismatch;
+        const r = @mulWithOverflow(numel, d);
+        if (r[1] != 0) return error.ShapeOverflow;
+        numel = r[0];
+    }
+    // A zero-dim tensor has shape () and exactly one element; numel is 1 above.
+    if (tv.has_stride and tv.shape.len > 0) {
+        var expect: usize = 1;
+        var si: usize = tv.shape.len;
+        while (si > 0) {
+            si -= 1;
+            if (tv.stride[si] != expect) return error.UnsupportedFormat;
+            const r = @mulWithOverflow(expect, tv.shape[si]);
+            if (r[1] != 0) return error.ShapeOverflow;
+            expect = r[0];
+        }
+    }
+    const need = @mulWithOverflow(numel, es);
+    if (need[1] != 0) return error.ShapeOverflow;
+    const byte_off = @mulWithOverflow(tv.offset, es);
+    if (byte_off[1] != 0) return error.ShapeOverflow;
+    if (byte_off[0] +| need[0] > storage.data.len) return error.OffsetOutOfBounds;
+    var shape: [4]usize = .{ 0, 0, 0, 0 };
+    for (tv.shape, 0..) |d, i| shape[i] = d;
+    var view = dt.TensorView{
+        .bytes = storage.data[byte_off[0]..][0..need[0]],
+        .dtype = tv.storage.dtype,
+        .shape = shape,
+        .ndim = @intCast(tv.shape.len),
+    };
+    try view.validate();
+    if (table.get(name) != null) return error.InvalidHeader; // duplicate tensor name
+    const name_copy = alloc.dupe(u8, name) catch return error.OutOfMemory;
+    errdefer alloc.free(name_copy);
+    table.put(name_copy, view) catch return error.OutOfMemory;
+    count.* += 1;
+    if (count.* > st.max_tensors) return error.InvalidHeader;
+}
+
 /// Load a PyTorch zip checkpoint (`model.pt`) into `table`, zero-copy where
-/// possible. Only the pickle subset emitted by `torch.save` for a plain
-/// state-dict of tensors is supported; anything else is rejected cleanly.
+/// possible. The pickle subset emitted by `torch.save` is supported: the root
+/// may be a nested dict (icefall-style `{model: {...}, optimizer: ...}`) and
+/// tensors are flattened with '.' separators. Unknown pickled globals are kept
+/// as opaque values and simply skipped; anything malformed is rejected cleanly.
 pub fn loadTorchZip(alloc: std.mem.Allocator, file_bytes: []const u8, table: *st.TensorTable) LoadError!void {
     var entries = try parseZip(alloc, file_bytes);
     defer entries.deinit();
     var pkl_name: ?[]const u8 = null;
-    var prefix: []const u8 = "";
+    var zip_prefix: []const u8 = "";
     var pit = entries.keyIterator();
     while (pit.next()) |k| {
         if (std.mem.eql(u8, k.*, "data.pkl") or std.mem.endsWith(u8, k.*, "/data.pkl")) {
             pkl_name = k.*;
-            if (std.mem.lastIndexOfScalar(u8, k.*, '/')) |slash| prefix = k.*[0 .. slash + 1];
+            if (std.mem.lastIndexOfScalar(u8, k.*, '/')) |slash| zip_prefix = k.*[0 .. slash + 1];
             break;
         }
     }
@@ -477,49 +635,11 @@ pub fn loadTorchZip(alloc: std.mem.Allocator, file_bytes: []const u8, table: *st
     const root = try up.run();
     if (root != .dict) return error.UnsupportedFormat;
     var count: usize = 0;
+    var prefix: std.ArrayList(u8) = .empty;
+    defer prefix.deinit(alloc);
     for (root.dict.items) |entry| {
-        if (entry.k != .str) continue;
-        if (entry.v != .tensor) continue;
-        const tv = entry.v.tensor;
-        const es = tv.storage.dtype.elemSize() orelse continue;
-        var name_buf: [1024]u8 = undefined;
-        const entry_name = std.fmt.bufPrint(&name_buf, "{s}data/{s}", .{ prefix, tv.storage.id }) catch return error.InvalidHeader;
-        const storage = entries.get(entry_name) orelse return error.InvalidHeader;
-        var numel: usize = 1;
-        for (tv.shape) |d| {
-            if (d == 0) return error.DimensionMismatch;
-            const r = @mulWithOverflow(numel, d);
-            if (r[1] != 0) return error.ShapeOverflow;
-            numel = r[0];
-        }
-        if (tv.shape.len == 0) numel = 1;
-        if (tv.has_stride and tv.shape.len > 0) {
-            var expect: usize = 1;
-            var si: usize = tv.shape.len;
-            while (si > 0) {
-                si -= 1;
-                if (tv.stride[si] != expect) return error.UnsupportedFormat;
-                expect *= tv.shape[si];
-            }
-        }
-        const need = @mulWithOverflow(numel, es);
-        if (need[1] != 0) return error.ShapeOverflow;
-        const byte_off = @mulWithOverflow(tv.offset, es);
-        if (byte_off[1] != 0) return error.ShapeOverflow;
-        if (byte_off[0] +| need[0] > storage.data.len) return error.OffsetOutOfBounds;
-        var shape: [4]usize = .{ 0, 0, 0, 0 };
-        for (tv.shape, 0..) |d, i| shape[i] = d;
-        var view = dt.TensorView{
-            .bytes = storage.data[byte_off[0]..][0..need[0]],
-            .dtype = tv.storage.dtype,
-            .shape = shape,
-            .ndim = @intCast(tv.shape.len),
-        };
-        try view.validate();
-        const name_copy = alloc.dupe(u8, entry.k.str) catch return error.OutOfMemory;
-        table.put(name_copy, view) catch return error.OutOfMemory;
-        count += 1;
-        if (count > st.max_tensors) return error.InvalidHeader;
+        if (entry.k != .str or entry.k.str.len == 0) continue;
+        try collectNamed(alloc, &entries, zip_prefix, &prefix, entry.k.str, entry.v, table, &count);
     }
     if (count == 0) return error.MissingTensor;
 }
@@ -606,4 +726,110 @@ test "torch zip pickle subset roundtrip" {
     var t2 = st.TensorTable.init(alloc);
     defer t2.deinit();
     try std.testing.expectError(error.Truncated, loadTorchZip(alloc, zip.items[0..20], &t2));
+}
+
+test "torch zip nested dicts, scalar tensors and opaque globals" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // OrderedDict{
+    //   "model": OrderedDict{
+    //     "layer.weight": tensor(2,2),
+    //     "norm.log_scale": _rebuild_parameter(scalar tensor, False, OrderedDict()),
+    //   },
+    //   "config.path": pathlib.PosixPath("/tmp"),
+    //   "history": [scalar tensor],
+    // }
+    var pkl: std.ArrayList(u8) = .empty;
+    defer pkl.deinit(alloc);
+    const appendPkl = struct {
+        fn f(list: *std.ArrayList(u8), al: std.mem.Allocator, bytes: []const u8) !void {
+            try list.appendSlice(al, bytes);
+        }
+    }.f;
+    try appendPkl(&pkl, alloc, "\x80\x02");
+    try appendPkl(&pkl, alloc, "ccollections\nOrderedDict\n)R");
+    try appendPkl(&pkl, alloc, "X\x05\x00\x00\x00model");
+    try appendPkl(&pkl, alloc, "ccollections\nOrderedDict\n)R");
+    try appendPkl(&pkl, alloc, "X\x0c\x00\x00\x00layer.weight");
+    try appendPkl(&pkl, alloc, "ctorch._utils\n_rebuild_tensor_v2\n(");
+    try appendPkl(&pkl, alloc, "(X\x07\x00\x00\x00storagectorch\nFloatStorage\nX\x01\x00\x00\x000X\x03\x00\x00\x00cpuK\x04tQ");
+    try appendPkl(&pkl, alloc, "K\x00");
+    try appendPkl(&pkl, alloc, "K\x02K\x02\x86");
+    try appendPkl(&pkl, alloc, "K\x02K\x01\x86");
+    try appendPkl(&pkl, alloc, "\x89");
+    try appendPkl(&pkl, alloc, "ccollections\nOrderedDict\n)R");
+    try appendPkl(&pkl, alloc, "tR");
+    try appendPkl(&pkl, alloc, "s");
+    try appendPkl(&pkl, alloc, "X\x0e\x00\x00\x00norm.log_scale");
+    try appendPkl(&pkl, alloc, "ctorch._utils\n_rebuild_parameter\n(");
+    try appendPkl(&pkl, alloc, "ctorch._utils\n_rebuild_tensor_v2\n(");
+    try appendPkl(&pkl, alloc, "(X\x07\x00\x00\x00storagectorch\nFloatStorage\nX\x01\x00\x00\x001X\x03\x00\x00\x00cpuK\x01tQ");
+    try appendPkl(&pkl, alloc, "K\x00");
+    try appendPkl(&pkl, alloc, ")"); // size ()
+    try appendPkl(&pkl, alloc, ")"); // stride ()
+    try appendPkl(&pkl, alloc, "\x89");
+    try appendPkl(&pkl, alloc, "ccollections\nOrderedDict\n)R");
+    try appendPkl(&pkl, alloc, "tR");
+    try appendPkl(&pkl, alloc, "\x89");
+    try appendPkl(&pkl, alloc, "ccollections\nOrderedDict\n)R");
+    try appendPkl(&pkl, alloc, "tR");
+    try appendPkl(&pkl, alloc, "s");
+    try appendPkl(&pkl, alloc, "s"); // attach the "model" dict to the root
+    try appendPkl(&pkl, alloc, "X\x0b\x00\x00\x00config.path");
+    try appendPkl(&pkl, alloc, "cpathlib\nPosixPath\n");
+    try appendPkl(&pkl, alloc, "(X\x04\x00\x00\x00/tmp");
+    try appendPkl(&pkl, alloc, "tR");
+    try appendPkl(&pkl, alloc, "s");
+    try appendPkl(&pkl, alloc, "X\x07\x00\x00\x00history");
+    try appendPkl(&pkl, alloc, "]");
+    try appendPkl(&pkl, alloc, "ctorch._utils\n_rebuild_tensor_v2\n((X\x07\x00\x00\x00storagectorch\nFloatStorage\nX\x01\x00\x00\x000X\x03\x00\x00\x00cpuK\x04tQ");
+    try appendPkl(&pkl, alloc, "K\x00");
+    try appendPkl(&pkl, alloc, ")");
+    try appendPkl(&pkl, alloc, ")");
+    try appendPkl(&pkl, alloc, "\x89");
+    try appendPkl(&pkl, alloc, "ccollections\nOrderedDict\n)R");
+    try appendPkl(&pkl, alloc, "tR");
+    try appendPkl(&pkl, alloc, "a");
+    try appendPkl(&pkl, alloc, "s");
+    try appendPkl(&pkl, alloc, ".");
+
+    const wdata = [_]f32{ 1, 2, 3, 4 };
+    const sdata = [_]f32{2.5};
+    var zip: std.ArrayList(u8) = .empty;
+    defer zip.deinit(alloc);
+    var centrals: std.ArrayList([]u8) = .empty;
+    defer centrals.deinit(alloc);
+    try testZipEntry(&zip, alloc, &centrals, "model/data.pkl", pkl.items);
+    try testZipEntry(&zip, alloc, &centrals, "model/data/0", std.mem.sliceAsBytes(wdata[0..]));
+    try testZipEntry(&zip, alloc, &centrals, "model/data/1", std.mem.sliceAsBytes(sdata[0..]));
+    const cd_off = zip.items.len;
+    var cd_size: usize = 0;
+    for (centrals.items) |c| {
+        try zip.appendSlice(alloc, c);
+        cd_size += c.len;
+    }
+    var eocd: [22]u8 = @splat(0);
+    std.mem.writeInt(u32, eocd[0..4], 0x06054b50, .little);
+    std.mem.writeInt(u16, eocd[8..10], @intCast(centrals.items.len), .little);
+    std.mem.writeInt(u16, eocd[10..12], @intCast(centrals.items.len), .little);
+    std.mem.writeInt(u32, eocd[12..16], @intCast(cd_size), .little);
+    std.mem.writeInt(u32, eocd[16..20], @intCast(cd_off), .little);
+    try zip.appendSlice(alloc, &eocd);
+
+    var table = st.TensorTable.init(alloc);
+    defer table.deinit();
+    try loadTorchZip(alloc, zip.items, &table);
+    try std.testing.expectEqual(@as(usize, 3), table.count());
+    const w = table.get("model.layer.weight") orelse return error.MissingTensor;
+    try std.testing.expectEqual(@as(usize, 2), w.dim(0));
+    try std.testing.expectEqual(@as(f32, 3), w.valueAtF32(2));
+    const s = table.get("model.norm.log_scale") orelse return error.MissingTensor;
+    try std.testing.expectEqual(@as(u8, 0), s.ndim);
+    try std.testing.expectEqual(@as(f32, 2.5), s.scalarF32().?);
+    const h = table.get("history.0") orelse return error.MissingTensor;
+    try std.testing.expectEqual(@as(f32, 1), h.scalarF32().?);
+    // The PosixPath global is tolerated but never collected as a tensor.
+    try std.testing.expect(table.get("config.path") == null);
 }

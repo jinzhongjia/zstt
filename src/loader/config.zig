@@ -4,7 +4,7 @@ const dt = @import("dtype.zig");
 
 pub const LoadError = dt.LoadError;
 
-pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, nemotron_asr, sensevoice, unknown };
+pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, nemotron_asr, sensevoice, moonshine, zipformer, xasr_onnx, unknown };
 
 pub const FrontendCfg = struct {
     sample_rate: u32 = 16000,
@@ -113,6 +113,67 @@ pub const SenseCfg = struct {
     textnorm_query: u32 = 15,
 };
 
+pub const MoonshineCfg = struct {
+    d_model: u32 = 0,
+    encoder_layers: u32 = 0,
+    decoder_layers: u32 = 0,
+    encoder_heads: u32 = 0,
+    decoder_heads: u32 = 0,
+    encoder_kv_heads: u32 = 0,
+    decoder_kv_heads: u32 = 0,
+    intermediate: u32 = 0,
+    vocab_size: u32 = 0,
+    max_position_embeddings: u32 = 194,
+    rope_theta: f64 = 10000,
+    partial_rotary_factor: f64 = 1.0,
+    bos_id: u32 = 1,
+    eos_id: u32 = 2,
+    pad_id: u32 = 2,
+    enc_eps: f64 = 1e-5,
+    dec_eps: f64 = 1e-5,
+};
+
+pub const ZipCfg = struct {
+    num_stacks: u32 = 0,
+    encoder_dim: [8]u32 = @splat(0),
+    num_layers: [8]u32 = @splat(0),
+    downsampling_factor: [8]u32 = @splat(0),
+    num_heads: [8]u32 = @splat(0),
+    ff_dim: [8]u32 = @splat(0),
+    cnn_kernel: [8]u32 = @splat(0),
+    query_head_dim: u32 = 32,
+    value_head_dim: u32 = 12,
+    pos_head_dim: u32 = 4,
+    pos_dim: u32 = 48,
+    output_downsampling_factor: u32 = 2,
+    feature_dim: u32 = 80,
+    vocab_size: u32 = 0,
+    blank_id: u32 = 0,
+    /// Frames per chunk in encoder-input frames (50 Hz, after the 2x frontend).
+    chunk_frames: u32 = 32,
+    /// Left context in encoder-input frames (50 Hz).
+    left_context_frames: u32 = 256,
+    has_encoder_proj: bool = false,
+    is_ctc: bool = true,
+    decoder_dim: u32 = 0,
+    joiner_dim: u32 = 0,
+    context_size: u32 = 2,
+    /// Use the `model_avg` weights when a checkpoint contains both.
+    use_model_avg: bool = false,
+};
+
+pub const XasrOnnxCfg = struct {
+    chunk_frames: u32 = 8, // encoder-input frames (50 Hz)
+    left_context_frames: u32 = 96,
+    blank_id: u32 = 0,
+    context_size: u32 = 2,
+    vocab_size: u32 = 0,
+    feature_dim: u32 = 80,
+    tail_padding: f32 = 0.66,
+    /// CTC head instead of transducer (single encoder ONNX file).
+    is_ctc: bool = false,
+};
+
 pub const ModelConfig = struct {
     family: Family,
     frontend: FrontendCfg,
@@ -121,6 +182,9 @@ pub const ModelConfig = struct {
     qwen: QwenCfg = .{},
     nemotron: NemotronCfg = .{},
     sensevoice: SenseCfg = .{},
+    moonshine: MoonshineCfg = .{},
+    zipformer: ZipCfg = .{},
+    xasr_onnx: XasrOnnxCfg = .{},
     eos_ids: []const u32 = &.{},
     suppress_ids: []const u32 = &.{},
     begin_suppress_ids: []const u32 = &.{},
@@ -165,6 +229,10 @@ pub fn detectFamily(root: json.Value) Family {
         if (std.mem.indexOf(u8, s, "qwen3_asr") != null or std.mem.indexOf(u8, s, "Qwen3ASR") != null) return .qwen3_asr;
         if (std.mem.indexOf(u8, s, "nemotron") != null) return .nemotron_asr;
         if (std.mem.eql(u8, s, "sensevoice")) return .sensevoice;
+        if (std.mem.eql(u8, s, "moonshine")) return .moonshine;
+        if (std.mem.indexOf(u8, s, "onnx") != null) return .xasr_onnx;
+        if (std.mem.indexOf(u8, s, "x-asr") != null or std.mem.indexOf(u8, s, "x_asr") != null) return .xasr_onnx;
+        if (std.mem.indexOf(u8, s, "zipformer") != null) return .zipformer;
     }
     if (root.get("architectures")) |arch| {
         if (arch.* == .array) {
@@ -174,6 +242,8 @@ pub fn detectFamily(root: json.Value) Family {
                     if (std.mem.indexOf(u8, s, "Cohere") != null or std.mem.indexOf(u8, s, "cohere") != null) return .cohere_asr_v2;
                     if (std.mem.indexOf(u8, s, "Qwen3ASR") != null) return .qwen3_asr;
                     if (std.mem.indexOf(u8, s, "Nemotron") != null) return .nemotron_asr;
+                    if (std.mem.indexOf(u8, s, "Moonshine") != null) return .moonshine;
+                    if (std.mem.indexOf(u8, s, "Zipformer") != null) return .zipformer;
                 }
             }
         }
@@ -331,7 +401,7 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
                 .num_blocks = try uintAny(sc, &.{"num_blocks"}, 50),
                 .tp_blocks = try uintAny(sc, &.{"tp_blocks"}, 20),
                 .kernel_size = try uintAny(sc, &.{"kernel_size"}, 11),
-                .n_mels = try uintAny(sc, &.{"n_mels", "num_mel_bins"}, 80),
+                .n_mels = try uintAny(sc, &.{ "n_mels", "num_mel_bins" }, 80),
                 .lfr_m = try uintAny(sc, &.{"lfr_m"}, 7),
                 .lfr_n = try uintAny(sc, &.{"lfr_n"}, 6),
                 .vocab_size = try uintAny(sc, &.{"vocab_size"}, 0),
@@ -339,6 +409,97 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             };
             if (cfg.sensevoice.output_size == 0 or cfg.sensevoice.num_blocks == 0) return error.InvalidConfig;
             cfg.frontend.n_mels = cfg.sensevoice.n_mels;
+        },
+        .moonshine => {
+            cfg.moonshine = .{
+                .d_model = try uintField(root, "hidden_size", 0),
+                .encoder_layers = try uintField(root, "encoder_num_hidden_layers", 0),
+                .decoder_layers = try uintField(root, "decoder_num_hidden_layers", 0),
+                .encoder_heads = try uintField(root, "encoder_num_attention_heads", 0),
+                .decoder_heads = try uintField(root, "decoder_num_attention_heads", 0),
+                .encoder_kv_heads = try uintField(root, "encoder_num_key_value_heads", 0),
+                .decoder_kv_heads = try uintField(root, "decoder_num_key_value_heads", 0),
+                .intermediate = try uintField(root, "intermediate_size", 0),
+                .vocab_size = try uintField(root, "vocab_size", 0),
+                .max_position_embeddings = try uintField(root, "max_position_embeddings", 194),
+                .rope_theta = floatField(root, "rope_theta", 10000),
+                .partial_rotary_factor = floatField(root, "partial_rotary_factor", 1.0),
+                .bos_id = try uintField(root, "bos_token_id", 1),
+                .eos_id = try uintField(root, "eos_token_id", 2),
+                .pad_id = try uintField(root, "pad_token_id", 2),
+            };
+            if (cfg.moonshine.encoder_kv_heads == 0) cfg.moonshine.encoder_kv_heads = cfg.moonshine.encoder_heads;
+            if (cfg.moonshine.decoder_kv_heads == 0) cfg.moonshine.decoder_kv_heads = cfg.moonshine.decoder_heads;
+            if (cfg.moonshine.d_model == 0 or cfg.moonshine.encoder_layers == 0 or cfg.moonshine.decoder_layers == 0 or cfg.moonshine.encoder_heads == 0 or cfg.moonshine.decoder_heads == 0 or cfg.moonshine.vocab_size == 0 or cfg.moonshine.intermediate == 0) return error.InvalidConfig;
+            if (cfg.moonshine.d_model % cfg.moonshine.encoder_heads != 0 or cfg.moonshine.d_model % cfg.moonshine.decoder_heads != 0) return error.InvalidConfig;
+            cfg.frontend.n_mels = 1;
+        },
+        .zipformer => {
+            var zc = ZipCfg{};
+            const readArr = struct {
+                fn f(rootv: json.Value, key: []const u8, out: []u32) usize {
+                    const v = rootv.get(key) orelse return 0;
+                    if (v.* != .array) return 0;
+                    var n: usize = 0;
+                    for (v.array) |e| {
+                        if (n >= out.len) break;
+                        const x = e.asInt() orelse continue;
+                        if (x < 0 or x > 1_000_000) continue;
+                        out[n] = @intCast(x);
+                        n += 1;
+                    }
+                    return n;
+                }
+            }.f;
+            const ns = readArr(root, "encoder_dim", &zc.encoder_dim);
+            if (ns == 0) return error.InvalidConfig;
+            zc.num_stacks = @intCast(ns);
+            if (readArr(root, "num_encoder_layers", &zc.num_layers) != ns) return error.InvalidConfig;
+            if (readArr(root, "downsampling_factor", &zc.downsampling_factor) != ns) return error.InvalidConfig;
+            if (readArr(root, "num_heads", &zc.num_heads) != ns) return error.InvalidConfig;
+            if (readArr(root, "feedforward_dim", &zc.ff_dim) != ns) return error.InvalidConfig;
+            if (readArr(root, "cnn_module_kernel", &zc.cnn_kernel) != ns) return error.InvalidConfig;
+            zc.query_head_dim = try uintField(root, "query_head_dim", 32);
+            zc.value_head_dim = try uintField(root, "value_head_dim", 12);
+            zc.pos_head_dim = try uintField(root, "pos_head_dim", 4);
+            zc.pos_dim = try uintField(root, "pos_dim", 48);
+            zc.output_downsampling_factor = try uintField(root, "output_downsampling_factor", 2);
+            zc.feature_dim = try uintAny(root, &.{ "feature_dim", "input_dim" }, 80);
+            zc.vocab_size = try uintField(root, "vocab_size", 0);
+            zc.blank_id = try uintField(root, "blank_id", 0);
+            const dcl = try uintField(root, "decode_chunk_len", 0);
+            zc.chunk_frames = if (dcl > 0) dcl / 2 else try uintField(root, "chunk_frames", 32);
+            zc.left_context_frames = try uintField(root, "left_context_frames", 256);
+            if (root.get("has_encoder_proj")) |v| if (v.asBool()) |b| {
+                zc.has_encoder_proj = b;
+            };
+            if (root.get("is_ctc")) |v| if (v.asBool()) |b| {
+                zc.is_ctc = b;
+            };
+            zc.decoder_dim = try uintField(root, "decoder_dim", 0);
+            zc.joiner_dim = try uintField(root, "joiner_dim", 0);
+            zc.context_size = try uintField(root, "context_size", 2);
+            if (root.get("use_model_avg")) |v| if (v.asBool()) |b| {
+                zc.use_model_avg = b;
+            };
+            if (zc.vocab_size == 0 or zc.chunk_frames == 0 or zc.output_downsampling_factor != 2) return error.InvalidConfig;
+            cfg.zipformer = zc;
+            cfg.frontend.n_mels = zc.feature_dim;
+        },
+        .xasr_onnx => {
+            const dcl = try uintField(root, "decode_chunk_len", 0);
+            cfg.xasr_onnx = .{
+                .chunk_frames = if (dcl > 0) dcl / 2 else try uintField(root, "chunk_frames", 8),
+                .left_context_frames = try uintField(root, "left_context_frames", 96),
+                .blank_id = try uintField(root, "blank_id", 0),
+                .context_size = try uintField(root, "context_size", 2),
+                .vocab_size = try uintField(root, "vocab_size", 0),
+                .feature_dim = try uintAny(root, &.{ "feature_dim", "input_dim" }, 80),
+                .tail_padding = @floatCast(floatField(root, "tail_padding", 0.66)),
+                .is_ctc = if (root.get("is_ctc")) |v| (v.asBool() orelse false) else false,
+            };
+            if (cfg.xasr_onnx.chunk_frames == 0) return error.InvalidConfig;
+            cfg.frontend.n_mels = cfg.xasr_onnx.feature_dim;
         },
         .unknown => unreachable,
     }

@@ -14,6 +14,9 @@ const cohere = @import("cohere_v2.zig");
 const qwen = @import("qwen3_asr.zig");
 const nemotron = @import("nemotron_asr.zig");
 const sensevoice = @import("sensevoice.zig");
+const moonshine = @import("moonshine.zig");
+const zipformer = @import("zipformer.zig");
+const xasr_onnx = @import("xasr_onnx.zig");
 const torchzip = @import("../loader/torchzip.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
 const platform = @import("../platform/platform.zig");
@@ -24,6 +27,8 @@ pub const LoadError = dt.LoadError;
 
 pub const Options = struct {
     threads: u32 = 0,
+    hotwords: []const []const u8 = &.{},
+    hotword_boost: f32 = 0,
     max_new_tokens: i32 = 0,
     repetition_penalty: f32 = 1.0,
     debug_dump: bool = false,
@@ -49,6 +54,9 @@ pub const Engine = struct {
     qwen_model: ?qwen.QwenModel = null,
     nemotron_model: ?nemotron.NemotronModel = null,
     sensevoice_model: ?sensevoice.SenseVoiceModel = null,
+    moonshine_model: ?moonshine.MoonshineModel = null,
+    zipformer_model: ?zipformer.ZipformerModel = null,
+    xasr_onnx_model: ?xasr_onnx.XasrOnnx = null,
     options: Options = .{},
     last_text: ?[]u8 = null,
     lang_mode: []const u8 = "verbatim",
@@ -66,6 +74,14 @@ fn tryReadFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
 }
 fn tryMapFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?platform.Mapped {
     return platform.mapFile(io, alloc, path) catch null;
+}
+
+fn findOnnxFile(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, candidates: []const []const u8) LoadError!?platform.Mapped {
+    for (candidates) |name| {
+        const p = try pathJoin(alloc, dir, name);
+        if (tryMapFile(io, alloc, p)) |m| return m;
+    }
+    return null;
 }
 
 fn applyPreprocessor(cfg: *cfgmod.ModelConfig, src: []const u8, alloc: std.mem.Allocator) void {
@@ -93,6 +109,9 @@ fn loadModelStructs(eng: *Engine) LoadError!void {
             }
             eng.sensevoice_model = try sensevoice.load(eng.alloc, eng.table, eng.config.sensevoice);
         },
+        .moonshine => eng.moonshine_model = try moonshine.load(eng.alloc, eng.table, eng.config.moonshine),
+        .zipformer => eng.zipformer_model = try zipformer.load(eng.alloc, eng.table, eng.config.zipformer),
+        .xasr_onnx => return error.UnsupportedFormat,
         .unknown => return error.UnsupportedFormat,
     }
     if (eng.config.eos_ids.len == 0) {
@@ -123,16 +142,31 @@ fn loadDirWeights(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, table: 
         return;
     }
     const single = try pathJoin(alloc, dir, "model.safetensors");
-    const m = tryMapFile(io, alloc, single) orelse return error.InvalidHeader;
-    try mapped.append(alloc, m);
-    try st.loadSafetensorsFile(alloc, mapped.items[mapped.items.len - 1].bytes, table);
+    if (tryMapFile(io, alloc, single)) |m| {
+        try mapped.append(alloc, m);
+        try st.loadSafetensorsFile(alloc, mapped.items[mapped.items.len - 1].bytes, table);
+        return;
+    }
+    const pt_candidates = [_][]const u8{ "pretrained.pt", "model.pt" };
+    for (pt_candidates) |fname| {
+        const pp = try pathJoin(alloc, dir, fname);
+        if (tryMapFile(io, alloc, pp)) |m| {
+            try mapped.append(alloc, m);
+            try torchzip.loadTorchZip(alloc, mapped.items[mapped.items.len - 1].bytes, table);
+            return;
+        }
+    }
+    return error.InvalidHeader;
 }
 
 fn loadSentencePieceForDir(io: std.Io, alloc: std.mem.Allocator, dir: []const u8) LoadError!?tokenizer_mod.Tokenizer {
     const candidates = [_][]const u8{ "chn_jpn_yue_eng_ko_spectok.bpe.model", "sensevoice.bpe.model", "tokens.bpe.model" };
     for (candidates) |name| {
         const p = try pathJoin(alloc, dir, name);
-        if (tryReadFile(io, alloc, p)) |bytes| { const tok_sp = try tokenizer_mod.loadSentencePiece(alloc, bytes); return tok_sp; }
+        if (tryReadFile(io, alloc, p)) |bytes| {
+            const tok_sp = try tokenizer_mod.loadSentencePiece(alloc, bytes);
+            return tok_sp;
+        }
     }
     const conf_path = try pathJoin(alloc, dir, "configuration.json");
     if (tryReadFile(io, alloc, conf_path)) |conf| {
@@ -146,7 +180,10 @@ fn loadSentencePieceForDir(io: std.Io, alloc: std.mem.Allocator, dir: []const u8
             }
             const name = conf[start .. end + ".bpe.model".len];
             const p = try pathJoin(alloc, dir, name);
-            if (tryReadFile(io, alloc, p)) |bytes| { const tok_sp = try tokenizer_mod.loadSentencePiece(alloc, bytes); return tok_sp; }
+            if (tryReadFile(io, alloc, p)) |bytes| {
+                const tok_sp = try tokenizer_mod.loadSentencePiece(alloc, bytes);
+                return tok_sp;
+            }
         }
     }
     return null;
@@ -161,6 +198,8 @@ fn loadTokenizerForDir(io: std.Io, alloc: std.mem.Allocator, dir: []const u8) Lo
         return tok;
     }
     if (try loadSentencePieceForDir(io, alloc, dir)) |tok| return tok;
+    const tt = try pathJoin(alloc, dir, "tokens.txt");
+    if (tryReadFile(io, alloc, tt)) |bytes| return tokenizer_mod.loadTokensTxt(alloc, bytes);
     const vj = try pathJoin(alloc, dir, "vocab.json");
     const mt = try pathJoin(alloc, dir, "merges.txt");
     const vb = tryReadFile(io, alloc, vj) orelse return error.MissingTensor;
@@ -247,6 +286,48 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
             if (gl.max_new_tokens > 0) cfg.max_new_tokens = gl.max_new_tokens;
             if (gl.no_repeat_ngram) |n| cfg.no_repeat_ngram = n;
         } else |_| {}
+    }
+    if (cfg.family == .xasr_onnx) {
+        const is_ctc = cfg.xasr_onnx.is_ctc;
+        const enc = if (is_ctc)
+            (try findOnnxFile(io, alloc, path, &.{"model.onnx"})) orelse return error.InvalidHeader
+        else
+            (try findOnnxFile(io, alloc, path, &.{ "encoder.onnx", "encoder-160ms.onnx" })) orelse return error.InvalidHeader;
+        try mapped.append(alloc, enc);
+        var dec_bytes: []const u8 = "";
+        var join_bytes: []const u8 = "";
+        if (!is_ctc) {
+            const dec = (try findOnnxFile(io, alloc, path, &.{ "decoder.onnx", "decoder-160ms.onnx" })) orelse return error.InvalidHeader;
+            try mapped.append(alloc, dec);
+            const joi = (try findOnnxFile(io, alloc, path, &.{ "joiner.onnx", "joiner-160ms.onnx" })) orelse return error.InvalidHeader;
+            try mapped.append(alloc, joi);
+        }
+        const enc_bytes = mapped.items[mapped.items.len - 1 - (if (is_ctc) @as(usize, 0) else 2)].bytes;
+        if (!is_ctc) {
+            dec_bytes = mapped.items[mapped.items.len - 2].bytes;
+            join_bytes = mapped.items[mapped.items.len - 1].bytes;
+        }
+        const tok1 = try loadTokenizerForDir(io, alloc, path);
+        var eng1 = Engine{
+            .io = io,
+            .alloc = alloc,
+            .table = table,
+            .config = cfg,
+            .tokenizer = tok1,
+            .mapped = try mapped.toOwnedSlice(alloc),
+            .options = options,
+        };
+        eng1.xasr_onnx_model = try xasr_onnx.XasrOnnx.load(alloc, enc_bytes, dec_bytes, join_bytes, .{
+            .chunk_frames = cfg.xasr_onnx.chunk_frames,
+            .left_context_frames = cfg.xasr_onnx.left_context_frames,
+            .blank_id = cfg.xasr_onnx.blank_id,
+            .context_size = cfg.xasr_onnx.context_size,
+            .vocab_size = cfg.xasr_onnx.vocab_size,
+            .feature_dim = cfg.xasr_onnx.feature_dim,
+            .tail_padding = cfg.xasr_onnx.tail_padding,
+            .is_ctc = is_ctc,
+        });
+        return eng1;
     }
     try loadDirWeights(io, alloc, path, &table, &mapped);
     const tok_t0 = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
@@ -568,6 +649,70 @@ fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed:
         applyGgufGenMetas(alloc, parsed, &cfg);
         return cfg;
     }
+    if (std.mem.eql(u8, arch, "moonshine")) {
+        var cfg = cfgmod.ModelConfig{ .family = .moonshine, .frontend = .{} };
+        cfg.moonshine = .{
+            .d_model = @intCast(getI(parsed, "zstt.d_model") orelse 0),
+            .encoder_layers = @intCast(getI(parsed, "zstt.encoder_layers") orelse 0),
+            .decoder_layers = @intCast(getI(parsed, "zstt.decoder_layers") orelse 0),
+            .encoder_heads = @intCast(getI(parsed, "zstt.encoder_heads") orelse 0),
+            .decoder_heads = @intCast(getI(parsed, "zstt.decoder_heads") orelse 0),
+            .encoder_kv_heads = @intCast(getI(parsed, "zstt.encoder_heads") orelse 0),
+            .decoder_kv_heads = @intCast(getI(parsed, "zstt.decoder_heads") orelse 0),
+            .intermediate = @intCast(getI(parsed, "zstt.intermediate") orelse 0),
+            .vocab_size = @intCast(getI(parsed, "zstt.vocab_size") orelse 0),
+            .max_position_embeddings = @intCast(getI(parsed, "zstt.max_position_embeddings") orelse 194),
+            .bos_id = @intCast(getI(parsed, "zstt.bos_id") orelse 1),
+            .eos_id = @intCast(getI(parsed, "zstt.eos_id") orelse 2),
+            .pad_id = @intCast(getI(parsed, "zstt.pad_id") orelse 2),
+            .rope_theta = ggufFloat(parsed, "zstt.rope_theta") orelse 10000,
+            .partial_rotary_factor = ggufFloat(parsed, "zstt.partial_rotary_factor") orelse 1.0,
+        };
+        if (cfg.moonshine.d_model == 0 or cfg.moonshine.encoder_layers == 0 or cfg.moonshine.decoder_layers == 0 or cfg.moonshine.vocab_size == 0 or cfg.moonshine.intermediate == 0) return error.UnsupportedFormat;
+        applyGgufGenMetas(alloc, parsed, &cfg);
+        return cfg;
+    }
+    if (std.mem.eql(u8, arch, "zipformer")) {
+        var cfg = cfgmod.ModelConfig{ .family = .zipformer, .frontend = .{} };
+        var zc = cfgmod.ZipCfg{};
+        zc.num_stacks = @intCast(@max(0, getI(parsed, "zstt.num_stacks") orelse 0));
+        if (zc.num_stacks == 0 or zc.num_stacks > 8) return error.UnsupportedFormat;
+        const fill = struct {
+            fn f(a: std.mem.Allocator, pp: *gguf.Parsed, key: []const u8, dst: *[8]u32) void {
+                if (ggufIdList(a, pp, key)) |list| {
+                    for (list, 0..) |v, i| {
+                        if (i < dst.len) dst[i] = v;
+                    }
+                }
+            }
+        }.f;
+        fill(alloc, parsed, "zstt.encoder_dim", &zc.encoder_dim);
+        fill(alloc, parsed, "zstt.num_encoder_layers", &zc.num_layers);
+        fill(alloc, parsed, "zstt.downsampling_factor", &zc.downsampling_factor);
+        fill(alloc, parsed, "zstt.num_heads", &zc.num_heads);
+        fill(alloc, parsed, "zstt.feedforward_dim", &zc.ff_dim);
+        fill(alloc, parsed, "zstt.cnn_module_kernel", &zc.cnn_kernel);
+        zc.query_head_dim = @intCast(@max(1, getI(parsed, "zstt.query_head_dim") orelse 32));
+        zc.value_head_dim = @intCast(@max(1, getI(parsed, "zstt.value_head_dim") orelse 12));
+        zc.pos_head_dim = @intCast(@max(1, getI(parsed, "zstt.pos_head_dim") orelse 4));
+        zc.pos_dim = @intCast(@max(2, getI(parsed, "zstt.pos_dim") orelse 48));
+        zc.output_downsampling_factor = @intCast(@max(1, getI(parsed, "zstt.output_downsampling_factor") orelse 2));
+        zc.feature_dim = @intCast(@max(1, getI(parsed, "zstt.feature_dim") orelse 80));
+        zc.vocab_size = @intCast(@max(0, getI(parsed, "zstt.vocab_size") orelse 0));
+        zc.blank_id = @intCast(@max(0, getI(parsed, "zstt.blank_id") orelse 0));
+        zc.chunk_frames = @intCast(@max(1, getI(parsed, "zstt.chunk_frames") orelse 32));
+        zc.left_context_frames = @intCast(@max(0, getI(parsed, "zstt.left_context_frames") orelse 256));
+        zc.has_encoder_proj = (getI(parsed, "zstt.has_encoder_proj") orelse 0) != 0;
+        zc.is_ctc = (getI(parsed, "zstt.is_ctc") orelse 1) != 0;
+        zc.decoder_dim = @intCast(@max(0, getI(parsed, "zstt.decoder_dim") orelse 0));
+        zc.joiner_dim = @intCast(@max(0, getI(parsed, "zstt.joiner_dim") orelse 0));
+        zc.context_size = @intCast(@max(1, getI(parsed, "zstt.context_size") orelse 2));
+        if (zc.vocab_size == 0) return error.UnsupportedFormat;
+        cfg.zipformer = zc;
+        cfg.frontend.n_mels = zc.feature_dim;
+        applyGgufGenMetas(alloc, parsed, &cfg);
+        return cfg;
+    }
     return error.UnsupportedFormat;
 }
 
@@ -654,6 +799,9 @@ fn tokenizerFromGguf(alloc: std.mem.Allocator, parsed: *gguf.Parsed) LoadError!t
     if (parsed.getMeta("zstt.tokenizer_sentencepiece")) |v| {
         if (v.asInt()) |x| tok.sentencepiece = x != 0;
     }
+    if (parsed.getMeta("zstt.tokenizer_byte_bpe")) |v| {
+        if (v.asInt()) |x| tok.byte_bpe = x != 0;
+    }
     return tok;
 }
 
@@ -715,15 +863,18 @@ fn melParamsFor(self: *Engine) melmod.Params {
             p.normalize = false;
             p.pad_mode = .zero;
         },
+        .moonshine => {},
+        .zipformer => {},
+        .xasr_onnx => {},
         .unknown => {},
     }
     return p;
 }
 
-fn decodeParamsFor(self: *Engine) common.DecodeParams {
+fn decodeParamsFor(self: *Engine, alloc: std.mem.Allocator) common.DecodeParams {
     var max_new: u32 = self.config.max_new_tokens;
     if (self.options.max_new_tokens > 0) max_new = @intCast(self.options.max_new_tokens);
-    return .{
+    var params = common.DecodeParams{
         .max_new_tokens = max_new,
         .eos_ids = self.config.eos_ids,
         .suppress_ids = self.config.suppress_ids,
@@ -734,6 +885,16 @@ fn decodeParamsFor(self: *Engine) common.DecodeParams {
         .debug_dump = self.options.debug_dump,
         .io = self.io,
     };
+    if (self.options.hotwords.len > 0 and self.options.hotword_boost != 0) {
+        var seqs: std.ArrayList([]const u32) = .empty;
+        for (self.options.hotwords) |hw| {
+            const ids = self.tokenizer.encodeGreedy(hw) catch continue;
+            seqs.append(alloc, ids) catch break;
+        }
+        params.hotword_seqs = seqs.items;
+        params.hotword_boost = self.options.hotword_boost;
+    }
+    return params;
 }
 
 fn decodeSkippingSpecials(alloc: std.mem.Allocator, tok: *tokenizer_mod.Tokenizer, ids: []const u32) LoadError![]u8 {
@@ -775,6 +936,8 @@ fn transcribeInternal(self: *Engine, samples_in: []const f32, sample_rate: u32, 
         if (self.config.family == .whisper and samples.len > 480000) break :blk 480000;
         if (self.config.family == .sensevoice and samples.len > 30 * 16000) break :blk 30 * 16000;
         if (self.config.family == .nemotron_asr and samples.len > 240 * 16000) break :blk 240 * 16000;
+        if (self.config.family == .moonshine and samples.len > 30 * 16000) break :blk 30 * 16000;
+        if (self.config.family == .zipformer and samples.len > 30 * 16000) break :blk 30 * 16000;
         break :blk null;
     };
     if (seg_len) |sl| {
@@ -813,7 +976,6 @@ fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize)
     }
     return ranges.toOwnedSlice(alloc);
 }
-
 
 const ChunkCtx = struct {
     eng: *Engine,
@@ -889,10 +1051,28 @@ fn transcribeChunksParallel(self: *Engine, alloc: std.mem.Allocator, samples: []
 }
 
 fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f32, lang: []const u8, result_alloc: std.mem.Allocator, inner_threads: u32) ![]const u8 {
+    var params = decodeParamsFor(self, alloc);
+    if (inner_threads != 0) params.threads = inner_threads;
+    if (self.config.family == .moonshine) {
+        const m = &(self.moonshine_model orelse return error.UnsupportedFormat);
+        const ids = try moonshine.transcribe(m, alloc, samples, params);
+        const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
+        return try trimText(result_alloc, text);
+    }
+    if (self.config.family == .zipformer) {
+        const m = &(self.zipformer_model orelse return error.UnsupportedFormat);
+        const ids = try zipformer.transcribe(m, alloc, samples, params);
+        const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
+        return try trimText(result_alloc, text);
+    }
+    if (self.config.family == .xasr_onnx) {
+        const m = &(self.xasr_onnx_model orelse return error.UnsupportedFormat);
+        const ids = try m.transcribe(alloc, samples, &self.tokenizer, params);
+        const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
+        return try trimText(result_alloc, text);
+    }
     const p = melParamsFor(self);
     const mel = try melmod.computeLogMel(alloc, samples, p);
-    var params = decodeParamsFor(self);
-    if (inner_threads != 0) params.threads = inner_threads;
     var ids: []const u32 = &.{};
     switch (self.config.family) {
         .whisper => {
@@ -938,27 +1118,30 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
             const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
             return try trimText(result_alloc, text);
         },
+        .moonshine => return error.UnsupportedFormat,
+        .zipformer => return error.UnsupportedFormat,
+        .xasr_onnx => return error.UnsupportedFormat,
         .unknown => return error.UnsupportedFormat,
     }
 }
 
 fn qwenLangName(code: []const u8) []const u8 {
     const table = [_]struct { code: []const u8, name: []const u8 }{
-        .{ .code = "en", .name = "English" },   .{ .code = "zh", .name = "Chinese" },
+        .{ .code = "en", .name = "English" },    .{ .code = "zh", .name = "Chinese" },
         .{ .code = "yue", .name = "Cantonese" }, .{ .code = "ar", .name = "Arabic" },
-        .{ .code = "de", .name = "German" },    .{ .code = "fr", .name = "French" },
-        .{ .code = "es", .name = "Spanish" },   .{ .code = "pt", .name = "Portuguese" },
+        .{ .code = "de", .name = "German" },     .{ .code = "fr", .name = "French" },
+        .{ .code = "es", .name = "Spanish" },    .{ .code = "pt", .name = "Portuguese" },
         .{ .code = "id", .name = "Indonesian" }, .{ .code = "it", .name = "Italian" },
-        .{ .code = "ko", .name = "Korean" },    .{ .code = "ru", .name = "Russian" },
-        .{ .code = "th", .name = "Thai" },      .{ .code = "vi", .name = "Vietnamese" },
-        .{ .code = "ja", .name = "Japanese" },  .{ .code = "tr", .name = "Turkish" },
-        .{ .code = "hi", .name = "Hindi" },     .{ .code = "ms", .name = "Malay" },
-        .{ .code = "nl", .name = "Dutch" },     .{ .code = "sv", .name = "Swedish" },
-        .{ .code = "da", .name = "Danish" },    .{ .code = "fi", .name = "Finnish" },
-        .{ .code = "pl", .name = "Polish" },    .{ .code = "cs", .name = "Czech" },
-        .{ .code = "fil", .name = "Filipino" }, .{ .code = "fa", .name = "Persian" },
-        .{ .code = "el", .name = "Greek" },     .{ .code = "ro", .name = "Romanian" },
-        .{ .code = "hu", .name = "Hungarian" }, .{ .code = "mk", .name = "Macedonian" },
+        .{ .code = "ko", .name = "Korean" },     .{ .code = "ru", .name = "Russian" },
+        .{ .code = "th", .name = "Thai" },       .{ .code = "vi", .name = "Vietnamese" },
+        .{ .code = "ja", .name = "Japanese" },   .{ .code = "tr", .name = "Turkish" },
+        .{ .code = "hi", .name = "Hindi" },      .{ .code = "ms", .name = "Malay" },
+        .{ .code = "nl", .name = "Dutch" },      .{ .code = "sv", .name = "Swedish" },
+        .{ .code = "da", .name = "Danish" },     .{ .code = "fi", .name = "Finnish" },
+        .{ .code = "pl", .name = "Polish" },     .{ .code = "cs", .name = "Czech" },
+        .{ .code = "fil", .name = "Filipino" },  .{ .code = "fa", .name = "Persian" },
+        .{ .code = "el", .name = "Greek" },      .{ .code = "ro", .name = "Romanian" },
+        .{ .code = "hu", .name = "Hungarian" },  .{ .code = "mk", .name = "Macedonian" },
     };
     for (table) |row| {
         if (std.mem.eql(u8, code, row.code)) return row.name;
@@ -1060,7 +1243,6 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
     return full;
 }
 
-
 pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: *std.Io.Writer) !void {
     if (std.mem.endsWith(u8, path, ".gguf")) {
         const bytes = try platform.readFileAlloc(io, alloc, path);
@@ -1097,8 +1279,9 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
     try out.print("family: {s}\n", .{@tagName(cfg.family)});
     switch (cfg.family) {
         .whisper => try out.print("d_model={d} enc_layers={d} dec_layers={d} heads={d}/{d} n_mels={d} vocab={d}\n", .{
-            cfg.whisper.d_model, cfg.whisper.encoder_layers, cfg.whisper.decoder_layers,
-            cfg.whisper.encoder_heads, cfg.whisper.decoder_heads, cfg.whisper.n_mels, cfg.whisper.vocab_size,
+            cfg.whisper.d_model,       cfg.whisper.encoder_layers, cfg.whisper.decoder_layers,
+            cfg.whisper.encoder_heads, cfg.whisper.decoder_heads,  cfg.whisper.n_mels,
+            cfg.whisper.vocab_size,
         }),
         .cohere_asr_v2 => try out.print("d_model={d} enc={d} dec={d} n_mels={d} vocab={d}\n", .{
             cfg.cohere.d_model, cfg.cohere.encoder_layers, cfg.cohere.decoder_layers, cfg.cohere.n_mels, cfg.cohere.vocab_size,
@@ -1111,6 +1294,29 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
         }),
         .sensevoice => try out.print("input={d} output={d} blocks={d} tp_blocks={d} heads={d} linear={d} vocab={d}\n", .{
             cfg.sensevoice.input_size, cfg.sensevoice.output_size, cfg.sensevoice.num_blocks, cfg.sensevoice.tp_blocks, cfg.sensevoice.attention_heads, cfg.sensevoice.linear_units, cfg.sensevoice.vocab_size,
+        }),
+        .moonshine => try out.print("d_model={d} enc_layers={d} dec_layers={d} heads={d}/{d} ff={d} vocab={d}\n", .{
+            cfg.moonshine.d_model, cfg.moonshine.encoder_layers, cfg.moonshine.decoder_layers, cfg.moonshine.encoder_heads, cfg.moonshine.decoder_heads, cfg.moonshine.intermediate, cfg.moonshine.vocab_size,
+        }),
+        .zipformer => try out.print("stacks={d} dims={d},{d},{d},{d},{d},{d} heads={d} vocab={d} chunk={d} left={d}\n", .{
+            cfg.zipformer.num_stacks,
+            cfg.zipformer.encoder_dim[0],
+            cfg.zipformer.encoder_dim[1],
+            cfg.zipformer.encoder_dim[2],
+            cfg.zipformer.encoder_dim[3],
+            cfg.zipformer.encoder_dim[4],
+            cfg.zipformer.encoder_dim[5],
+            cfg.zipformer.num_heads[0],
+            cfg.zipformer.vocab_size,
+            cfg.zipformer.chunk_frames,
+            cfg.zipformer.left_context_frames,
+        }),
+        .xasr_onnx => try out.print("onnx {s} chunk={d} left={d} vocab={d} context={d}\n", .{
+            if (cfg.xasr_onnx.is_ctc) "ctc" else "transducer",
+            cfg.xasr_onnx.chunk_frames,
+            cfg.xasr_onnx.left_context_frames,
+            cfg.xasr_onnx.vocab_size,
+            cfg.xasr_onnx.context_size,
         }),
         .unknown => {},
     }
@@ -1189,7 +1395,8 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     while (it.next()) |e| {
         const v = e.value_ptr.*;
         const data = try v.materializeF32(aalloc);
-        const shape = try aalloc.dupe(usize, v.shape[0..v.ndim]);
+        // GGUF has no 0-dim tensors: export scalars as length-1 vectors.
+        const shape = if (v.ndim == 0) try aalloc.dupe(usize, &.{1}) else try aalloc.dupe(usize, v.shape[0..v.ndim]);
         const do_q = quantize_q8 and v.ndim == 2 and v.dim(1) % 32 == 0;
         try entries.append(aalloc, .{ .name = e.key_ptr.*, .shape = shape, .data = data, .quantize_q8_0 = do_q });
     }
@@ -1199,6 +1406,9 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         .qwen3_asr => "qwen3_asr",
         .nemotron_asr => "nemotron_asr",
         .sensevoice => "sensevoice",
+        .moonshine => "moonshine",
+        .zipformer => "zipformer",
+        .xasr_onnx => return error.UnsupportedFormat,
         .unknown => return error.UnsupportedFormat,
     };
     var metas: std.ArrayList(gguf.MetaKV) = .empty;
@@ -1301,6 +1511,47 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.win_length", .v = cfg.sensevoice.win_length });
         try metas.append(aalloc, .{ .k = "zstt.textnorm_query", .v = cfg.sensevoice.textnorm_query });
     }
+    if (cfg.family == .moonshine) {
+        try metas.append(aalloc, .{ .k = "zstt.d_model", .v = cfg.moonshine.d_model });
+        try metas.append(aalloc, .{ .k = "zstt.encoder_layers", .v = cfg.moonshine.encoder_layers });
+        try metas.append(aalloc, .{ .k = "zstt.decoder_layers", .v = cfg.moonshine.decoder_layers });
+        try metas.append(aalloc, .{ .k = "zstt.encoder_heads", .v = cfg.moonshine.encoder_heads });
+        try metas.append(aalloc, .{ .k = "zstt.decoder_heads", .v = cfg.moonshine.decoder_heads });
+        try metas.append(aalloc, .{ .k = "zstt.intermediate", .v = cfg.moonshine.intermediate });
+        try metas.append(aalloc, .{ .k = "zstt.vocab_size", .v = cfg.moonshine.vocab_size });
+        try metas.append(aalloc, .{ .k = "zstt.max_position_embeddings", .v = cfg.moonshine.max_position_embeddings });
+        try metas.append(aalloc, .{ .k = "zstt.bos_id", .v = cfg.moonshine.bos_id });
+        try metas.append(aalloc, .{ .k = "zstt.eos_id", .v = cfg.moonshine.eos_id });
+        try metas.append(aalloc, .{ .k = "zstt.pad_id", .v = cfg.moonshine.pad_id });
+        try appendFloatStr(aalloc, &str_metas, "zstt.rope_theta", cfg.moonshine.rope_theta);
+        try appendFloatStr(aalloc, &str_metas, "zstt.partial_rotary_factor", cfg.moonshine.partial_rotary_factor);
+    }
+    if (cfg.family == .zipformer) {
+        const z = cfg.zipformer;
+        const n = z.num_stacks;
+        try metas.append(aalloc, .{ .k = "zstt.num_stacks", .v = n });
+        try appendIdListStr(aalloc, &str_metas, "zstt.encoder_dim", z.encoder_dim[0..n]);
+        try appendIdListStr(aalloc, &str_metas, "zstt.num_encoder_layers", z.num_layers[0..n]);
+        try appendIdListStr(aalloc, &str_metas, "zstt.downsampling_factor", z.downsampling_factor[0..n]);
+        try appendIdListStr(aalloc, &str_metas, "zstt.num_heads", z.num_heads[0..n]);
+        try appendIdListStr(aalloc, &str_metas, "zstt.feedforward_dim", z.ff_dim[0..n]);
+        try appendIdListStr(aalloc, &str_metas, "zstt.cnn_module_kernel", z.cnn_kernel[0..n]);
+        try metas.append(aalloc, .{ .k = "zstt.query_head_dim", .v = z.query_head_dim });
+        try metas.append(aalloc, .{ .k = "zstt.value_head_dim", .v = z.value_head_dim });
+        try metas.append(aalloc, .{ .k = "zstt.pos_head_dim", .v = z.pos_head_dim });
+        try metas.append(aalloc, .{ .k = "zstt.pos_dim", .v = z.pos_dim });
+        try metas.append(aalloc, .{ .k = "zstt.output_downsampling_factor", .v = z.output_downsampling_factor });
+        try metas.append(aalloc, .{ .k = "zstt.feature_dim", .v = z.feature_dim });
+        try metas.append(aalloc, .{ .k = "zstt.vocab_size", .v = z.vocab_size });
+        try metas.append(aalloc, .{ .k = "zstt.blank_id", .v = z.blank_id });
+        try metas.append(aalloc, .{ .k = "zstt.chunk_frames", .v = z.chunk_frames });
+        try metas.append(aalloc, .{ .k = "zstt.left_context_frames", .v = z.left_context_frames });
+        try metas.append(aalloc, .{ .k = "zstt.has_encoder_proj", .v = if (z.has_encoder_proj) 1 else 0 });
+        try metas.append(aalloc, .{ .k = "zstt.is_ctc", .v = if (z.is_ctc) 1 else 0 });
+        try metas.append(aalloc, .{ .k = "zstt.decoder_dim", .v = z.decoder_dim });
+        try metas.append(aalloc, .{ .k = "zstt.joiner_dim", .v = z.joiner_dim });
+        try metas.append(aalloc, .{ .k = "zstt.context_size", .v = z.context_size });
+    }
     try metas.append(aalloc, .{ .k = "zstt.no_repeat_ngram", .v = cfg.no_repeat_ngram });
     try metas.append(aalloc, .{ .k = "zstt.max_new_tokens", .v = cfg.max_new_tokens });
     try appendIdListStr(aalloc, &str_metas, "zstt.eos_ids", cfg.eos_ids);
@@ -1311,6 +1562,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     if (loadTokenizerForDir(io, aalloc, in_dir) catch null) |tok| {
         try metas.append(aalloc, .{ .k = "zstt.tokenizer_byte_level", .v = if (tok.byte_level) 1 else 0 });
         try metas.append(aalloc, .{ .k = "zstt.tokenizer_sentencepiece", .v = if (tok.sentencepiece) 1 else 0 });
+        try metas.append(aalloc, .{ .k = "zstt.tokenizer_byte_bpe", .v = if (tok.byte_bpe) 1 else 0 });
         var tok_mut = tok;
         const tokens = try aalloc.alloc([]const u8, tok_mut.tokens_by_id.len);
         for (tok_mut.tokens_by_id, 0..) |t, idx| tokens[idx] = t orelse "";
@@ -1334,7 +1586,6 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     fw.interface.writeAll(bytes) catch return error.InvalidHeader;
     fw.interface.flush() catch return error.InvalidHeader;
 }
-
 
 pub const ERR_OK: i32 = 0;
 fn errCode(e: anyerror) i32 {

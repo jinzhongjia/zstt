@@ -7,6 +7,8 @@ pub const LoadError = dt.LoadError;
 
 pub const DecodeParams = struct {
     max_new_tokens: u32 = 224,
+    hotword_seqs: []const []const u32 = &.{},
+    hotword_boost: f32 = 0,
     eos_ids: []const u32 = &.{},
     suppress_ids: []const u32 = &.{},
     begin_suppress_ids: []const u32 = &.{},
@@ -130,7 +132,7 @@ pub fn applyNoRepeatNgram(logits: []f32, history: []const u32, ngram: u32) void 
     const prefix = history[history.len - n + 1 ..];
     var i: usize = 0;
     while (i + n <= history.len) : (i += 1) {
-        if (std.mem.eql(u32, history[i..][0..n - 1], prefix)) {
+        if (std.mem.eql(u32, history[i..][0 .. n - 1], prefix)) {
             const banned = history[i + n - 1];
             if (banned < logits.len) logits[banned] = -std.math.inf(f32);
         }
@@ -153,6 +155,103 @@ pub fn isDegenerateLoop(history: []const u32) bool {
     return false;
 }
 
+/// Token trie for hotword (contextual biasing) decoding.
+pub const HotwordTrie = struct {
+    edges: []const Edge,
+    starts: []const u32,
+    depths: []const u32,
+
+    pub const Edge = struct { tok: u32, child: u32 };
+
+    pub fn build(alloc: std.mem.Allocator, seqs: []const []const u32) LoadError!HotwordTrie {
+        var nodes: std.ArrayList(std.ArrayList(Edge)) = .empty;
+        defer nodes.deinit(alloc);
+        nodes.append(alloc, .empty) catch return error.OutOfMemory;
+        for (seqs) |seq| {
+            var cur: usize = 0;
+            for (seq) |tok| {
+                var found: ?u32 = null;
+                for (nodes.items[cur].items) |e| {
+                    if (e.tok == tok) {
+                        found = e.child;
+                        break;
+                    }
+                }
+                if (found) |ch| {
+                    cur = ch;
+                    continue;
+                }
+                nodes.append(alloc, .empty) catch return error.OutOfMemory;
+                const nid: u32 = @intCast(nodes.items.len - 1);
+                nodes.items[cur].append(alloc, .{ .tok = tok, .child = nid }) catch return error.OutOfMemory;
+                cur = nid;
+            }
+        }
+        const depths = alloc.alloc(u32, nodes.items.len) catch return error.OutOfMemory;
+        depths[0] = 0;
+        {
+            var qi: usize = 0;
+            while (qi < nodes.items.len) : (qi += 1) {
+                for (nodes.items[qi].items) |e| depths[e.child] = depths[qi] + 1;
+            }
+        }
+        const starts = alloc.alloc(u32, nodes.items.len + 1) catch return error.OutOfMemory;
+        var total: u32 = 0;
+        for (nodes.items, 0..) |n, i| {
+            starts[i] = total;
+            total += @intCast(n.items.len);
+        }
+        starts[nodes.items.len] = total;
+        const edges = alloc.alloc(Edge, total) catch return error.OutOfMemory;
+        var k: usize = 0;
+        for (nodes.items) |n| {
+            for (n.items) |e| {
+                edges[k] = e;
+                k += 1;
+            }
+        }
+        return .{ .edges = edges, .starts = starts, .depths = depths };
+    }
+
+    pub fn edgesOf(self: HotwordTrie, node: u32) []const Edge {
+        if (node + 1 >= self.starts.len) return &.{};
+        return self.edges[self.starts[node]..self.starts[node + 1]];
+    }
+
+    /// Add `amount` to the logits of every token that continues the longest
+    /// matched prefix (boosting shorter suffixes too would repeat the first
+    /// token of a hotword forever in greedy decoding).
+    pub fn boost(self: HotwordTrie, active: []const u32, logits: []f32, amount: f32) void {
+        if (amount == 0) return;
+        var deepest: u32 = 0;
+        for (active) |n| {
+            if (n < self.depths.len) deepest = @max(deepest, self.depths[n]);
+        }
+        for (active) |n| {
+            if (n >= self.depths.len or self.depths[n] != deepest) continue;
+            for (self.edgesOf(n)) |e| {
+                if (e.tok < logits.len) logits[e.tok] += amount;
+            }
+        }
+    }
+
+    /// Update the active node set after emitting `tok`. `out` must hold at
+    /// least active.len + 1 entries; returns the new length.
+    pub fn advance(self: HotwordTrie, active: []const u32, tok: u32, out: []u32) usize {
+        out[0] = 0;
+        var n: usize = 1;
+        for (active) |nd| {
+            for (self.edgesOf(nd)) |e| {
+                if (e.tok == tok and n < out.len) {
+                    out[n] = e.child;
+                    n += 1;
+                }
+            }
+        }
+        return n;
+    }
+};
+
 pub fn isEos(eos_ids: []const u32, id: u32) bool {
     for (eos_ids) |e| if (e == id) return true;
     return false;
@@ -168,4 +267,28 @@ test "isDegenerateLoop" {
     try std.testing.expect(!isDegenerateLoop(&.{ 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2 }));
     try std.testing.expect(!isDegenerateLoop(&.{ 9, 8, 7, 6, 5, 4, 3, 2, 1, 1, 1 }));
     try std.testing.expect(!isDegenerateLoop(&.{ 9, 8, 7, 6, 5, 4, 3, 2, 1, 2, 2 }));
+}
+
+test "hotword trie biases the longest matched prefix" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const seqs = [_][]const u32{ &.{ 5, 6 }, &.{ 7, 6 } };
+    const trie = try HotwordTrie.build(a, &seqs);
+    var logits: [8]f32 = @splat(0);
+    var active: [8]u32 = undefined;
+    var next: [8]u32 = undefined;
+    active[0] = 0;
+    var len: usize = 1;
+    trie.boost(active[0..len], &logits, 3.0);
+    try std.testing.expectEqual(@as(f32, 3), logits[5]);
+    try std.testing.expectEqual(@as(f32, 3), logits[7]);
+    try std.testing.expectEqual(@as(f32, 0), logits[6]);
+    len = trie.advance(active[0..len], 5, next[0..]);
+    @memcpy(active[0..len], next[0..len]);
+    @memset(logits[0..], 0);
+    trie.boost(active[0..len], &logits, 3.0);
+    try std.testing.expectEqual(@as(f32, 0), logits[5]);
+    try std.testing.expectEqual(@as(f32, 0), logits[7]);
+    try std.testing.expectEqual(@as(f32, 3), logits[6]);
 }
