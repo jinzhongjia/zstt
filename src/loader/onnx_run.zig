@@ -243,6 +243,22 @@ pub const Session = struct {
         self.packed_map.deinit();
     }
 
+    /// Release the per-run tensor arena and nothing else. Terminal for
+    /// execution. Needed when `alloc` is an arena that gets bulk-freed
+    /// without a session deinit (the engine teardown path): everything
+    /// except `run_arena` dies with that arena, and full deinit() would
+    /// free input shapes owned by already-dead transcription allocators
+    /// into the wrong allocator.
+    pub fn deinitRuntime(self: *Session) void {
+        for (self.slots.items) |*sl| {
+            if (sl.run_owned) {
+                sl.tensor = null;
+                sl.run_owned = false;
+            }
+        }
+        self.run_arena.deinit();
+    }
+
     /// Extra RAM held by packed weight copies (the unpacked initializer
     /// tensors are kept as well, for nodes that read them unpacked).
     pub fn packedRamBytes(self: *const Session) usize {

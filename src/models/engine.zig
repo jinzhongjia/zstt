@@ -1169,6 +1169,13 @@ fn trimText(alloc: std.mem.Allocator, s: []const u8) LoadError![]u8 {
     return alloc.dupe(u8, t) catch return error.OutOfMemory;
 }
 
+/// Release memory not owned by the load-time allocator. ONNX execution
+/// keeps per-run tensor arenas outside the model arena, so they must be
+/// dropped before that arena is bulk-freed (cDestroy does this).
+pub fn deinit(self: *Engine) void {
+    if (self.xasr_onnx_model) |*m| m.deinitRuntime();
+}
+
 pub fn transcribe(self: *Engine, samples_in: []const f32, sample_rate: u32, lang: []const u8) LoadError![]const u8 {
     return transcribeInternal(self, samples_in, sample_rate, lang) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -2386,6 +2393,7 @@ pub fn cDestroy(eng: ?*CEngine) void {
     if (owned_map_init) {
         if (owned_map.get(@intFromPtr(e))) |arena_ptr| {
             _ = owned_map.remove(@intFromPtr(e));
+            deinit(e);
             for (e.mapped) |*m| m.deinit(std.heap.page_allocator);
             e.table.map.deinit();
             arena_ptr.deinit();

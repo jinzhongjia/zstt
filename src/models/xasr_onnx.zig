@@ -106,6 +106,14 @@ pub const XasrOnnx = struct {
         return self;
     }
 
+    /// Release the encoder/decoder/joiner per-run tensor arenas. Call
+    /// before the model allocator backing this instance is bulk-freed.
+    pub fn deinitRuntime(self: *XasrOnnx) void {
+        self.enc.deinitRuntime();
+        if (self.dec) |*dec| dec.deinitRuntime();
+        if (self.join) |*join| join.deinitRuntime();
+    }
+
     fn encInput(self: *const XasrOnnx, name: []const u8) ?onnx.ValueInfo {
         for (self.enc_graph.inputs) |vi| if (std.mem.eql(u8, vi.name, name)) return vi;
         return null;
