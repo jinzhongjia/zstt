@@ -14,6 +14,7 @@ const cohere = @import("cohere_v2.zig");
 const qwen = @import("qwen3_asr.zig");
 const nemotron = @import("nemotron_asr.zig");
 const sensevoice = @import("sensevoice.zig");
+const funasr_nano = @import("funasr_nano.zig");
 const moonshine = @import("moonshine.zig");
 const zipformer = @import("zipformer.zig");
 const xasr_onnx = @import("xasr_onnx.zig");
@@ -54,6 +55,7 @@ pub const Engine = struct {
     qwen_model: ?qwen.QwenModel = null,
     nemotron_model: ?nemotron.NemotronModel = null,
     sensevoice_model: ?sensevoice.SenseVoiceModel = null,
+    fun_model: ?funasr_nano.FunAsrNanoModel = null,
     moonshine_model: ?moonshine.MoonshineModel = null,
     zipformer_model: ?zipformer.ZipformerModel = null,
     xasr_onnx_model: ?xasr_onnx.XasrOnnx = null,
@@ -109,6 +111,7 @@ fn loadModelStructs(eng: *Engine) LoadError!void {
             }
             eng.sensevoice_model = try sensevoice.load(eng.alloc, eng.table, eng.config.sensevoice);
         },
+        .fun_asr_nano => eng.fun_model = try funasr_nano.load(eng.alloc, eng.table),
         .moonshine => eng.moonshine_model = try moonshine.load(eng.alloc, eng.table, eng.config.moonshine),
         .zipformer => eng.zipformer_model = try zipformer.load(eng.alloc, eng.table, eng.config.zipformer),
         .xasr_onnx => return error.UnsupportedFormat,
@@ -210,6 +213,19 @@ fn loadTokenizerForDir(io: std.Io, alloc: std.mem.Allocator, dir: []const u8) Lo
     return tok;
 }
 
+fn loadFunAsrNanoTokenizer(io: std.Io, alloc: std.mem.Allocator, dir: []const u8) LoadError!tokenizer_mod.Tokenizer {
+    const sub_tj = try pathJoin(alloc, dir, "Qwen3-0.6B/tokenizer.json");
+    if (tryReadFile(io, alloc, sub_tj)) |bytes| {
+        return tokenizer_mod.loadTokenizerJson(alloc, bytes);
+    }
+    const tj = try pathJoin(alloc, dir, "tokenizer.json");
+    if (tryReadFile(io, alloc, tj)) |bytes| {
+        return tokenizer_mod.loadTokenizerJson(alloc, bytes);
+    }
+    std.debug.print("[fun_asr_nano] missing tokenizer: tried {s} and {s}\n", .{ sub_tj, tj });
+    return error.MissingTensor;
+}
+
 pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, options: Options) LoadError!Engine {
     vulkan.setEnabled(options.use_gpu);
     var mapped: std.ArrayList(platform.Mapped) = .empty;
@@ -247,6 +263,26 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
         // Native FunASR SenseVoice directory: config.yaml + model.pt + SentencePiece model.
         const yaml_path = try pathJoin(alloc, path, "config.yaml");
         const yaml_bytes = tryReadFile(io, alloc, yaml_path) orelse return error.InvalidHeader;
+        if (std.mem.indexOf(u8, yaml_bytes, "FunASRNano") != null) {
+            // Native Fun-ASR-Nano directory: config.yaml + model.pt + Qwen3-0.6B/tokenizer.json.
+            const fcfg = try cfgmod.parseFunAsrNanoYaml(alloc, yaml_bytes);
+            const pt_path = try pathJoin(alloc, path, "model.pt");
+            const pt_map = tryMapFile(io, alloc, pt_path) orelse return error.InvalidHeader;
+            try mapped.append(alloc, pt_map);
+            try torchzip.loadTorchZip(alloc, mapped.items[mapped.items.len - 1].bytes, &table);
+            const tok2 = try loadFunAsrNanoTokenizer(io, alloc, path);
+            var eng2 = Engine{
+                .io = io,
+                .alloc = alloc,
+                .table = table,
+                .config = fcfg,
+                .tokenizer = tok2,
+                .mapped = try mapped.toOwnedSlice(alloc),
+                .options = options,
+            };
+            try loadModelStructs(&eng2);
+            return eng2;
+        }
         const ncfg = try cfgmod.parseSenseVoiceYaml(alloc, yaml_bytes);
         const pt_path = try pathJoin(alloc, path, "model.pt");
         const pt_map = tryMapFile(io, alloc, pt_path) orelse return error.InvalidHeader;
@@ -863,6 +899,23 @@ fn melParamsFor(self: *Engine) melmod.Params {
             p.normalize = false;
             p.pad_mode = .zero;
         },
+        .fun_asr_nano => {
+            p.n_mels = self.config.fun_asr.n_mels;
+            p.n_fft = 512;
+            p.win_length = self.config.fun_asr.win_length;
+            p.window_periodic = false;
+            p.window_hamming = true;
+            p.kaldi_mel = true;
+            p.fmin = 20;
+            p.fmax = 8000;
+            p.preemphasis = 0.97;
+            p.remove_dc_frame = true;
+            p.snip_edges = true;
+            p.input_scale = 32768.0;
+            p.log_kind = .ln_clamp;
+            p.normalize = false;
+            p.pad_mode = .zero;
+        },
         .moonshine => {},
         .zipformer => {},
         .xasr_onnx => {},
@@ -935,6 +988,7 @@ fn transcribeInternal(self: *Engine, samples_in: []const f32, sample_rate: u32, 
         if (self.config.family == .cohere_asr_v2 and samples.len > 35 * 16000) break :blk 35 * 16000;
         if (self.config.family == .whisper and samples.len > 480000) break :blk 480000;
         if (self.config.family == .sensevoice and samples.len > 30 * 16000) break :blk 30 * 16000;
+        if (self.config.family == .fun_asr_nano and samples.len > 30 * 16000) break :blk 30 * 16000;
         if (self.config.family == .nemotron_asr and samples.len > 240 * 16000) break :blk 240 * 16000;
         if (self.config.family == .moonshine and samples.len > 30 * 16000) break :blk 30 * 16000;
         if (self.config.family == .zipformer and samples.len > 30 * 16000) break :blk 30 * 16000;
@@ -1118,6 +1172,11 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
             const text = try decodeSkippingSpecials(alloc, &self.tokenizer, ids);
             return try trimText(result_alloc, text);
         },
+        .fun_asr_nano => {
+            const m = &(self.fun_model orelse return error.UnsupportedFormat);
+            const text = try funasr_nano.transcribe(m, alloc, mel, &self.tokenizer, lang, params.threads);
+            return try trimText(result_alloc, text);
+        },
         .moonshine => return error.UnsupportedFormat,
         .zipformer => return error.UnsupportedFormat,
         .xasr_onnx => return error.UnsupportedFormat,
@@ -1264,6 +1323,15 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
     const cfg_bytes = tryReadFile(io, alloc, cfg_path) orelse {
         const yaml_path = try pathJoin(alloc, path, "config.yaml");
         if (tryReadFile(io, alloc, yaml_path)) |yb| {
+            if (std.mem.indexOf(u8, yb, "FunASRNano") != null) {
+                const ycfg = try cfgmod.parseFunAsrNanoYaml(alloc, yb);
+                try out.print("family: {s}\n", .{@tagName(ycfg.family)});
+                try out.print("n_mels={d} lfr={d}/{d} input={d} win_length={d}\n", .{
+                    ycfg.fun_asr.n_mels, ycfg.fun_asr.lfr_m, ycfg.fun_asr.lfr_n, ycfg.fun_asr.input_size, ycfg.fun_asr.win_length,
+                });
+                try out.print("kernels: {s}\n", .{dispatch.selectedName()});
+                return;
+            }
             const ycfg = try cfgmod.parseSenseVoiceYaml(alloc, yb);
             try out.print("family: {s}\n", .{@tagName(ycfg.family)});
             try out.print("input={d} output={d} blocks={d} tp_blocks={d} heads={d} linear={d} vocab={d}\n", .{
@@ -1294,6 +1362,9 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
         }),
         .sensevoice => try out.print("input={d} output={d} blocks={d} tp_blocks={d} heads={d} linear={d} vocab={d}\n", .{
             cfg.sensevoice.input_size, cfg.sensevoice.output_size, cfg.sensevoice.num_blocks, cfg.sensevoice.tp_blocks, cfg.sensevoice.attention_heads, cfg.sensevoice.linear_units, cfg.sensevoice.vocab_size,
+        }),
+        .fun_asr_nano => try out.print("n_mels={d} lfr={d}/{d} input={d} win_length={d}\n", .{
+            cfg.fun_asr.n_mels, cfg.fun_asr.lfr_m, cfg.fun_asr.lfr_n, cfg.fun_asr.input_size, cfg.fun_asr.win_length,
         }),
         .moonshine => try out.print("d_model={d} enc_layers={d} dec_layers={d} heads={d}/{d} ff={d} vocab={d}\n", .{
             cfg.moonshine.d_model, cfg.moonshine.encoder_layers, cfg.moonshine.decoder_layers, cfg.moonshine.encoder_heads, cfg.moonshine.decoder_heads, cfg.moonshine.intermediate, cfg.moonshine.vocab_size,
@@ -1350,6 +1421,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     if (cfg_bytes == null) {
         const yaml_path = try pathJoin(aalloc, in_dir, "config.yaml");
         const yb = tryReadFile(io, aalloc, yaml_path) orelse return error.InvalidHeader;
+        if (std.mem.indexOf(u8, yb, "FunASRNano") != null) return error.UnsupportedFormat;
         cfg_bytes = yb;
         native_sensevoice = true;
     }
@@ -1406,6 +1478,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         .qwen3_asr => "qwen3_asr",
         .nemotron_asr => "nemotron_asr",
         .sensevoice => "sensevoice",
+        .fun_asr_nano => return error.UnsupportedFormat,
         .moonshine => "moonshine",
         .zipformer => "zipformer",
         .xasr_onnx => return error.UnsupportedFormat,

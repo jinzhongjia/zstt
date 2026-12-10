@@ -4,7 +4,7 @@ const dt = @import("dtype.zig");
 
 pub const LoadError = dt.LoadError;
 
-pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, nemotron_asr, sensevoice, moonshine, zipformer, xasr_onnx, unknown };
+pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, nemotron_asr, sensevoice, fun_asr_nano, moonshine, zipformer, xasr_onnx, unknown };
 
 pub const FrontendCfg = struct {
     sample_rate: u32 = 16000,
@@ -113,6 +113,14 @@ pub const SenseCfg = struct {
     textnorm_query: u32 = 15,
 };
 
+pub const FunAsrCfg = struct {
+    input_size: u32 = 560,
+    n_mels: u32 = 80,
+    lfr_m: u32 = 7,
+    lfr_n: u32 = 6,
+    win_length: u32 = 400,
+};
+
 pub const MoonshineCfg = struct {
     d_model: u32 = 0,
     encoder_layers: u32 = 0,
@@ -182,6 +190,7 @@ pub const ModelConfig = struct {
     qwen: QwenCfg = .{},
     nemotron: NemotronCfg = .{},
     sensevoice: SenseCfg = .{},
+    fun_asr: FunAsrCfg = .{},
     moonshine: MoonshineCfg = .{},
     zipformer: ZipCfg = .{},
     xasr_onnx: XasrOnnxCfg = .{},
@@ -229,6 +238,7 @@ pub fn detectFamily(root: json.Value) Family {
         if (std.mem.indexOf(u8, s, "qwen3_asr") != null or std.mem.indexOf(u8, s, "Qwen3ASR") != null) return .qwen3_asr;
         if (std.mem.indexOf(u8, s, "nemotron") != null) return .nemotron_asr;
         if (std.mem.eql(u8, s, "sensevoice")) return .sensevoice;
+        if (std.mem.indexOf(u8, s, "FunASRNano") != null or std.mem.indexOf(u8, s, "fun_asr_nano") != null) return .fun_asr_nano;
         if (std.mem.eql(u8, s, "moonshine")) return .moonshine;
         if (std.mem.indexOf(u8, s, "onnx") != null) return .xasr_onnx;
         if (std.mem.indexOf(u8, s, "x-asr") != null or std.mem.indexOf(u8, s, "x_asr") != null) return .xasr_onnx;
@@ -242,6 +252,7 @@ pub fn detectFamily(root: json.Value) Family {
                     if (std.mem.indexOf(u8, s, "Cohere") != null or std.mem.indexOf(u8, s, "cohere") != null) return .cohere_asr_v2;
                     if (std.mem.indexOf(u8, s, "Qwen3ASR") != null) return .qwen3_asr;
                     if (std.mem.indexOf(u8, s, "Nemotron") != null) return .nemotron_asr;
+                    if (std.mem.indexOf(u8, s, "FunASRNano") != null) return .fun_asr_nano;
                     if (std.mem.indexOf(u8, s, "Moonshine") != null) return .moonshine;
                     if (std.mem.indexOf(u8, s, "Zipformer") != null) return .zipformer;
                 }
@@ -409,6 +420,10 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             };
             if (cfg.sensevoice.output_size == 0 or cfg.sensevoice.num_blocks == 0) return error.InvalidConfig;
             cfg.frontend.n_mels = cfg.sensevoice.n_mels;
+        },
+        .fun_asr_nano => {
+            cfg.fun_asr = .{};
+            cfg.frontend.n_mels = cfg.fun_asr.n_mels;
         },
         .moonshine => {
             cfg.moonshine = .{
@@ -678,6 +693,55 @@ pub fn parseSenseVoiceYaml(alloc: std.mem.Allocator, src: []const u8) LoadError!
     return cfg;
 }
 
+/// Minimal parser for Fun-ASR-Nano-2512 `config.yaml` (`model: FunASRNano`).
+/// Only `frontend_conf` scalars are extracted (mirroring
+/// `parseSenseVoiceYaml`); audio/LLM dims are inferred from tensors by the
+/// model implementation, so the config stays lean. `window: hamming` is
+/// non-numeric and skipped by the integer parse; the engine's mel params for
+/// this family hard-code the Hamming window.
+pub fn parseFunAsrNanoYaml(alloc: std.mem.Allocator, src: []const u8) LoadError!ModelConfig {
+    _ = alloc;
+    var cfg = ModelConfig{ .family = .fun_asr_nano, .frontend = .{} };
+    var fc = FunAsrCfg{};
+    var section: []const u8 = "";
+    var fs: u32 = 16000;
+    var frame_ms: u32 = 25;
+    var shift_ms: u32 = 10;
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const key = std.mem.trim(u8, line[0..colon], " ");
+        const val = std.mem.trim(u8, line[colon + 1 ..], " ");
+        const indented = raw.len > 0 and (raw[0] == ' ' or raw[0] == '\t');
+        if (!indented and val.len == 0) {
+            section = key;
+            continue;
+        }
+        const num = std.fmt.parseInt(i64, val, 10) catch continue;
+        if (num < 0 or num > 1_000_000) continue;
+        const u: u32 = @intCast(num);
+        if (std.mem.eql(u8, section, "frontend_conf")) {
+            if (std.mem.eql(u8, key, "fs")) fs = u;
+            if (std.mem.eql(u8, key, "n_mels")) fc.n_mels = u;
+            if (std.mem.eql(u8, key, "frame_length")) frame_ms = u;
+            if (std.mem.eql(u8, key, "frame_shift")) shift_ms = u;
+            if (std.mem.eql(u8, key, "lfr_m")) fc.lfr_m = u;
+            if (std.mem.eql(u8, key, "lfr_n")) fc.lfr_n = u;
+        }
+    }
+    fc.input_size = fc.n_mels * fc.lfr_m;
+    fc.win_length = frame_ms * fs / 1000;
+    cfg.fun_asr = fc;
+    cfg.frontend.sample_rate = fs;
+    cfg.frontend.n_fft = 512;
+    cfg.frontend.hop = shift_ms * fs / 1000;
+    cfg.frontend.n_mels = fc.n_mels;
+    if (fc.n_mels == 0 or fc.lfr_m == 0 or fc.lfr_n == 0 or fs == 0 or shift_ms == 0) return error.InvalidConfig;
+    return cfg;
+}
+
 test "detect families" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -759,4 +823,34 @@ test "nemotron and sensevoice config parsing" {
     try std.testing.expectEqual(@as(u32, 512), y.sensevoice.output_size);
     try std.testing.expectEqual(@as(u32, 560), y.sensevoice.input_size);
     try std.testing.expectEqual(@as(u32, 160), y.frontend.hop);
+}
+
+test "fun_asr_nano yaml parsing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const y = try parseFunAsrNanoYaml(a,
+        \\model: FunASRNano
+        \\audio_encoder_conf:
+        \\    output_size: 512
+        \\    num_blocks: 50
+        \\frontend_conf:
+        \\    fs: 16000
+        \\    window: hamming
+        \\    n_mels: 80
+        \\    frame_length: 25
+        \\    frame_shift: 10
+        \\    lfr_m: 7
+        \\    lfr_n: 6
+    );
+    try std.testing.expectEqual(Family.fun_asr_nano, y.family);
+    try std.testing.expectEqual(@as(u32, 80), y.fun_asr.n_mels);
+    try std.testing.expectEqual(@as(u32, 7), y.fun_asr.lfr_m);
+    try std.testing.expectEqual(@as(u32, 6), y.fun_asr.lfr_n);
+    try std.testing.expectEqual(@as(u32, 560), y.fun_asr.input_size);
+    try std.testing.expectEqual(@as(u32, 400), y.fun_asr.win_length);
+    try std.testing.expectEqual(@as(u32, 16000), y.frontend.sample_rate);
+    try std.testing.expectEqual(@as(u32, 512), y.frontend.n_fft);
+    try std.testing.expectEqual(@as(u32, 160), y.frontend.hop);
+    try std.testing.expectEqual(@as(u32, 80), y.frontend.n_mels);
 }
