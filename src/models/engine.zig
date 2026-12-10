@@ -18,6 +18,7 @@ const funasr_nano = @import("funasr_nano.zig");
 const moonshine = @import("moonshine.zig");
 const zipformer = @import("zipformer.zig");
 const xasr_onnx = @import("xasr_onnx.zig");
+const omniasr = @import("omniasr_ctc.zig");
 const torchzip = @import("../loader/torchzip.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
 const platform = @import("../platform/platform.zig");
@@ -59,6 +60,7 @@ pub const Engine = struct {
     moonshine_model: ?moonshine.MoonshineModel = null,
     zipformer_model: ?zipformer.ZipformerModel = null,
     xasr_onnx_model: ?xasr_onnx.XasrOnnx = null,
+    omniasr_model: ?omniasr.OmniAsrCtcModel = null,
     options: Options = .{},
     last_text: ?[]u8 = null,
     lang_mode: []const u8 = "verbatim",
@@ -114,6 +116,7 @@ fn loadModelStructs(eng: *Engine) LoadError!void {
         .fun_asr_nano => eng.fun_model = try funasr_nano.load(eng.alloc, eng.table),
         .moonshine => eng.moonshine_model = try moonshine.load(eng.alloc, eng.table, eng.config.moonshine),
         .zipformer => eng.zipformer_model = try zipformer.load(eng.alloc, eng.table, eng.config.zipformer),
+        .omniasr_ctc => eng.omniasr_model = try omniasr.load(eng.alloc, eng.table, eng.config.omniasr),
         .xasr_onnx => return error.UnsupportedFormat,
         .unknown => return error.UnsupportedFormat,
     }
@@ -150,7 +153,7 @@ fn loadDirWeights(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, table: 
         try st.loadSafetensorsFile(alloc, mapped.items[mapped.items.len - 1].bytes, table);
         return;
     }
-    const pt_candidates = [_][]const u8{ "pretrained.pt", "model.pt" };
+    const pt_candidates = [_][]const u8{ "pretrained.pt", "model.pt", "omniASR-CTC-300M-v2.pt", "omniASR-CTC-1B-v2.pt", "omniASR-CTC-3B-v2.pt", "omniASR-CTC-7B-v2.pt", "omniASR-CTC-300M.pt", "omniASR-CTC-1B.pt", "omniASR-CTC-3B.pt", "omniASR-CTC-7B.pt" };
     for (pt_candidates) |fname| {
         const pp = try pathJoin(alloc, dir, fname);
         if (tryMapFile(io, alloc, pp)) |m| {
@@ -179,6 +182,71 @@ fn loadDirWeights(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, table: 
 /// mid-training average); averaged-only exports still load via the
 /// loader's prefix fallback. A user-supplied `config.json` always
 /// takes precedence over this preset.
+pub fn inferOmniAsrCtcConfig(alloc: std.mem.Allocator, table: st.TensorTable) LoadError!cfgmod.ModelConfig {
+    const prefix: []const u8 = if (table.get("model.final_proj.weight") != null) "model." else if (table.get("final_proj.weight") != null) "" else return error.MissingTensor;
+    const Helper = struct {
+        alloc: std.mem.Allocator,
+        table: st.TensorTable,
+        prefix: []const u8,
+        fn view(self: @This(), suffix: []const u8) ?dt.TensorView {
+            const nm = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ self.prefix, suffix }) catch return null;
+            return self.table.get(nm);
+        }
+    };
+    const ld = Helper{ .alloc = alloc, .table = table, .prefix = prefix };
+    const head = ld.view("final_proj.weight") orelse return error.MissingTensor;
+    if (head.ndim != 2) return error.DimensionMismatch;
+    var oc = cfgmod.OmniAsrCtcCfg{
+        .vocab_size = @intCast(head.dim(0)),
+        .hidden_size = @intCast(head.dim(1)),
+        .blank_id = 0,
+    };
+    const d = head.dim(1);
+    if (d == 0 or d % 64 != 0) return error.DimensionMismatch;
+    oc.encoder_heads = @intCast(d / 64);
+    var nconv: usize = 0;
+    var expect_in: usize = 1;
+    while (nconv < 8) : (nconv += 1) {
+        const nm = std.fmt.allocPrint(alloc, "encoder_frontend.feature_extractor.layers.{d}.conv.weight", .{nconv}) catch return error.OutOfMemory;
+        const cv = ld.view(nm) orelse break;
+        if (cv.ndim != 3 or cv.dim(1) != expect_in) return error.DimensionMismatch;
+        oc.conv_dim[nconv] = @intCast(cv.dim(0));
+        oc.conv_kernel[nconv] = @intCast(cv.dim(2));
+        if (ld.view(std.fmt.allocPrint(alloc, "encoder_frontend.feature_extractor.layers.{d}.conv.bias", .{nconv}) catch return error.OutOfMemory) == null) oc.conv_bias = false;
+        expect_in = cv.dim(0);
+    }
+    if (nconv == 0) return error.MissingTensor;
+    // The Omnilingual CTC frontend family uses the fixed wav2vec2-style
+    // stride layout: first layer 5, all remaining layers 2.
+    oc.conv_layers = @intCast(nconv);
+    for (0..nconv) |i| oc.conv_stride[i] = if (i == 0) 5 else 2;
+    var nenc: usize = 0;
+    while (nenc < 128) : (nenc += 1) {
+        const nm = std.fmt.allocPrint(alloc, "encoder.layers.{d}.self_attn.q_proj.weight", .{nenc}) catch return error.OutOfMemory;
+        if (ld.view(nm) == null) break;
+    }
+    if (nenc == 0) return error.MissingTensor;
+    oc.encoder_layers = @intCast(nenc);
+    const fc1n = std.fmt.allocPrint(alloc, "encoder.layers.0.ffn.inner_proj.weight", .{}) catch return error.OutOfMemory;
+    const fc1 = ld.view(fc1n) orelse return error.MissingTensor;
+    if (fc1.ndim != 2 or fc1.dim(1) != d) return error.DimensionMismatch;
+    oc.intermediate = @intCast(fc1.dim(0));
+    if (ld.view("encoder_frontend.pos_encoder.conv.weight_v")) |pv| {
+        if (pv.ndim != 3 or pv.dim(0) != d or pv.dim(1) == 0 or d % pv.dim(1) != 0) return error.DimensionMismatch;
+        oc.pos_kernel = @intCast(pv.dim(2));
+        oc.pos_groups = @intCast(d / pv.dim(1));
+    } else if (ld.view("encoder_frontend.pos_encoder.conv.weight")) |pv| {
+        if (pv.ndim != 3 or pv.dim(0) != d or pv.dim(1) == 0 or d % pv.dim(1) != 0) return error.DimensionMismatch;
+        oc.pos_kernel = @intCast(pv.dim(2));
+        oc.pos_groups = @intCast(d / pv.dim(1));
+    } else return error.MissingTensor;
+    var cfg = cfgmod.ModelConfig{ .family = .omniasr_ctc, .frontend = .{} };
+    cfg.omniasr = oc;
+    cfg.frontend.n_mels = 1;
+    cfg.frontend.sample_rate = 16000;
+    return cfg;
+}
+
 pub fn inferZipformerConfig(alloc: std.mem.Allocator, table: st.TensorTable) LoadError!cfgmod.ModelConfig {
     const prefix: []const u8 = blk: {
         if (table.get("model.encoder_embed.conv.0.weight") != null) break :blk "model.";
@@ -326,7 +394,7 @@ pub fn inferZipformerConfig(alloc: std.mem.Allocator, table: st.TensorTable) Loa
 }
 
 fn loadSentencePieceForDir(io: std.Io, alloc: std.mem.Allocator, dir: []const u8) LoadError!?tokenizer_mod.Tokenizer {
-    const candidates = [_][]const u8{ "chn_jpn_yue_eng_ko_spectok.bpe.model", "sensevoice.bpe.model", "tokens.bpe.model" };
+    const candidates = [_][]const u8{ "chn_jpn_yue_eng_ko_spectok.bpe.model", "sensevoice.bpe.model", "tokens.bpe.model", "omniASR_tokenizer_written_v2.model", "omniASR_tokenizer.model" };
     for (candidates) |name| {
         const p = try pathJoin(alloc, dir, name);
         if (tryReadFile(io, alloc, p)) |bytes| {
@@ -468,7 +536,7 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
         // Preset inference for icefall Zipformer `.pt` directories
         // shipped without config.json (see inferZipformerConfig).
         try loadDirWeights(io, alloc, path, &table, &mapped);
-        const pcfg = inferZipformerConfig(alloc, table) catch return error.InvalidHeader;
+        const pcfg = inferOmniAsrCtcConfig(alloc, table) catch inferZipformerConfig(alloc, table) catch return error.InvalidHeader;
         const ptok = try loadTokenizerForDir(io, alloc, path);
         var peng = Engine{
             .io = io,
@@ -953,6 +1021,44 @@ fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed:
         applyGgufGenMetas(alloc, parsed, &cfg);
         return cfg;
     }
+    if (std.mem.eql(u8, arch, "omniasr_ctc")) {
+        var cfg = cfgmod.ModelConfig{ .family = .omniasr_ctc, .frontend = .{} };
+        var oc = cfgmod.OmniAsrCtcCfg{};
+        const ui = struct {
+            fn f(p: *gguf.Parsed, k: []const u8) u32 {
+                const v = ggufInt(p, k) orelse return 0;
+                return if (v < 0) 0 else @intCast(v);
+            }
+        }.f;
+        oc.hidden_size = ui(parsed, "zstt.hidden_size");
+        oc.encoder_layers = ui(parsed, "zstt.encoder_layers");
+        oc.encoder_heads = ui(parsed, "zstt.encoder_heads");
+        oc.intermediate = ui(parsed, "zstt.intermediate");
+        oc.conv_layers = ui(parsed, "zstt.conv_layers");
+        oc.pos_kernel = ui(parsed, "zstt.pos_kernel");
+        oc.pos_groups = ui(parsed, "zstt.pos_groups");
+        oc.vocab_size = ui(parsed, "zstt.vocab_size");
+        oc.blank_id = ui(parsed, "zstt.blank_id");
+        oc.layer_norm_eps = ggufFloat(parsed, "zstt.layer_norm_eps") orelse 1e-5;
+        const fill = struct {
+            fn f(a: std.mem.Allocator, pp: *gguf.Parsed, key: []const u8, dst: []u32) void {
+                if (ggufIdList(a, pp, key)) |list| {
+                    for (list, 0..) |v, i| if (i < dst.len) {
+                        dst[i] = v;
+                    };
+                }
+            }
+        }.f;
+        fill(alloc, parsed, "zstt.conv_dim", oc.conv_dim[0..]);
+        fill(alloc, parsed, "zstt.conv_kernel", oc.conv_kernel[0..]);
+        fill(alloc, parsed, "zstt.conv_stride", oc.conv_stride[0..]);
+        if (oc.hidden_size == 0 or oc.encoder_layers == 0 or oc.encoder_heads == 0 or oc.intermediate == 0 or oc.conv_layers == 0 or oc.vocab_size == 0) return error.UnsupportedFormat;
+        cfg.omniasr = oc;
+        cfg.frontend.n_mels = 1;
+        cfg.frontend.sample_rate = 16000;
+        applyGgufGenMetas(alloc, parsed, &cfg);
+        return cfg;
+    }
     return error.UnsupportedFormat;
 }
 
@@ -1123,6 +1229,7 @@ fn melParamsFor(self: *Engine) melmod.Params {
         .moonshine => {},
         .zipformer => {},
         .xasr_onnx => {},
+        .omniasr_ctc => {},
         .unknown => {},
     }
     return p;
@@ -1203,6 +1310,7 @@ fn transcribeInternal(self: *Engine, samples_in: []const f32, sample_rate: u32, 
         if (self.config.family == .nemotron_asr and samples.len > 240 * 16000) break :blk 240 * 16000;
         if (self.config.family == .moonshine and samples.len > 30 * 16000) break :blk 30 * 16000;
         if (self.config.family == .zipformer and samples.len > 30 * 16000) break :blk 30 * 16000;
+        if (self.config.family == .omniasr_ctc and samples.len > 40 * 16000) break :blk 40 * 16000;
         break :blk null;
     };
     if (seg_len) |sl| {
@@ -1344,6 +1452,12 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
         const text = try decodeSkippingSpecials(alloc, &tok, ids);
         return try trimText(result_alloc, text);
     }
+    if (self.config.family == .omniasr_ctc) {
+        const m = &(self.omniasr_model orelse return error.UnsupportedFormat);
+        const ids = try omniasr.transcribe(m, alloc, samples, params.threads);
+        const text = try decodeSkippingSpecials(alloc, &tok, ids);
+        return try trimText(result_alloc, text);
+    }
     const p = melParamsFor(self);
     const mel = try melmod.computeLogMel(alloc, samples, p);
     var ids: []const u32 = &.{};
@@ -1401,6 +1515,7 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
         .moonshine => return error.UnsupportedFormat,
         .zipformer => return error.UnsupportedFormat,
         .xasr_onnx => return error.UnsupportedFormat,
+        .omniasr_ctc => return error.UnsupportedFormat,
         .unknown => return error.UnsupportedFormat,
     }
 }
@@ -1573,10 +1688,16 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
                 try out.writeAll("error: config.json not found\n");
                 return;
             };
-            const pcfg = inferZipformerConfig(alloc, table0) catch {
+            const pcfg = inferOmniAsrCtcConfig(alloc, table0) catch inferZipformerConfig(alloc, table0) catch {
                 try out.writeAll("error: config.json not found\n");
                 return;
             };
+            if (pcfg.family == .omniasr_ctc) {
+                try out.print("family: omniasr_ctc (preset inferred)\n", .{});
+                try out.print("d={d} layers={d} heads={d} vocab={d} conv_layers={d}\n", .{ pcfg.omniasr.hidden_size, pcfg.omniasr.encoder_layers, pcfg.omniasr.encoder_heads, pcfg.omniasr.vocab_size, pcfg.omniasr.conv_layers });
+                try out.print("kernels: {s}\n", .{dispatch.selectedName()});
+                return;
+            }
             try out.print("family: zipformer (preset inferred)\n", .{});
             try out.print("stacks={d} dims=", .{pcfg.zipformer.num_stacks});
             for (0..pcfg.zipformer.num_stacks) |i| {
@@ -1628,6 +1749,13 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
             cfg.zipformer.vocab_size,
             cfg.zipformer.chunk_frames,
             cfg.zipformer.left_context_frames,
+        }),
+        .omniasr_ctc => try out.print("omniasr_ctc d={d} layers={d} heads={d} vocab={d} conv_layers={d}\n", .{
+            cfg.omniasr.hidden_size,
+            cfg.omniasr.encoder_layers,
+            cfg.omniasr.encoder_heads,
+            cfg.omniasr.vocab_size,
+            cfg.omniasr.conv_layers,
         }),
         .xasr_onnx => try out.print("onnx {s} chunk={d} left={d} vocab={d} context={d}\n", .{
             if (cfg.xasr_onnx.is_ctc) "ctc" else "transducer",
@@ -1686,7 +1814,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
                 tmapped.deinit(aalloc);
             }
             try loadDirWeights(io, aalloc, in_dir, &ttable, &tmapped);
-            preset_cfg = inferZipformerConfig(aalloc, ttable) catch return error.InvalidHeader;
+            preset_cfg = inferOmniAsrCtcConfig(aalloc, ttable) catch inferZipformerConfig(aalloc, ttable) catch return error.InvalidHeader;
         }
     }
     var cfg = if (preset_cfg) |pc|
@@ -2070,6 +2198,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         .fun_asr_nano => "funasr_nano",
         .moonshine => "moonshine",
         .zipformer => "zipformer",
+        .omniasr_ctc => "omniasr_ctc",
         .xasr_onnx => return error.UnsupportedFormat,
         .unknown => return error.UnsupportedFormat,
     };
@@ -2225,6 +2354,22 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.decoder_dim", .v = z.decoder_dim });
         try metas.append(aalloc, .{ .k = "zstt.joiner_dim", .v = z.joiner_dim });
         try metas.append(aalloc, .{ .k = "zstt.context_size", .v = z.context_size });
+    }
+    if (cfg.family == .omniasr_ctc) {
+        const z = cfg.omniasr;
+        try metas.append(aalloc, .{ .k = "zstt.hidden_size", .v = z.hidden_size });
+        try metas.append(aalloc, .{ .k = "zstt.encoder_layers", .v = z.encoder_layers });
+        try metas.append(aalloc, .{ .k = "zstt.encoder_heads", .v = z.encoder_heads });
+        try metas.append(aalloc, .{ .k = "zstt.intermediate", .v = z.intermediate });
+        try metas.append(aalloc, .{ .k = "zstt.conv_layers", .v = z.conv_layers });
+        try appendIdListStr(aalloc, &str_metas, "zstt.conv_dim", z.conv_dim[0..z.conv_layers]);
+        try appendIdListStr(aalloc, &str_metas, "zstt.conv_kernel", z.conv_kernel[0..z.conv_layers]);
+        try appendIdListStr(aalloc, &str_metas, "zstt.conv_stride", z.conv_stride[0..z.conv_layers]);
+        try metas.append(aalloc, .{ .k = "zstt.pos_kernel", .v = z.pos_kernel });
+        try metas.append(aalloc, .{ .k = "zstt.pos_groups", .v = z.pos_groups });
+        try metas.append(aalloc, .{ .k = "zstt.vocab_size", .v = z.vocab_size });
+        try metas.append(aalloc, .{ .k = "zstt.blank_id", .v = z.blank_id });
+        try appendFloatStr(aalloc, &str_metas, "zstt.layer_norm_eps", z.layer_norm_eps);
     }
     try metas.append(aalloc, .{ .k = "zstt.no_repeat_ngram", .v = cfg.no_repeat_ngram });
     try metas.append(aalloc, .{ .k = "zstt.max_new_tokens", .v = cfg.max_new_tokens });

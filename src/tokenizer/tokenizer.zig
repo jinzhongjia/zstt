@@ -569,13 +569,24 @@ pub fn loadTokenizerJson(alloc: std.mem.Allocator, src: []const u8) LoadError!To
 
     const model = root.get("model") orelse return error.InvalidHeader;
     const vocab_obj = model.get("vocab") orelse return error.InvalidHeader;
-    if (vocab_obj.* != .object) return error.InvalidHeader;
-    for (vocab_obj.object) |f| {
-        const idv = f.value.asInt() orelse return error.InvalidHeader;
-        if (idv < 0) return error.InvalidHeader;
-        const name = try decStr(alloc, f.key);
-        tok.vocab.put(name, @intCast(idv)) catch return error.OutOfMemory;
-    }
+    if (vocab_obj.* == .object) {
+        for (vocab_obj.object) |f| {
+            const idv = f.value.asInt() orelse return error.InvalidHeader;
+            if (idv < 0) return error.InvalidHeader;
+            const name = try decStr(alloc, f.key);
+            tok.vocab.put(name, @intCast(idv)) catch return error.OutOfMemory;
+        }
+    } else if (vocab_obj.* == .array) {
+        // Tokenizers' Unigram serialization stores `[piece, score]` rows in
+        // token-id order (OmniASR CTC). CTC inference is decode-only, so the
+        // scores are intentionally not needed here.
+        for (vocab_obj.array, 0..) |row, id| {
+            if (row != .array or row.array.len == 0) return error.InvalidHeader;
+            const raw = row.array[0].asString() orelse return error.InvalidHeader;
+            const name = try decStr(alloc, raw);
+            tok.vocab.put(name, @intCast(id)) catch return error.OutOfMemory;
+        }
+    } else return error.InvalidHeader;
     if (model.get("merges")) |merges| {
         if (merges.* == .array) {
             for (merges.array, 0..) |m, idx| {
