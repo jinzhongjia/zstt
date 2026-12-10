@@ -66,8 +66,9 @@ matrices are read in their source dtype by the kernels.
   Whisper: 80/128 mel, reflect-start padding, pad/trim to 3000 frames
   (default, matches HF) or actual frames only (`--trim-padding`; faster but
   the decoder often repeats itself once the encoder output ends early).
-  Audio longer than 30 s is split at low-energy points into <= 30 s chunks
-  in both modes and decoded in parallel.
+  Audio longer than 30 s is decoded in independent non-overlapping 30 s
+  windows. This bounded fallback is not HF's timestamp-aware long-form
+  algorithm and may split a word at a window boundary.
   Qwen3-ASR: 128 mel, reflect padding, drop last frame, no 3000 pad.
   Cohere: Kaldi-style — 0.97 preemphasis, symmetric Hann(400) in 512 FFT,
   `ln(mel+2^-24)`, per-bin mean/variance normalization over time.
@@ -104,7 +105,17 @@ builds are CPU-only, since Zig's built-in ELF loader cannot resolve
 
 - **Whisper**: conv frontend, learned pos embedding (sinusoidal fallback),
   pre-LN encoder, KV-cached decoder with precomputed cross-KV, greedy with
-  suppress-token and repetition handling, auto language detection.
+  suppress-token and repetition handling. Layer counts, widths, head counts,
+  vocabulary size, FFN widths, positional-table sizes and 80/128-mel inputs
+  come from config rather than tiny-model constants. `generation_config.json`
+  supplies EOS/suppress/begin-suppress lists plus decoder-start, language,
+  task, no-timestamp and timestamp-mode IDs. Mainstream multilingual
+  checkpoints use language detection when `auto`; monolingual packs that bake
+  `language`/`task` into generation config use those IDs directly. Both
+  `tokenizer.json` and Whisper's `vocab.json`/`merges.txt`/
+  `tokenizer_config.json`/`added_tokens.json` layout are supported; BuzzASR's
+  duplicate low-ID placeholder/high-ID active special tokens resolve to the
+  high IDs, and timestamp added tokens remain decodable non-special tokens.
 - **Cohere v2**: Conv2D subsampling (SiLU, channel-major flatten), FastConformer
   encoder (Macaron FFN x0.5, QK-norm + NeoX RoPE, GLU depthwise conv with
   folded BatchNorm), GQA decoder with encoder bridge, `verbatim` prompt.
@@ -202,7 +213,7 @@ ownership to the caller (`zstt_free_text`).
   directory and its oracle wav files.
 - `tools/parity_*.py`: stdlib-only checks (mel, loader, toy whisper, config).
 - Real-weight parity verified against transformers references for
-  whisper-tiny, cohere-transcribe-2.0-nano, Qwen3-ASR-0.6B,
+  whisper-tiny, whisper-large-v3-turbo, BuzzASR-finnish (large-v3 architecture), cohere-transcribe-2.0-nano, Qwen3-ASR-0.6B,
   nemotron-3.5-asr-streaming-0.6b (encoder/enc640/joint logits and en/zh
   transcripts match `Nemotron3_5AsrForRNNT` to float precision), and
   SenseVoiceSmall (en/zh/ja/ko/yue transcripts reproduce the FunASR

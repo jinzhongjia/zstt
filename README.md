@@ -11,7 +11,7 @@
 
 ## Supported models
 
-- **Whisper** — validated with `whisper-tiny`; multilingual transcription with automatic language detection.
+- **Whisper** — validated with `whisper-tiny`, `whisper-large-v3-turbo`, and BuzzASR large-v3 language packs; multilingual transcription with automatic language detection or checkpoint-baked monolingual prompts.
 - **Cohere Transcribe 2.0** — validated with `cohere-transcribe-2.0-nano`.
 - **Qwen3-ASR** — validated with `Qwen3-ASR-0.6B`.
 - **Nemotron 3.5 ASR** — validated with `nemotron-3.5-asr-streaming-0.6b`; streaming FastConformer-RNNT architecture with language prompting.
@@ -28,6 +28,20 @@ Real-weight validation compares transcripts (and, where available, intermediate 
 - Native FunASR/FunAudioLLM directories for SenseVoiceSmall and Fun-ASR-Nano-2512 (`model.pt` + `config.yaml` + tokenizer files).
 - GGUF v2/v3 inference (F32/F16/BF16/Q8_0/Q4_0/Q4_K) and zstt GGUF export (Q8_0 by default, F32 with `--f32`). The llama.cpp SenseVoice and NeMo-Speech.cpp Nemotron GGUF layouts are also recognized.
 - Built-in ONNX-subset interpreter for supported Zipformer/X-ASR encoder/decoder/joiner and CTC graphs; no ONNX Runtime dependency.
+
+
+### Whisper large-v3-family checkpoints
+
+Whisper support is shape- and metadata-driven rather than limited to tiny: 80- and 128-mel inputs, 4-to-32 decoder-layer large-v3 variants, 53k+ vocabularies, separate FFN widths, `generation_config.json` suppression/EOS/task/timestamp metadata, and both mainstream `tokenizer.json` and `vocab.json`/`merges.txt` tokenizer layouts are supported. BuzzASR monolingual packs use the high-ID replacement tokenizer and the language/task prompt baked into their generation config; `SunflowerASR/khmer` is not publicly downloadable without authorization and is therefore not a validated baseline.
+
+Validated local smoke examples on Apple M5 Pro (`ReleaseFast`, 12 CPU threads, `--no-gpu`):
+
+| Checkpoint | Clip | Result | Wall / peak RSS |
+|---|---|---|---|
+| `openai/whisper-large-v3-turbo` | 10.02 s English | exact expected sentence-cased transcript | 88.39 s / 1.97 GiB |
+| `BuzzASR/finnish` | 6.9 s Finnish | matches the HF reference apart from one optional `ko` token in a low-confidence normalization output | 105.51 s / 4.00 GiB |
+
+These 1.5B-class fp16 checkpoints are memory- and compute-intensive on CPU. RSS includes the mapped weights; a full 30 s window also allocates roughly 76 MiB of decoder KV for turbo and roughly 609 MiB for a full 32-layer large-v3 decoder. Quantized GGUF export preserves the tokenizer and generation metadata and reduces weight bandwidth/memory pressure. Long audio is currently split into independent non-overlapping 30 s windows, not HF's timestamp-aware long-form decoding algorithm.
 
 ## Performance snapshot
 
