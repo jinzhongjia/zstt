@@ -3771,7 +3771,8 @@ test "onnx interpreter mod less scatter_nd and unary trig/sign" {
 fn testEnv(name: []const u8) ?[]const u8 {
     if (comptime @import("builtin").os.tag == .freestanding) return null;
     if (comptime !@import("builtin").link_libc) return null;
-    return std.process.getEnvVarOwned(std.heap.page_allocator, name) catch null;
+    const v = std.c.getenv(@ptrCast(name.ptr)) orelse return null;
+    return std.mem.span(v);
 }
 
 fn onnxDir() ?[]const u8 {
