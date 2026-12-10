@@ -1212,11 +1212,10 @@ test "funasr-nano inferDims from fake tiny table" {
 /// Real-weight fixture dirs for the optional end-to-end test below.
 /// Override with ZSTT_FUNASR_MODEL_DIR / ZSTT_FUNASR_AUDIO_DIR;
 /// fall back to the original macOS fixture locations. Missing files
-/// skip the test. Env access is test-only and libc-guarded.
-fn fixtureDir(_: std.mem.Allocator, env_name: []const u8, fallback: []const u8) []const u8 {
+/// skip the test. Env access is test-only.
+fn fixtureDir(alloc: std.mem.Allocator, env_name: []const u8, fallback: []const u8) []const u8 {
     if (comptime @import("builtin").os.tag == .freestanding) return fallback;
-    if (comptime !@import("builtin").link_libc) return fallback;
-    if (std.c.getenv(@ptrCast(env_name.ptr))) |v| return std.mem.span(v);
+    if (std.testing.environ.getAlloc(alloc, env_name) catch null) |v| return v;
     return fallback;
 }
 
