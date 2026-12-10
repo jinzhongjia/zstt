@@ -1209,30 +1209,6 @@ pub fn deinit(self: *Engine) void {
 }
 
 pub fn transcribe(self: *Engine, samples_in: []const f32, sample_rate: u32, lang: []const u8) LoadError![]const u8 {
-    // Whisper checkpoints accept a fixed 30-second mel window. Decode longer
-    // input in independent non-overlapping windows rather than indexing past
-    // the positional embedding table. This is intentionally conservative
-    // compared with HF's timestamp-driven long-form algorithm, but it keeps
-    // batch/offline transcription memory bounded and well-defined.
-    if (self.config.family == .whisper and sample_rate > 0) {
-        const chunk_samples: usize = @as(usize, sample_rate) * 30;
-        if (samples_in.len > chunk_samples) {
-            var out: std.ArrayList(u8) = .empty;
-            errdefer out.deinit(self.alloc);
-            var pos: usize = 0;
-            while (pos < samples_in.len) {
-                const end = @min(samples_in.len, pos + chunk_samples);
-                const piece_raw = try transcribeInternal(self, samples_in[pos..end], sample_rate, lang);
-                const piece = std.mem.trim(u8, piece_raw, " \t\r\n");
-                if (piece.len > 0) {
-                    if (out.items.len > 0) out.append(self.alloc, ' ') catch return error.OutOfMemory;
-                    out.appendSlice(self.alloc, piece) catch return error.OutOfMemory;
-                }
-                pos = end;
-            }
-            return out.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
-        }
-    }
     return transcribeInternal(self, samples_in, sample_rate, lang) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return e,

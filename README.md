@@ -41,7 +41,7 @@ Validated local smoke examples on Apple M5 Pro (`ReleaseFast`, 12 CPU threads, `
 | `openai/whisper-large-v3-turbo` | 10.02 s English | exact expected sentence-cased transcript | 88.39 s / 1.97 GiB |
 | `BuzzASR/finnish` | 6.9 s Finnish | matches the HF reference apart from one optional `ko` token in a low-confidence normalization output | 105.51 s / 4.00 GiB |
 
-These 1.5B-class fp16 checkpoints are memory- and compute-intensive on CPU. RSS includes the mapped weights; a full 30 s window also allocates roughly 76 MiB of decoder KV for turbo and roughly 609 MiB for a full 32-layer large-v3 decoder. Quantized GGUF export preserves the tokenizer and generation metadata and reduces weight bandwidth/memory pressure. Long audio is currently split into independent non-overlapping 30 s windows, not HF's timestamp-aware long-form decoding algorithm.
+These 1.5B-class fp16 checkpoints are memory- and compute-intensive on CPU. RSS includes the mapped weights; a full 30 s window also allocates roughly 76 MiB of decoder KV for turbo and roughly 609 MiB for a full 32-layer large-v3 decoder. Quantized GGUF export preserves the tokenizer and generation metadata and reduces weight bandwidth/memory pressure. Long audio is split at low-energy points into <= 30 s chunks and decoded in parallel; it is not HF's timestamp-aware long-form decoding algorithm.
 
 ## Performance snapshot
 

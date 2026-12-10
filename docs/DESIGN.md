@@ -66,9 +66,9 @@ matrices are read in their source dtype by the kernels.
   Whisper: 80/128 mel, reflect-start padding, pad/trim to 3000 frames
   (default, matches HF) or actual frames only (`--trim-padding`; faster but
   the decoder often repeats itself once the encoder output ends early).
-  Audio longer than 30 s is decoded in independent non-overlapping 30 s
-  windows. This bounded fallback is not HF's timestamp-aware long-form
-  algorithm and may split a word at a window boundary.
+  Audio longer than 30 s is split at low-energy points into <= 30 s chunks
+  in both modes and decoded in parallel. This is not HF's timestamp-aware
+  long-form algorithm, but it avoids fixed-position boundary cuts.
   Qwen3-ASR: 128 mel, reflect padding, drop last frame, no 3000 pad.
   Cohere: Kaldi-style — 0.97 preemphasis, symmetric Hann(400) in 512 FFT,
   `ln(mel+2^-24)`, per-bin mean/variance normalization over time.
