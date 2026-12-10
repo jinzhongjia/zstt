@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 typedef struct zstt_engine zstt_engine;
+typedef struct zstt_stream zstt_stream;
 
 #define ZSTT_OK 0
 #define ZSTT_ERR_INVALID_ARGUMENT 1
@@ -40,6 +41,18 @@ int32_t zstt_transcribe_pcm(zstt_engine* engine,
                             uint32_t sample_rate,
                             char** out_text);
 void zstt_free_text(char* text);
+
+/* Incremental Moonshine Streaming API. The stream accepts only 16 kHz mono
+ * float PCM. Feed is incremental; partial/finalize decode the currently
+ * committed encoder memory. Destroy the stream before its parent engine.
+ * On success, output text ownership transfers to the caller. */
+int32_t zstt_stream_create(zstt_engine* engine, zstt_stream** out_stream);
+void zstt_stream_destroy(zstt_stream* stream);
+int32_t zstt_stream_feed_pcm(zstt_stream* stream,
+                             const float* samples, size_t sample_count,
+                             uint32_t sample_rate);
+int32_t zstt_stream_partial(zstt_stream* stream, char** out_text);
+int32_t zstt_stream_finalize(zstt_stream* stream, char** out_text);
 
 int32_t zstt_engine_create_from_memory(
     const uint8_t* config_json, size_t config_len,

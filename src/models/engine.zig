@@ -16,6 +16,7 @@ const nemotron = @import("nemotron_asr.zig");
 const sensevoice = @import("sensevoice.zig");
 const funasr_nano = @import("funasr_nano.zig");
 const moonshine = @import("moonshine.zig");
+const moonshine_streaming = @import("moonshine_streaming.zig");
 const zipformer = @import("zipformer.zig");
 const xasr_onnx = @import("xasr_onnx.zig");
 const torchzip = @import("../loader/torchzip.zig");
@@ -57,6 +58,7 @@ pub const Engine = struct {
     sensevoice_model: ?sensevoice.SenseVoiceModel = null,
     fun_model: ?funasr_nano.FunAsrNanoModel = null,
     moonshine_model: ?moonshine.MoonshineModel = null,
+    moonshine_streaming_model: ?moonshine_streaming.MoonshineStreamingModel = null,
     zipformer_model: ?zipformer.ZipformerModel = null,
     xasr_onnx_model: ?xasr_onnx.XasrOnnx = null,
     options: Options = .{},
@@ -113,6 +115,7 @@ fn loadModelStructs(eng: *Engine) LoadError!void {
         },
         .fun_asr_nano => eng.fun_model = try funasr_nano.load(eng.alloc, eng.table),
         .moonshine => eng.moonshine_model = try moonshine.load(eng.alloc, eng.table, eng.config.moonshine),
+        .moonshine_streaming => eng.moonshine_streaming_model = try moonshine_streaming.load(eng.alloc, eng.table, eng.config.moonshine_streaming),
         .zipformer => eng.zipformer_model = try zipformer.load(eng.alloc, eng.table, eng.config.zipformer),
         .xasr_onnx => return error.UnsupportedFormat,
         .unknown => return error.UnsupportedFormat,
@@ -1121,6 +1124,7 @@ fn melParamsFor(self: *Engine) melmod.Params {
             p.pad_mode = .zero;
         },
         .moonshine => {},
+        .moonshine_streaming => {},
         .zipformer => {},
         .xasr_onnx => {},
         .unknown => {},
@@ -1202,6 +1206,7 @@ fn transcribeInternal(self: *Engine, samples_in: []const f32, sample_rate: u32, 
         if (self.config.family == .fun_asr_nano and samples.len > 30 * 16000) break :blk 30 * 16000;
         if (self.config.family == .nemotron_asr and samples.len > 240 * 16000) break :blk 240 * 16000;
         if (self.config.family == .moonshine and samples.len > 30 * 16000) break :blk 30 * 16000;
+        if (self.config.family == .moonshine_streaming and samples.len > 30 * 16000) break :blk 30 * 16000;
         if (self.config.family == .zipformer and samples.len > 30 * 16000) break :blk 30 * 16000;
         break :blk null;
     };
@@ -1332,6 +1337,12 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
         const text = try decodeSkippingSpecials(alloc, &tok, ids);
         return try trimText(result_alloc, text);
     }
+    if (self.config.family == .moonshine_streaming) {
+        const m = &(self.moonshine_streaming_model orelse return error.UnsupportedFormat);
+        const ids = try moonshine_streaming.transcribe(m, alloc, samples, params);
+        const text = try decodeSkippingSpecials(alloc, &tok, ids);
+        return try trimText(result_alloc, text);
+    }
     if (self.config.family == .zipformer) {
         const m = &(self.zipformer_model orelse return error.UnsupportedFormat);
         const ids = try zipformer.transcribe(m, alloc, samples, params);
@@ -1399,6 +1410,7 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
             return try trimText(result_alloc, text);
         },
         .moonshine => return error.UnsupportedFormat,
+        .moonshine_streaming => return error.UnsupportedFormat,
         .zipformer => return error.UnsupportedFormat,
         .xasr_onnx => return error.UnsupportedFormat,
         .unknown => return error.UnsupportedFormat,
@@ -1615,6 +1627,9 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
         }),
         .moonshine => try out.print("d_model={d} enc_layers={d} dec_layers={d} heads={d}/{d} ff={d} vocab={d}\n", .{
             cfg.moonshine.d_model, cfg.moonshine.encoder_layers, cfg.moonshine.decoder_layers, cfg.moonshine.encoder_heads, cfg.moonshine.decoder_heads, cfg.moonshine.intermediate, cfg.moonshine.vocab_size,
+        }),
+        .moonshine_streaming => try out.print("enc_d={d} dec_d={d} enc_layers={d} dec_layers={d} heads={d}/{d} head_dim={d}/{d} ff={d}/{d} vocab={d}\n", .{
+            cfg.moonshine_streaming.enc_d_model, cfg.moonshine_streaming.dec_d_model, cfg.moonshine_streaming.encoder_layers, cfg.moonshine_streaming.decoder_layers, cfg.moonshine_streaming.encoder_heads, cfg.moonshine_streaming.decoder_heads, cfg.moonshine_streaming.enc_head_dim, cfg.moonshine_streaming.dec_head_dim, cfg.moonshine_streaming.enc_intermediate, cfg.moonshine_streaming.dec_intermediate, cfg.moonshine_streaming.vocab_size,
         }),
         .zipformer => try out.print("stacks={d} dims={d},{d},{d},{d},{d},{d} heads={d} vocab={d} chunk={d} left={d}\n", .{
             cfg.zipformer.num_stacks,
@@ -2069,6 +2084,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         .sensevoice => "sensevoice",
         .fun_asr_nano => "funasr_nano",
         .moonshine => "moonshine",
+        .moonshine_streaming => "moonshine_streaming",
         .zipformer => "zipformer",
         .xasr_onnx => return error.UnsupportedFormat,
         .unknown => return error.UnsupportedFormat,
@@ -2414,6 +2430,97 @@ pub fn cTranscribePcm(eng: ?*CEngine, samples: [*]const f32, sample_count: usize
     e.last_text = sbuf[0 .. text.len + 1];
     out_text.* = sbuf.ptr;
     return 0;
+}
+
+pub const CStream = struct {
+    eng: *Engine,
+    arena_ptr: *std.heap.ArenaAllocator,
+    session: *moonshine_streaming.StreamSession,
+    ids: []u32,
+};
+
+pub fn cStreamCreate(eng: ?*CEngine, out_stream: *?*CStream) i32 {
+    const e = eng orelse return 1;
+    if (e.config.family != .moonshine_streaming) return 3;
+    const model = &(e.moonshine_streaming_model orelse return 3);
+    var arena_ptr = std.heap.page_allocator.create(std.heap.ArenaAllocator) catch return 6;
+    arena_ptr.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    const alloc = arena_ptr.allocator();
+    var max_new: u32 = e.config.max_new_tokens;
+    if (e.options.max_new_tokens > 0) max_new = @intCast(e.options.max_new_tokens);
+    const sess = moonshine_streaming.streamCreate(model, alloc, max_new, e.options.threads) catch |er| {
+        arena_ptr.deinit();
+        std.heap.page_allocator.destroy(arena_ptr);
+        return errCode(er);
+    };
+    const cs = std.heap.page_allocator.create(CStream) catch {
+        arena_ptr.deinit();
+        std.heap.page_allocator.destroy(arena_ptr);
+        return 6;
+    };
+    cs.* = .{
+        .eng = e,
+        .arena_ptr = arena_ptr,
+        .session = sess,
+        .ids = alloc.alloc(u32, max_new) catch {
+            arena_ptr.deinit();
+            std.heap.page_allocator.destroy(arena_ptr);
+            std.heap.page_allocator.destroy(cs);
+            return 6;
+        },
+    };
+    out_stream.* = cs;
+    return 0;
+}
+
+pub fn cStreamDestroy(stream: ?*CStream) void {
+    const cs = stream orelse return;
+    cs.arena_ptr.deinit();
+    std.heap.page_allocator.destroy(cs.arena_ptr);
+    std.heap.page_allocator.destroy(cs);
+}
+
+pub fn cStreamFeed(stream: ?*CStream, samples: [*]const f32, sample_count: usize, sample_rate: u32) i32 {
+    const cs = stream orelse return 1;
+    if (sample_rate != 16000) return 3;
+    moonshine_streaming.streamFeed(cs.session, samples[0..sample_count]) catch |e| return errCode(e);
+    return 0;
+}
+
+fn cStreamDecodeText(cs: *CStream, final: bool, out_text: *?[*:0]u8) i32 {
+    if (final) moonshine_streaming.streamFinalizeEncoder(cs.session) catch |e| return errCode(e);
+    const e = cs.eng;
+    const params = common.DecodeParams{
+        .max_new_tokens = @intCast(cs.ids.len),
+        .eos_ids = e.config.eos_ids,
+        .suppress_ids = e.config.suppress_ids,
+        .begin_suppress_ids = e.config.begin_suppress_ids,
+        .no_repeat_ngram = e.config.no_repeat_ngram,
+        .repetition_penalty = e.options.repetition_penalty,
+        .threads = 1,
+        .debug_dump = false,
+        .io = null,
+    };
+    const n = moonshine_streaming.streamDecode(cs.session, cs.ids, params) catch |er| return errCode(er);
+    var decode_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer decode_arena.deinit();
+    const alloc = decode_arena.allocator();
+    const raw = decodeSkippingSpecials(alloc, &e.tokenizer, cs.ids[0..n]) catch |er| return errCode(er);
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const sbuf = std.heap.page_allocator.allocSentinel(u8, trimmed.len, 0) catch return 6;
+    @memcpy(sbuf[0..trimmed.len], trimmed);
+    out_text.* = sbuf.ptr;
+    return 0;
+}
+
+pub fn cStreamPartial(stream: ?*CStream, out_text: *?[*:0]u8) i32 {
+    const cs = stream orelse return 1;
+    return cStreamDecodeText(cs, false, out_text);
+}
+
+pub fn cStreamFinalize(stream: ?*CStream, out_text: *?[*:0]u8) i32 {
+    const cs = stream orelse return 1;
+    return cStreamDecodeText(cs, true, out_text);
 }
 
 pub fn cFreeText(text: ?[*:0]u8) void {
