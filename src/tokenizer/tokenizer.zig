@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const json = @import("../loader/json.zig");
 const dt = @import("../loader/dtype.zig");
 
@@ -967,4 +968,159 @@ test "greedy tokenization for hotwords" {
     try std.testing.expectEqual(@as(usize, 2), ids.len);
     try std.testing.expectEqual(@as(u32, 2), ids[0]); // ▁天气 wins (longest)
     try std.testing.expectEqual(@as(u32, 3), ids[1]); // 很
+}
+
+test "concurrent encode/decode/encodeGreedy via per-thread rebound copies over plain arenas" {
+    // Port of the per-segment-view stress test onto the engine's actual
+    // mechanism (engine.zig transcribeSegment): struct-copy the shared
+    // tokenizer and rebind `alloc` to the caller's own arena
+    // (`var tok = self.tokenizer; tok.alloc = alloc;`), then tokenize
+    // through the copy. The vocab/merge/special tables are immutable
+    // after load, so sharing them read-only across copies is safe;
+    // encode/encodeGreedy/decode (incl. encodeChunk/pairKey and the
+    // sentencepiece/byte-BPE decode helpers) allocate all scratch and
+    // results through `self.alloc`, which the rebind makes private to
+    // the calling thread.
+    //
+    // Contract this test does NOT change: concurrent use of the shared,
+    // unrebound tokenizer itself remains unsafe. Its `alloc` is the
+    // load-time arena (in the CLI a plain, non-thread-safe arena), so
+    // calling encode/encodeGreedy/decode concurrently on it races that
+    // allocator. Only read-only lookups (vocabSize, findSpecial,
+    // findSpecialOpt, isSpecial) are safe on the shared tokenizer after
+    // load; `mergeAddedTokens` and `deinit` are load-time-only (the
+    // latter must never run on a rebound copy either).
+    if (comptime builtin.single_threaded or builtin.os.tag == .freestanding or builtin.os.tag == .wasi) {
+        return error.SkipZigTest;
+    }
+    var load_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer load_arena.deinit();
+    const load_alloc = load_arena.allocator();
+
+    var tok = try emptyTokenizer(load_alloc);
+    tok.byte_level = true;
+    for (0..256) |b| {
+        try tok.vocab.put(tok.byte_encoder[b], @intCast(b));
+    }
+    try tok.vocab.put("wo", 256);
+    try tok.vocab.put("wor", 257);
+    try tok.vocab.put("worl", 258);
+    try tok.vocab.put("world", 259);
+    try tok.vocab.put("Ġworld", 260);
+    try tok.vocab.put("hello", 261);
+    try tok.vocab.put("Ġhello", 262);
+    const merge_pairs = [_][2][]const u8{
+        .{ "w", "o" },       .{ "wo", "r" },    .{ "wor", "l" },
+        .{ "worl", "d" },    .{ "Ġ", "world" }, .{ "h", "e" },
+        .{ "he", "l" },      .{ "hel", "l" },   .{ "hell", "o" },
+        .{ "Ġ", "hello" },
+    };
+    for (merge_pairs, 0..) |pr, idx| {
+        const key = try tok.pairKey(pr[0], pr[1]);
+        try tok.merges.put(key, @intCast(idx));
+    }
+    try finishByIdTable(load_alloc, &tok, tok.vocab);
+
+    const texts = [_][]const u8{
+        "hello world",
+        "hello world hello world",
+        "aaaa bbbb 12345 hello",
+    };
+    // Expected results, computed single-threaded (on rebound copies too,
+    // so the shared tokenizer's own alloc is never exercised here).
+    var sp_tok = tok;
+    sp_tok.sentencepiece = true;
+    var bpe_tok = tok;
+    bpe_tok.byte_bpe = true;
+    const expected_ids = try load_alloc.alloc([]const u32, texts.len);
+    const expected_greedy = try load_alloc.alloc([]const u32, texts.len);
+    const expected_dec = try load_alloc.alloc([]const u8, texts.len);
+    const expected_sp = try load_alloc.alloc([]const u8, texts.len);
+    const expected_bpe = try load_alloc.alloc([]const u8, texts.len);
+    for (texts, 0..) |text, i| {
+        expected_ids[i] = try load_alloc.dupe(u32, try tok.encode(text));
+        expected_greedy[i] = try load_alloc.dupe(u32, try tok.encodeGreedy(text));
+        expected_dec[i] = try load_alloc.dupe(u8, text);
+        try std.testing.expectEqualStrings(text, try tok.decode(expected_ids[i]));
+        expected_sp[i] = try load_alloc.dupe(u8, try sp_tok.decode(expected_ids[i]));
+        expected_bpe[i] = try load_alloc.dupe(u8, try bpe_tok.decode(expected_ids[i]));
+    }
+
+    const Worker = struct {
+        tok: *Tokenizer,
+        texts: []const []const u8,
+        expected_ids: []const []const u32,
+        expected_greedy: []const []const u32,
+        expected_sp: []const []const u8,
+        expected_bpe: []const []const u8,
+        failures: usize = 0,
+
+        fn run(w: *@This()) void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            // Engine pattern, verbatim: copy the shared tokenizer and
+            // rebind its allocator to this thread's own plain arena.
+            var rebound = w.tok.*;
+            rebound.alloc = alloc;
+            var sp_rebound = rebound;
+            sp_rebound.sentencepiece = true;
+            var bpe_rebound = rebound;
+            bpe_rebound.byte_bpe = true;
+            var iter: usize = 0;
+            while (iter < 1000) : (iter += 1) {
+                const ti = iter % w.texts.len;
+                const text = w.texts[ti];
+                const ids = rebound.encode(text) catch {
+                    w.failures += 1;
+                    continue;
+                };
+                if (!std.mem.eql(u32, ids, w.expected_ids[ti])) w.failures += 1;
+                const dec = rebound.decode(ids) catch {
+                    w.failures += 1;
+                    continue;
+                };
+                if (!std.mem.eql(u8, dec, text)) w.failures += 1;
+                const greedy = rebound.encodeGreedy(text) catch {
+                    w.failures += 1;
+                    continue;
+                };
+                if (!std.mem.eql(u32, greedy, w.expected_greedy[ti])) w.failures += 1;
+                // Also stress the sentencepiece and byte-BPE decode
+                // helpers (decodeSentencePiece/decodeByteBpe), which
+                // allocate through the same rebound `alloc`.
+                const dec_sp = sp_rebound.decode(ids) catch {
+                    w.failures += 1;
+                    continue;
+                };
+                if (!std.mem.eql(u8, dec_sp, w.expected_sp[ti])) w.failures += 1;
+                const dec_bpe = bpe_rebound.decode(ids) catch {
+                    w.failures += 1;
+                    continue;
+                };
+                if (!std.mem.eql(u8, dec_bpe, w.expected_bpe[ti])) w.failures += 1;
+                // All `alloc` slices from this iteration are dead now;
+                // reclaim the segment so 1000 iterations stay small.
+                _ = arena.reset(.retain_capacity);
+            }
+        }
+    };
+
+    var workers: [4]Worker = undefined;
+    for (&workers) |*w| {
+        w.* = .{
+            .tok = &tok,
+            .texts = texts[0..],
+            .expected_ids = expected_ids,
+            .expected_greedy = expected_greedy,
+            .expected_sp = expected_sp,
+            .expected_bpe = expected_bpe,
+        };
+    }
+    var threads: [4]std.Thread = undefined;
+    for (&workers, &threads) |*w, *t| t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+    for (threads) |t| t.join();
+    var total_failures: usize = 0;
+    for (workers) |w| total_failures += w.failures;
+    try std.testing.expectEqual(@as(usize, 0), total_failures);
 }
