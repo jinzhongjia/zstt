@@ -69,8 +69,8 @@ memory is the lower `peak memory footprint` value.
 
 | Format | Artifact | Wall | RTF | Max RSS | Peak anonymous memory | Transcript |
 |---|---:|---:|---:|---:|---:|---|
-| Native BF16 safetensors | 4.4 GiB | 10.66 s | 1.06 | 4.30 GB | 269 MB | exact expected English transcript |
-| zstt Q8_0 GGUF | 2.3 GiB | 7.05 s | 0.70 | 2.40 GB | 216 MB | same exact English transcript |
+| Native BF16 safetensors | 4.4 GiB | 10.66 s | 1.06 | 4.30 GB | 269 MB | correct English transcript (`ten` for reference numeral `10`) |
+| zstt Q8_0 GGUF | 2.0 GiB | 7.05 s | 0.70 | 2.40 GB | 216 MB | exact expected English transcript |
 
 The Q8 artifact also produced the same Chinese transcript for automatic
 and forced Chinese language modes on the published Fun-ASR zh example:
@@ -141,7 +141,7 @@ tokenizer load measured at ~18 ms (not a bottleneck).
 - whisper-tiny: English transcript exact (auto and `--lang en`); encoder/decoder match independent NumPy references layer by layer. Frontend matches torchaudio slaney at 2.4e-05 max.
 - cohere-transcribe-2.0-nano: English and Chinese transcripts exact; generated ids match transformers reference.
 - Qwen3-ASR-0.6B: English and Chinese transcripts exact (auto and forced language).
-- Qwen3-ASR-1.7B: native BF16 and exported Q8 GGUF produce the exact same English transcript; Q8 produces the exact same Chinese transcript in auto and forced language modes. English CPU measurements are in the dedicated table above.
+- Qwen3-ASR-1.7B: native BF16 produces the correct English transcript (with `ten` rather than reference numeral `10` in the measured run); exported Q8 GGUF produces the exact expected English transcript and the exact same Chinese transcript in auto and forced language modes. English CPU measurements are in the dedicated table above.
 
 ## Model matrix: Moonshine / Zipformer / X-ASR (Apple M5 Pro, macOS, 4 threads)
 
