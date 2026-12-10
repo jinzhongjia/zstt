@@ -101,7 +101,60 @@ pub fn dotI8(a: []const i8, b: []const i8) i32 {
 }
 
 
+/// Branch-light f16->f32 for q8 scales: identical results to dt.f16ToF32
+/// (normal/subnormal/inf/nan all covered; the rare exp==0/31 cases delegate).
+fn f16ToF32Fast(h: u16) f32 {
+    const exp = (h >> 10) & 0x1f;
+    if (exp == 0 or exp == 31) return dt.f16ToF32(h);
+    const bits: u32 = (@as(u32, h & 0x8000) << 16) | (@as(u32, @intCast(@as(i32, exp) - 15 + 127)) << 23) | (@as(u32, h & 0x3ff) << 13);
+    return @bitCast(bits);
+}
+
+/// Vectorized dequantize of one q8_0 block (34 bytes -> 32 f32 values).
+/// Values are bit-identical to the scalar dt.dequantQ8_0: scale * float(i8).
+fn dequantQ8Vec(block: []const u8, out: []f32) void {
+    const scale: f32 = f16ToF32Fast(std.mem.readInt(u16, block[0..2], .little));
+    const sv: @Vector(16, f32) = @splat(scale);
+    inline for (0..2) |ch| {
+        const raw: @Vector(16, i8) = @bitCast(block[2 + ch * 16 ..][0..16].*);
+        const wi: @Vector(16, i32) = @intCast(@as(@Vector(16, i16), @intCast(raw)));
+        const wf: @Vector(16, f32) = @as(@Vector(16, f32), @floatFromInt(wi));
+        out[ch * 16 ..][0..16].* = wf * sv;
+    }
+}
+
+/// Fused dequant+FMA dot for one q8_0 weight row: each 32-wide block is
+/// converted in registers (no f32 scratch store/load) and folded straight
+/// into two vector accumulators.
+fn dotRowQ8Vec(w: dt.TensorView, row: usize, x: []const f32, k: usize) f32 {
+    const V = @Vector(16, f32);
+    var acc0: V = @splat(0);
+    var acc1: V = @splat(0);
+    const blocks_per_row = k / 32;
+    const row_bytes = blocks_per_row * 34;
+    const base = row * row_bytes;
+    for (0..blocks_per_row) |bidx| {
+        const blk = w.bytes[base + bidx * 34 ..][0..34];
+        const scale: f32 = f16ToF32Fast(std.mem.readInt(u16, blk[0..2], .little));
+        const sv: @Vector(16, f32) = @splat(scale);
+        const xb = bidx * 32;
+        inline for (0..2) |ch| {
+            const raw: @Vector(16, i8) = @bitCast(blk[2 + ch * 16 ..][0..16].*);
+            const wi: @Vector(16, i32) = @intCast(@as(@Vector(16, i16), @intCast(raw)));
+            const wf: @Vector(16, f32) = @as(@Vector(16, f32), @floatFromInt(wi)) * sv;
+            const xv: @Vector(16, f32) = x[xb + ch * 16 ..][0..16].*;
+            if (ch == 0) {
+                acc0 = @mulAdd(@Vector(16, f32), xv, wf, acc0);
+            } else {
+                acc1 = @mulAdd(@Vector(16, f32), xv, wf, acc1);
+            }
+        }
+    }
+    return @reduce(.Add, acc0 + acc1);
+}
+
 fn dotRowQuantImpl(comptime vec: bool, w: dt.TensorView, row: usize, x: []const f32, k: usize) f32 {
+    if (vec and w.dtype == .q8_0) return dotRowQ8Vec(w, row, x, k);
     var acc: f32 = 0;
     var buf: [256]f32 = undefined;
     const bi = w.dtype.blockInfo() orelse unreachable;
@@ -229,6 +282,11 @@ pub fn matVecScalar(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: [
 }
 
 pub fn matMulImpl(comptime vec: bool, a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32) void {
+    if (vec and w.dtype == .q8_0 and n > 0) {
+        const rows = @divTrunc(out.len, n);
+        matMulBlockQ8_0(a, k, n, w, bias, out, 0, rows, 0, n);
+        return;
+    }
     const rows = @divTrunc(out.len, n);
     for (0..n) |j| {
         const bj: f32 = if (bias) |b| b[j] else 0;
@@ -324,7 +382,7 @@ fn matMulBlockBf16Impl(a: []const f32, k: usize, n: usize, w: dt.TensorView, bia
 /// f32 register tile: RT rows x CT columns of VL-wide vectors accumulated
 /// with fused multiply-add. The (RT, CT, VL) triples in use are chosen so
 /// accumulators plus loaded operands fit in the 32 NEON registers.
-fn matMulTileF32(comptime RT: usize, comptime CT: usize, comptime VL: usize, a: []const f32, k: usize, n: usize, wf: []const align(1) f32, bias: ?[]const f32, out: []f32, r: usize, c: usize) void {
+fn matMulTileF32(comptime RT: usize, comptime CT: usize, comptime VL: usize, a: []const f32, k: usize, n: usize, wf: []const align(1) f32, bias: ?[]const f32, out: []f32, r: usize, c: usize, wcol: usize) void {
     const V = @Vector(VL, f32);
     var acc: [RT][CT]V = undefined;
     inline for (0..RT) |ri| {
@@ -335,7 +393,7 @@ fn matMulTileF32(comptime RT: usize, comptime CT: usize, comptime VL: usize, a: 
         var av: [RT]V = undefined;
         inline for (0..RT) |ri| av[ri] = a[(r + ri) * k + i ..][0..VL].*;
         var wv: [CT]V = undefined;
-        inline for (0..CT) |ci| wv[ci] = wf[(c + ci) * k + i ..][0..VL].*;
+        inline for (0..CT) |ci| wv[ci] = wf[(wcol + ci) * k + i ..][0..VL].*;
         inline for (0..RT) |ri| {
             inline for (0..CT) |ci| acc[ri][ci] = @mulAdd(V, av[ri], wv[ci], acc[ri][ci]);
         }
@@ -344,14 +402,14 @@ fn matMulTileF32(comptime RT: usize, comptime CT: usize, comptime VL: usize, a: 
         inline for (0..CT) |ci| {
             var t: f32 = @reduce(.Add, acc[ri][ci]);
             var it = i;
-            while (it < k) : (it += 1) t += a[(r + ri) * k + it] * wf[(c + ci) * k + it];
+            while (it < k) : (it += 1) t += a[(r + ri) * k + it] * wf[(wcol + ci) * k + it];
             const bj: f32 = if (bias) |b| b[c + ci] else 0;
             out[(r + ri) * n + c + ci] = t + bj;
         }
     }
 }
 
-fn matMulColDotF32(comptime RT: usize, a: []const f32, k: usize, n: usize, wf: []const align(1) f32, bias: ?[]const f32, out: []f32, r: usize, c: usize) void {
+fn matMulColDotF32(comptime RT: usize, a: []const f32, k: usize, n: usize, wf: []const align(1) f32, bias: ?[]const f32, out: []f32, r: usize, c: usize, wcol: usize) void {
     const V = @Vector(8, f32);
     const bj: f32 = if (bias) |b| b[c] else 0;
     inline for (0..RT) |ri| {
@@ -361,40 +419,153 @@ fn matMulColDotF32(comptime RT: usize, a: []const f32, k: usize, n: usize, wf: [
         while (i + 16 <= k) : (i += 16) {
             const av0: V = a[(r + ri) * k + i ..][0..8].*;
             const av1: V = a[(r + ri) * k + i + 8 ..][0..8].*;
-            const wv0: V = wf[c * k + i ..][0..8].*;
-            const wv1: V = wf[c * k + i + 8 ..][0..8].*;
+            const wv0: V = wf[wcol * k + i ..][0..8].*;
+            const wv1: V = wf[wcol * k + i + 8 ..][0..8].*;
             acc0 = @mulAdd(V, av0, wv0, acc0);
             acc1 = @mulAdd(V, av1, wv1, acc1);
         }
         var t: f32 = @reduce(.Add, acc0 + acc1);
-        while (i < k) : (i += 1) t += a[(r + ri) * k + i] * wf[c * k + i];
+        while (i < k) : (i += 1) t += a[(r + ri) * k + i] * wf[wcol * k + i];
         out[(r + ri) * n + c] = t + bj;
+    }
+}
+
+/// Tile cascade over f32 weights whose row `wcol0` holds absolute column
+/// `col_begin` (wcol0 == col_begin for a full f32 matrix; wcol0 == 0 for a
+/// dequantized q8 panel covering col_begin..col_end).
+fn matMulBlockF32Weights(a: []const f32, k: usize, n: usize, wf: []const align(1) f32, bias: ?[]const f32, out: []f32, row_begin: usize, row_end: usize, col_begin: usize, col_end: usize, wcol0: usize) void {
+    var r = row_begin;
+    // 5x4 tile measured fastest on M5; leftover rows fall back to 4x2/1-row.
+    while (r + 5 <= row_end) : (r += 5) {
+        var c = col_begin;
+        var wc = wcol0;
+        while (c + 4 <= col_end) : (c += 4) {
+            matMulTileF32(5, 4, 4, a, k, n, wf, bias, out, r, c, wc);
+            wc += 4;
+        }
+        while (c + 2 <= col_end) : (c += 2) {
+            matMulTileF32(5, 2, 4, a, k, n, wf, bias, out, r, c, wc);
+            wc += 2;
+        }
+        while (c < col_end) : (c += 1) {
+            matMulColDotF32(5, a, k, n, wf, bias, out, r, c, wc);
+            wc += 1;
+        }
+    }
+    while (r + 4 <= row_end) : (r += 4) {
+        var c = col_begin;
+        var wc = wcol0;
+        while (c + 2 <= col_end) : (c += 2) {
+            matMulTileF32(4, 2, 8, a, k, n, wf, bias, out, r, c, wc);
+            wc += 2;
+        }
+        while (c < col_end) : (c += 1) {
+            matMulColDotF32(4, a, k, n, wf, bias, out, r, c, wc);
+            wc += 1;
+        }
+    }
+    while (r < row_end) : (r += 1) {
+        var c = col_begin;
+        var wc = wcol0;
+        while (c < col_end) : (c += 1) {
+            matMulColDotF32(1, a, k, n, wf, bias, out, r, c, wc);
+            wc += 1;
+        }
     }
 }
 
 pub fn matMulBlockF32(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, row_begin: usize, row_end: usize, col_begin: usize, col_end: usize) void {
     const wf: []const align(1) f32 = @ptrCast(w.bytes[0 .. n * k * 4]);
-    var r = row_begin;
-    // 5x4 tile measured fastest on M5; leftover rows fall back to 4x2/1-row.
-    while (r + 5 <= row_end) : (r += 5) {
-        var c = col_begin;
-        while (c + 4 <= col_end) : (c += 4) matMulTileF32(5, 4, 4, a, k, n, wf, bias, out, r, c);
-        while (c + 2 <= col_end) : (c += 2) matMulTileF32(5, 2, 4, a, k, n, wf, bias, out, r, c);
-        while (c < col_end) : (c += 1) matMulColDotF32(5, a, k, n, wf, bias, out, r, c);
-    }
-    while (r + 4 <= row_end) : (r += 4) {
-        var c = col_begin;
-        while (c + 2 <= col_end) : (c += 2) matMulTileF32(4, 2, 8, a, k, n, wf, bias, out, r, c);
-        while (c < col_end) : (c += 1) matMulColDotF32(4, a, k, n, wf, bias, out, r, c);
-    }
-    while (r < row_end) : (r += 1) {
-        var c = col_begin;
-        while (c < col_end) : (c += 1) matMulColDotF32(1, a, k, n, wf, bias, out, r, c);
-    }
+    matMulBlockF32Weights(a, k, n, wf, bias, out, row_begin, row_end, col_begin, col_end, col_begin);
 }
 
 pub fn matMulBlockBf16(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, row_begin: usize, row_end: usize, col_begin: usize, col_end: usize) void {
     matMulBlockBf16Impl(a, k, n, w, bias, out, row_begin, row_end, col_begin, col_end);
+}
+
+/// Columns per dequantized q8 panel: keeps the f32 panel at most ~16K
+/// elements (64 KiB, L1/L2 resident) and at most the 4-wide tile width.
+pub fn q8PanelCols(k: usize) usize {
+    if (k == 0) return 4;
+    return @max(1, @min(4, 16384 / k));
+}
+
+const Q8PanelScratch = struct {
+    /// Per-thread reusable panel buffer (grows to the largest panel seen,
+    /// never shrinks during the thread's life). The panel kernel never
+    /// reenters itself on one thread, so reuse across calls is safe.
+    threadlocal var buf: []f32 = &.{};
+};
+
+fn q8PanelScratch(need: usize) ?[]f32 {
+    if (Q8PanelScratch.buf.len >= need) return Q8PanelScratch.buf[0..need];
+    if (need > (1 << 20)) return null;
+    const nb = std.heap.page_allocator.alloc(f32, need) catch return null;
+    if (Q8PanelScratch.buf.len > 0) std.heap.page_allocator.free(Q8PanelScratch.buf);
+    Q8PanelScratch.buf = nb;
+    return nb;
+}
+
+/// Fused-dot fallback over a (row, col) range: dequantizes in registers, so
+/// it never needs scratch. Used for single-row ranges and when the panel
+/// buffer cannot be allocated.
+fn matMulQ8FusedRange(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, row_begin: usize, row_end: usize, col_begin: usize, col_end: usize) void {
+    var c = col_begin;
+    while (c < col_end) : (c += 1) {
+        const bj: f32 = if (bias) |b| b[c] else 0;
+        var r = row_begin;
+        while (r < row_end) : (r += 1) {
+            out[r * n + c] = dotRowQ8Vec(w, c, a[r * k ..][0..k], k) + bj;
+        }
+    }
+}
+
+/// q8_0 GEMM over a row/col range. Each weight is dequantized exactly once
+/// into a thread-local f32 panel (panel_cols x K) and the existing f32 tile
+/// cascade runs over every activation row in the range against that panel.
+/// (The generic path dequantized the same weight row once per activation
+/// row.) A range with a single activation row skips the panel entirely and
+/// uses the fused dequant+FMA dot, where each weight is read only once.
+pub fn matMulBlockQ8_0(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, row_begin: usize, row_end: usize, col_begin: usize, col_end: usize) void {
+    if (row_end <= row_begin or col_end <= col_begin) return;
+    if (w.dtype != .q8_0) {
+        var c = col_begin;
+        while (c < col_end) : (c += 1) {
+            const bj: f32 = if (bias) |b| b[c] else 0;
+            var r = row_begin;
+            while (r < row_end) : (r += 1) {
+                out[r * n + c] = dotRowPlainImpl(true, w, c, a[r * k ..][0..k], k) + bj;
+            }
+        }
+        return;
+    }
+    if (row_end - row_begin == 1) {
+        matMulQ8FusedRange(a, k, n, w, bias, out, row_begin, row_end, col_begin, col_end);
+        return;
+    }
+    const blocks_per_row = k / 32;
+    const panel_cols_max = q8PanelCols(k);
+    var c = col_begin;
+    while (c < col_end) {
+        const cols_here = @min(panel_cols_max, col_end - c);
+        const need = cols_here * k;
+        const scratch = q8PanelScratch(need) orelse {
+            matMulQ8FusedRange(a, k, n, w, bias, out, row_begin, row_end, c, c + cols_here);
+            c += cols_here;
+            continue;
+        };
+        for (0..cols_here) |jc| {
+            const dst = scratch[jc * k ..][0..k];
+            const base = (c + jc) * blocks_per_row * 34;
+            for (0..blocks_per_row) |bidx| {
+                dequantQ8Vec(w.bytes[base + bidx * 34 ..][0..34], dst[bidx * 32 ..][0..32]);
+            }
+            if (blocks_per_row * 32 < k) @memset(dst[blocks_per_row * 32 ..], 0);
+        }
+        const wf: []const align(1) f32 = @ptrCast(scratch);
+        matMulBlockF32Weights(a, k, n, wf, bias, out, row_begin, row_end, c, c + cols_here, 0);
+        c += cols_here;
+    }
 }
 
 /// Packed-B GEMM: pkd layout is panels of (2 cols × 8 K) f32 values,
@@ -963,6 +1134,91 @@ test "blocked f32 matmul covers tile cascade" {
         matMulBlockF32(a, k, n, w, bias, got, 0, split, 0, n);
         matMulBlockF32(a, k, n, w, bias, got, split, rows, 0, n);
         for (expect, got) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-4);
+    }
+}
+
+test "q8 panel matmul matches scalar reference on subranges" {
+    const alloc = std.testing.allocator;
+    // Build raw q8_0 weight bytes directly (row-major 34-byte blocks).
+    const makeQ8 = struct {
+        fn f(n: usize, k: usize) ![]u8 {
+            const blocks_per_row = k / 32;
+            const bytes = try alloc.alloc(u8, n * blocks_per_row * 34);
+            for (0..n * blocks_per_row) |b| {
+                const scale_bits = dt.f32ToF16(0.01 + @as(f32, @floatFromInt(b % 7)) * 0.002);
+                std.mem.writeInt(u16, bytes[b * 34 ..][0..2], scale_bits, .little);
+                for (0..32) |i| {
+                    const v: i32 = @as(i32, @intCast(((b * 31 + i * 17 + 5) % 255))) - 127;
+                    bytes[b * 34 + 2 + i] = @bitCast(@as(i8, @intCast(v)));
+                }
+            }
+            return bytes;
+        }
+    }.f;
+    // dequantQ8Vec must be bit-identical to the scalar reference,
+    // including a subnormal scale.
+    {
+        var blk: [34]u8 = undefined;
+        std.mem.writeInt(u16, blk[0..2], 0x0001, .little);
+        for (0..32) |i| blk[2 + i] = @bitCast(@as(i8, @intCast(@as(i32, @intCast(i)) - 16)));
+        var fast: [32]f32 = undefined;
+        var slow: [32]f32 = undefined;
+        dequantQ8Vec(blk[0..], fast[0..]);
+        dt.dequantQ8_0(blk[0..], slow[0..]);
+        try std.testing.expectEqualSlices(f32, slow[0..], fast[0..]);
+    }
+    // Shapes cover: multi-panel cols, single activation row, odd k tail
+    // (k=40: one full block + 8 ignored elements, matching scalar semantics).
+    const shapes = [_]struct { rows: usize, k: usize, n: usize }{
+        .{ .rows = 13, .k = 96, .n = 7 },
+        .{ .rows = 1, .k = 96, .n = 7 },
+        .{ .rows = 5, .k = 40, .n = 3 },
+        .{ .rows = 2, .k = 64, .n = 1 },
+        .{ .rows = 17, .k = 32, .n = 5 },
+    };
+    for (shapes) |s| {
+        const qbytes = try makeQ8(s.n, s.k);
+        defer alloc.free(qbytes);
+        const w = dt.TensorView{ .bytes = qbytes, .dtype = .q8_0, .shape = .{ s.n, s.k, 0, 0 }, .ndim = 2 };
+        const a = try alloc.alloc(f32, s.rows * s.k);
+        defer alloc.free(a);
+        for (a, 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx)) * 0.37) * 0.7;
+        const bias = try alloc.alloc(f32, s.n);
+        defer alloc.free(bias);
+        for (bias, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(idx)) * 0.03 - 0.05;
+        const expect = try alloc.alloc(f32, s.rows * s.n);
+        defer alloc.free(expect);
+        matMulScalar(a, s.k, s.n, w, bias, expect);
+        const got = try alloc.alloc(f32, s.rows * s.n);
+        defer alloc.free(got);
+        matMulBlockQ8_0(a, s.k, s.n, w, bias, got, 0, s.rows, 0, s.n);
+        for (expect, got) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-4);
+        // Non-par vec matmul goes through the same panel path.
+        matMulVec(a, s.k, s.n, w, bias, got);
+        for (expect, got) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-4);
+        // Subrange calls must only touch their region.
+        if (s.rows > 2 and s.n > 2) {
+            @memset(got, 9e9);
+            matMulBlockQ8_0(a, s.k, s.n, w, bias, got, 1, s.rows - 1, 1, s.n - 1);
+            for (0..s.rows) |r| {
+                for (0..s.n) |c| {
+                    const idx = r * s.n + c;
+                    if (r >= 1 and r < s.rows - 1 and c >= 1 and c < s.n - 1) {
+                        try std.testing.expectApproxEqAbs(expect[idx], got[idx], 1e-4);
+                    } else {
+                        try std.testing.expectEqual(@as(f32, 9e9), got[idx]);
+                    }
+                }
+            }
+        }
+        // Fused GEMV row must match the scalar row.
+        if (s.rows >= 1) {
+            var gv: f32 = 0;
+            var sv: f32 = 0;
+            matVecRowVec(w, a[0..s.k], bias, &gv, 0);
+            matVecRowScalar(w, a[0..s.k], bias, &sv, 0);
+            try std.testing.expectApproxEqAbs(sv, gv, 1e-4);
+        }
     }
 }
 

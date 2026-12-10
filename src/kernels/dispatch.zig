@@ -126,6 +126,7 @@ const MatMulBlockCtx = struct {
     bias: ?[]const f32,
     out: []f32,
     rows: usize,
+    block_cols: usize = 4,
 };
 
 /// f32 blocks are 4 columns wide (5x4 register tile), bf16 stays 2 wide.
@@ -136,6 +137,10 @@ fn matMulBlockFn(ctx: *MatMulBlockCtx, block: usize) void {
         const c0 = block * 2;
         const c1 = @min(c0 + 2, ctx.n);
         kern.matMulBlockBf16(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
+    } else if (ctx.w.dtype == .q8_0) {
+        const c0 = block * ctx.block_cols;
+        const c1 = @min(c0 + ctx.block_cols, ctx.n);
+        kern.matMulBlockQ8_0(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
     } else {
         const c0 = block * f32_block_cols;
         const c1 = @min(c0 + f32_block_cols, ctx.n);
@@ -218,6 +223,19 @@ pub fn matMulPar(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]
         pool.parRows(MatMulBlockCtx, &bctx, blocks, threads, matMulBlockFn);
         return;
     }
+    if (w.dtype == .q8_0 and useSimd()) {
+        // Panel path: each weight dequantized once per column block, then
+        // the f32 tile cascade runs over all activation rows.
+        const block_cols = kern.q8PanelCols(k);
+        if (work < (1 << 21)) {
+            kern.matMulBlockQ8_0(a, k, n, w, bias, out, 0, rows, 0, n);
+            return;
+        }
+        var bctx = MatMulBlockCtx{ .a = a, .k = k, .n = n, .w = w, .bias = bias, .out = out, .rows = rows, .block_cols = block_cols };
+        const blocks = (n + block_cols - 1) / block_cols;
+        pool.parRows(MatMulBlockCtx, &bctx, blocks, threads, matMulBlockFn);
+        return;
+    }
     var ctx = MatMulCtx{ .a = a, .k = k, .n = n, .w = w, .bias = bias, .out = out, .rows = rows };
     if (work < (1 << 21)) {
         for (0..n) |j| matMulColFn(&ctx, j);
@@ -234,6 +252,10 @@ pub fn matMul(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]con
     }
     if (w.dtype == .bf16 and useSimd()) {
         kern.matMulBlockBf16(a, k, n, w, bias, out, 0, rows, 0, n);
+        return;
+    }
+    if (w.dtype == .q8_0 and useSimd()) {
+        kern.matMulBlockQ8_0(a, k, n, w, bias, out, 0, rows, 0, n);
         return;
     }
     for (0..rows) |i| {
@@ -626,4 +648,46 @@ test "q8 matmulpar k4096 matches reference" {
     matMulPar(amat, cols, rows, w, bias, got, 6);
     kern.matMulScalar(amat, cols, rows, wref, bias, exp);
     for (exp, got) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-3);
+}
+
+test "q8 single-row matmulpar and nonpar matmul match reference" {
+    const gguf = @import("../loader/gguf.zig");
+    const a = std.testing.allocator;
+    const rows: usize = 65;
+    const cols: usize = 256;
+    const data = try a.alloc(f32, rows * cols);
+    defer a.free(data);
+    for (data, 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx)) * 0.29) * 0.6;
+    const entries = [_]gguf.WriteEntry{
+        .{ .name = "w", .shape = &[_]usize{ rows, cols }, .data = data, .quantize_q8_0 = true },
+    };
+    const bytes = try gguf.writeGguf(a, "whisper", &.{}, entries[0..]);
+    defer a.free(bytes);
+    var table = @import("../loader/safetensors.zig").TensorTable.init(a);
+    defer table.deinit();
+    var parsed: gguf.Parsed = undefined;
+    try gguf.loadGguf(a, bytes, &table, &parsed);
+    defer parsed.meta.deinit();
+    const w = table.get("w") orelse unreachable;
+    const ref = try w.materializeF32(a);
+    defer a.free(ref);
+    const wref = dt.TensorView{ .bytes = std.mem.sliceAsBytes(ref), .dtype = .f32, .shape = .{ rows, cols, 0, 0 }, .ndim = 2 };
+    const bias = try a.alloc(f32, rows);
+    defer a.free(bias);
+    for (bias, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(idx % 13)) * 0.02;
+    // M=1 (fused-dot path) and small M through matMulPar, plus nonpar matMul.
+    for ([_]usize{ 1, 2, 7 }) |mrows| {
+        const amat = try a.alloc(f32, mrows * cols);
+        defer a.free(amat);
+        for (amat, 0..) |*v, idx| v.* = @cos(@as(f32, @floatFromInt(idx)) * 0.17) * 0.4;
+        const got = try a.alloc(f32, mrows * rows);
+        defer a.free(got);
+        const exp = try a.alloc(f32, mrows * rows);
+        defer a.free(exp);
+        matMulPar(amat, cols, rows, w, bias, got, 4);
+        kern.matMulScalar(amat, cols, rows, wref, bias, exp);
+        for (exp, got) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-3);
+        matMul(amat, cols, rows, w, bias, got);
+        for (exp, got) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-3);
+    }
 }
