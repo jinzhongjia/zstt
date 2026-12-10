@@ -691,8 +691,19 @@ fn binF32Equal(op: BinOp, av: []const f32, bv: []const f32, out: []f32) void {
     binF32Range(op, av, bv, out);
 }
 
+/// The flat [N] row of a tensor shaped [1,1,...,N] (trailing broadcast),
+/// or null when the shape is not of that form.
+fn trailingVec(t: Tensor, last: usize) ?[]const f32 {
+    if (t.shape.len == 0 or t.shape[t.shape.len - 1] != last) return null;
+    for (t.shape[0 .. t.shape.len - 1]) |d| if (d != 1) return null;
+    const v = t.kind.f32;
+    if (v.len != last) return null;
+    return v;
+}
+
 /// Trailing-dim broadcast: a [..., N] op b [N], row-wise vector loops.
-fn binF32Trailing(op: BinOp, av: []const f32, bv: []const f32, out: []f32, n: usize) void {
+/// With `swap`, the [N] operand is the left operand instead.
+fn binF32Trailing(op: BinOp, av: []const f32, bv: []const f32, out: []f32, n: usize, swap: bool) void {
     const V = @Vector(8, f32);
     const rows = out.len / n;
     for (0..rows) |r| {
@@ -708,7 +719,7 @@ fn binF32Trailing(op: BinOp, av: []const f32, bv: []const f32, out: []f32, n: us
             .sub => while (j + 8 <= n) : (j += 8) {
                 const x: V = arow[j..][0..8].*;
                 const y: V = bv[j..][0..8].*;
-                orow[j..][0..8].* = x - y;
+                orow[j..][0..8].* = if (swap) y - x else x - y;
             },
             .mul => while (j + 8 <= n) : (j += 8) {
                 const x: V = arow[j..][0..8].*;
@@ -718,7 +729,7 @@ fn binF32Trailing(op: BinOp, av: []const f32, bv: []const f32, out: []f32, n: us
             .div => while (j + 8 <= n) : (j += 8) {
                 const x: V = arow[j..][0..8].*;
                 const y: V = bv[j..][0..8].*;
-                orow[j..][0..8].* = x / y;
+                orow[j..][0..8].* = if (swap) y / x else x / y;
             },
             .max => while (j + 8 <= n) : (j += 8) {
                 const x: V = arow[j..][0..8].*;
@@ -727,7 +738,7 @@ fn binF32Trailing(op: BinOp, av: []const f32, bv: []const f32, out: []f32, n: us
             },
             .pow => {},
         }
-        while (j < n) : (j += 1) orow[j] = applyBinF(op, arow[j], bv[j]);
+        while (j < n) : (j += 1) orow[j] = if (swap) applyBinF(op, bv[j], arow[j]) else applyBinF(op, arow[j], bv[j]);
     }
 }
 
@@ -850,9 +861,48 @@ fn binaryF32(alloc: std.mem.Allocator, a: Tensor, b: Tensor, op: BinOp) LoadErro
         for (0..n) |e| data[e] = applyBinF(op, av[0], bv[e]);
         return .{ .shape = out_shape, .kind = .{ .f32 = data } };
     }
-    if (b.shape.len == 1 and a.shape.len >= 1 and a.shape[a.shape.len - 1] == b.shape[0]) {
-        binF32Trailing(op, av, bv, data, b.shape[0]);
-        return .{ .shape = out_shape, .kind = .{ .f32 = data } };
+    if (a.shape.len >= 1 and b.shape.len >= 1 and out_shape.len >= 1) {
+        const last = out_shape[out_shape.len - 1];
+        if (a.shape[a.shape.len - 1] == last) {
+            if (trailingVec(b, last)) |bv2| {
+                binF32Trailing(op, av, bv2, data, last, false);
+                return .{ .shape = out_shape, .kind = .{ .f32 = data } };
+            }
+        }
+        if (b.shape[b.shape.len - 1] == last) {
+            if (trailingVec(a, last)) |av2| {
+                binF32Trailing(op, bv, av2, data, last, true);
+                return .{ .shape = out_shape, .kind = .{ .f32 = data } };
+            }
+        }
+        // Column broadcast [M,1] against [M,N] (either operand side).
+        if (a.shape.len == 2 and b.shape.len == 2 and a.shape[0] == b.shape[0] and a.shape[1] == last and b.shape[1] == 1) {
+            const V = @Vector(8, f32);
+            for (0..a.shape[0]) |r| {
+                const bs: V = @splat(bv[r]);
+                const arow = av[r * last ..][0..last];
+                const orow = data[r * last ..][0..last];
+                var j: usize = 0;
+                while (j + 8 <= last) : (j += 8) {
+                    const x: V = arow[j..][0..8].*;
+                    orow[j..][0..8].* = switch (op) {
+                        .add => x + bs,
+                        .sub => x - bs,
+                        .mul => x * bs,
+                        .div => x / bs,
+                        .max => @max(x, bs),
+                        .pow => x,
+                    };
+                    if (op == .pow) break;
+                }
+                if (op == .pow) {
+                    for (0..last) |jj| orow[jj] = applyBinF(op, arow[jj], bv[r]);
+                } else {
+                    while (j < last) : (j += 1) orow[j] = applyBinF(op, arow[j], bv[r]);
+                }
+            }
+            return .{ .shape = out_shape, .kind = .{ .f32 = data } };
+        }
     }
     const idx = alloc.alloc(usize, out_shape.len) catch return error.OutOfMemory;
     defer alloc.free(idx);
@@ -1286,6 +1336,14 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
             .f32 => try newF32(alloc, out_shape),
             .i64 => try newI64(alloc, out_shape),
         };
+        const fast_done = switch (a.kind) {
+            .f32 => |v| transposeFast(f32, v, out.kind.f32, a.shape, perm),
+            .i64 => |v| transposeFast(i64, v, out.kind.i64, a.shape, perm),
+        };
+        if (fast_done) {
+            s.putAt(bnd.outs, 0, out);
+            return;
+        }
         // iterate output multi-index
         const idx = alloc.alloc(usize, rank) catch return error.OutOfMemory;
         defer alloc.free(idx);
@@ -1467,7 +1525,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
                         for (o) |*v| v.* = v.* * alpha;
                     }
                 } else {
-                    gemmNT(av, bv, o, m, k, n);
+                    gemmNTPar(av, bv, o, m, k, n);
                     if (alpha != 1.0) {
                         for (o) |*v| v.* = v.* * alpha;
                     }
@@ -1932,6 +1990,67 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         return;
     }
     return error.UnsupportedFormat;
+}
+
+fn transpose2dTiled(comptime T: type, src: []const T, dst: []T, m: usize, n: usize) void {
+    var ii0: usize = 0;
+    while (ii0 < m) : (ii0 += 8) {
+        var j0: usize = 0;
+        while (j0 < n) : (j0 += 8) {
+            var tmp: [8][8]T = undefined;
+            const im = @min(8, m - ii0);
+            const jm = @min(8, n - j0);
+            for (0..im) |ii| for (0..jm) |jj| {
+                tmp[ii][jj] = src[(ii0 + ii) * n + j0 + jj];
+            };
+            for (0..im) |ii| for (0..jm) |jj| {
+                dst[(j0 + jj) * m + ii0 + ii] = tmp[ii][jj];
+            };
+        }
+    }
+}
+
+/// Fast paths for common transpose perms; returns false for others.
+fn transposeFast(comptime T: type, src: []const T, dst: []T, shape: []const usize, perm: []const i64) bool {
+    // Identity: plain copy.
+    var identity = true;
+    for (perm, 0..) |p, i| if (p != @as(i64, @intCast(i))) {
+        identity = false;
+        break;
+    };
+    if (identity) {
+        @memcpy(dst, src);
+        return true;
+    }
+    if (shape.len == 2 and perm.len == 2 and perm[0] == 1 and perm[1] == 0) {
+        transpose2dTiled(T, src, dst, shape[0], shape[1]);
+        return true;
+    }
+    if (shape.len == 3 and perm.len == 3 and perm[0] == 0 and perm[1] == 2 and perm[2] == 1) {
+        const b = shape[0];
+        const m = shape[1];
+        const n = shape[2];
+        for (0..b) |bb| {
+            transpose2dTiled(T, src[bb * m * n ..][0..m * n], dst[bb * m * n ..][0..m * n], m, n);
+        }
+        return true;
+    }
+    if (shape.len == 4 and perm.len == 4 and perm[0] == 0 and perm[1] == 2 and perm[2] == 1 and perm[3] == 3) {
+        // [B,T,H,D] -> [B,H,T,D]: contiguous D-row copies.
+        const b = shape[0];
+        const t = shape[1];
+        const h = shape[2];
+        const d = shape[3];
+        for (0..b * h * t) |idx| {
+            const bb = idx / (h * t);
+            const rem = idx % (h * t);
+            const hh = rem / t;
+            const tt = rem % t;
+            @memcpy(dst[idx * d ..][0..d], src[((bb * t + tt) * h + hh) * d ..][0..d]);
+        }
+        return true;
+    }
+    return false;
 }
 
 fn scalarF(t: Tensor) f32 {
@@ -2424,6 +2543,32 @@ fn gemmNT(a: []const f32, b: []const f32, out: []f32, M: usize, K: usize, N: usi
     }
 }
 
+const GemmNtCtx = struct {
+    a: []const f32,
+    b: []const f32,
+    out: []f32,
+    m: usize,
+    kdim: usize,
+    n: usize,
+};
+
+fn gemmNtBlock(ctx: *GemmNtCtx, blk: usize) void {
+    const row0 = blk * 4;
+    const rows = @min(4, ctx.m - row0);
+    gemmNT(ctx.a[row0 * ctx.kdim ..][0..rows * ctx.kdim], ctx.b, ctx.out[row0 * ctx.n ..][0..rows * ctx.n], rows, ctx.kdim, ctx.n);
+}
+
+/// gemmNT with row blocks spread over the pool for large dynamic-B calls.
+fn gemmNTPar(a: []const f32, b: []const f32, out: []f32, m: usize, kdim: usize, n: usize) void {
+    const work = @as(u128, m) * kdim * n;
+    if (work < (1 << 20) or m < 8) {
+        gemmNT(a, b, out, m, kdim, n);
+        return;
+    }
+    var ctx = GemmNtCtx{ .a = a, .b = b, .out = out, .m = m, .kdim = kdim, .n = n };
+    pool.parRows(GemmNtCtx, &ctx, (m + 3) / 4, parThreads(), gemmNtBlock);
+}
+
 /// Matrix-vector [K] x [K,N] -> [N], vectorized over the contiguous N axis.
 /// Each k-sweep covers 64 output columns with 8 independent accumulator
 /// chains, so each B cache line is used 8 times and FMA latency is hidden.
@@ -2631,7 +2776,7 @@ fn matmul(s: *Session, node: onnx.Node, bnd: Session.BoundNode, a: Tensor, b: Te
         } else if (M == 1) {
             gemvNT(av[ao..][0..K], bv[bo..][0 .. K * N], out.kind.f32[oo..][0..N], K, N);
         } else {
-            gemmNT(av[ao..][0 .. M * K], bv[bo..][0 .. K * N], out.kind.f32[oo..][0 .. M * N], M, K, N);
+            gemmNTPar(av[ao..][0 .. M * K], bv[bo..][0 .. K * N], out.kind.f32[oo..][0 .. M * N], M, K, N);
         }
         var q: usize = batch.len;
         while (q > 0) {
@@ -2719,6 +2864,27 @@ fn sliceOp(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         .f32 => try newF32(alloc, out_shape[0..rank]),
         .i64 => try newI64(alloc, out_shape[0..rank]),
     };
+    // Single-axis step-1 slice: contiguous segment copies per outer index.
+    if (axes_v.len == 1) {
+        const ax0 = axes_v[0];
+        const axu: usize = if (ax0 < 0) @intCast(@as(i64, @intCast(rank)) + ax0) else @intCast(ax0);
+        if (step_i[axu] == 1) {
+            const outer = prod(a.shape[0..axu]);
+            const inner = prod(a.shape[axu + 1 ..]);
+            const seg_in = inner;
+            const seg_out = out_shape[axu] * inner;
+            for (0..outer) |o| {
+                const soff = o * a.shape[axu] * seg_in + @as(usize, @intCast(start_i[axu])) * seg_in;
+                const doff = o * seg_out;
+                switch (a.kind) {
+                    .f32 => |v| @memcpy(out.kind.f32[doff..][0..seg_out], v[soff..][0..seg_out]),
+                    .i64 => |v| @memcpy(out.kind.i64[doff..][0..seg_out], v[soff..][0..seg_out]),
+                }
+            }
+            s.putAt(bnd.outs, 0, out);
+            return;
+        }
+    }
     const in_strides = alloc.alloc(usize, rank) catch return error.OutOfMemory;
     defer alloc.free(in_strides);
     var stride: usize = 1;
@@ -2884,7 +3050,7 @@ fn convOp(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
                 const bias_slice: ?[]const f32 = if (bias) |bb| bb.kind.f32 else null;
                 packedConv1x1(xv, pw.batchSlice(0), ov, c_in, c_out, out_spatial, bias_slice);
             } else {
-                gemmNT(wv, xv, ov, c_out, c_in, out_spatial);
+                gemmNTPar(wv, xv, ov, c_out, c_in, out_spatial);
                 if (bias) |bb| {
                     for (0..c_out) |co| {
                         const bv = bb.kind.f32[co];
@@ -3196,6 +3362,52 @@ test "vector unary and binary fast paths match scalar references" {
     // exp accuracy spot checks incl. large magnitudes.
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), expVec8Local(@as(@Vector(8, f32), @splat(0)))[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 22026.4659), expVec8Local(@as(@Vector(8, f32), @splat(10)))[0], 1.0);
+}
+
+test "transpose fast paths match scalar reference" {
+    const a_alloc = std.testing.allocator;
+    // [2,3,5,4] perm [0,2,1,3]
+    {
+        const shape = [_]usize{ 2, 3, 5, 4 };
+        const src = try a_alloc.alloc(f32, 120);
+        defer a_alloc.free(src);
+        for (src, 0..) |*v, idx| v.* = @floatFromInt(@as(i64, @intCast(idx)) - 60);
+        const dst = try a_alloc.alloc(f32, 120);
+        defer a_alloc.free(dst);
+        try std.testing.expect(transposeFast(f32, src, dst, &shape, &.{ 0, 2, 1, 3 }));
+        for (0..2) |b| for (0..3) |t| for (0..5) |h| for (0..4) |d| {
+            try std.testing.expectEqual(src[((b * 3 + t) * 5 + h) * 4 + d], dst[((b * 5 + h) * 3 + t) * 4 + d]);
+        };
+    }
+    // [5,7] perm [1,0]
+    {
+        const shape = [_]usize{ 5, 7 };
+        const src = try a_alloc.alloc(i64, 35);
+        defer a_alloc.free(src);
+        for (src, 0..) |*v, idx| v.* = @intCast(idx);
+        const dst = try a_alloc.alloc(i64, 35);
+        defer a_alloc.free(dst);
+        try std.testing.expect(transposeFast(i64, src, dst, &shape, &.{ 1, 0 }));
+        for (0..7) |j| for (0..5) |i| {
+            try std.testing.expectEqual(src[i * 7 + j], dst[j * 5 + i]);
+        };
+    }
+    // [2,3,5] perm [0,2,1] and identity
+    {
+        const shape = [_]usize{ 2, 3, 5 };
+        const src = try a_alloc.alloc(f32, 30);
+        defer a_alloc.free(src);
+        for (src, 0..) |*v, idx| v.* = @floatFromInt(@as(i64, @intCast(idx)) - 15);
+        const dst = try a_alloc.alloc(f32, 30);
+        defer a_alloc.free(dst);
+        try std.testing.expect(transposeFast(f32, src, dst, &shape, &.{ 0, 2, 1 }));
+        for (0..2) |b| for (0..3) |i| for (0..5) |j| {
+            try std.testing.expectEqual(src[(b * 3 + i) * 5 + j], dst[(b * 5 + j) * 3 + i]);
+        };
+        try std.testing.expect(transposeFast(f32, src, dst, &shape, &.{ 0, 1, 2 }));
+        try std.testing.expectEqualSlices(f32, src, dst);
+        try std.testing.expect(!transposeFast(f32, src, dst, &shape, &.{ 2, 0, 1 }));
+    }
 }
 
 test "onnx interpreter runs a small matmul graph" {
