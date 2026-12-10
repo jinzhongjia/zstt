@@ -5,6 +5,7 @@ const std = @import("std");
 pub const onnx = @import("onnx.zig");
 const dt = @import("dtype.zig");
 const dispatch = @import("../kernels/dispatch.zig");
+const pool = @import("../kernels/pool.zig");
 
 pub const LoadError = dt.LoadError;
 
@@ -1327,20 +1328,35 @@ fn reshapeTensor(alloc: std.mem.Allocator, a: Tensor, target: []const usize) Loa
     return out;
 }
 
-/// A @ B for row-major [M,K] x [K,N]. Register-blocked over 8 output columns:
-/// each weight vector is loaded once and reused for all M rows.
-fn gemmSmallM(a: []const f32, b: []const f32, out: []f32, M: usize, K: usize, N: usize) void {
+/// A @ B for row-major [M,K] x [K,N] (B in its native ONNX layout, N
+/// contiguous): 4 rows x 8 columns register blocking, each B vector loaded
+/// once and reused for 4 A rows. Avoids materializing a transposed copy of B.
+fn gemmNT(a: []const f32, b: []const f32, out: []f32, M: usize, K: usize, N: usize) void {
     const V = @Vector(8, f32);
-    @memset(out[0 .. M * N], 0);
     var j: usize = 0;
     while (j + 8 <= N) : (j += 8) {
-        for (0..K) |k| {
-            const w: V = b[k * N + j ..][0..8].*;
-            for (0..M) |i| {
-                const av: V = @splat(a[i * K + k]);
-                const ov: V = out[i * N + j ..][0..8].*;
-                out[i * N + j ..][0..8].* = ov + av * w;
+        var i: usize = 0;
+        while (i + 4 <= M) : (i += 4) {
+            var acc0: V = @splat(0);
+            var acc1: V = @splat(0);
+            var acc2: V = @splat(0);
+            var acc3: V = @splat(0);
+            for (0..K) |k| {
+                const w: V = b[k * N + j ..][0..8].*;
+                acc0 = @mulAdd(V, @as(V, @splat(a[i * K + k])), w, acc0);
+                acc1 = @mulAdd(V, @as(V, @splat(a[(i + 1) * K + k])), w, acc1);
+                acc2 = @mulAdd(V, @as(V, @splat(a[(i + 2) * K + k])), w, acc2);
+                acc3 = @mulAdd(V, @as(V, @splat(a[(i + 3) * K + k])), w, acc3);
             }
+            out[i * N + j ..][0..8].* = acc0;
+            out[(i + 1) * N + j ..][0..8].* = acc1;
+            out[(i + 2) * N + j ..][0..8].* = acc2;
+            out[(i + 3) * N + j ..][0..8].* = acc3;
+        }
+        while (i < M) : (i += 1) {
+            var acc: V = @splat(0);
+            for (0..K) |k| acc = @mulAdd(V, @as(V, @splat(a[i * K + k])), @as(V, b[k * N + j ..][0..8].*), acc);
+            out[i * N + j ..][0..8].* = acc;
         }
     }
     while (j < N) : (j += 1) {
@@ -1349,6 +1365,91 @@ fn gemmSmallM(a: []const f32, b: []const f32, out: []f32, M: usize, K: usize, N:
             for (0..K) |k| acc += a[i * K + k] * b[k * N + j];
             out[i * N + j] = acc;
         }
+    }
+}
+
+/// Matrix-vector [K] x [K,N] -> [N], vectorized over the contiguous N axis.
+/// Each k-sweep covers 64 output columns with 8 independent accumulator
+/// chains, so each B cache line is used 8 times and FMA latency is hidden.
+fn gemvNT(a: []const f32, b: []const f32, out: []f32, K: usize, N: usize) void {
+    // Big GEMVs are memory-bound on one core; split the columns across workers.
+    const nblk = (N + 63) / 64;
+    if (K * N >= (1 << 20) and nblk > 1) {
+        var ctx = GemvCtx{ .a = a, .b = b, .out = out, .K = K, .N = N };
+        pool.parRows(GemvCtx, &ctx, nblk, @min(pool.defaultThreads(), 4), gemvBlockFn);
+        return;
+    }
+    gemvCols(a, b, out, K, N, 0, N);
+}
+
+const GemvCtx = struct { a: []const f32, b: []const f32, out: []f32, K: usize, N: usize };
+
+fn gemvBlockFn(ctx: *GemvCtx, blk: usize) void {
+    const j0 = blk * 64;
+    gemvCols(ctx.a, ctx.b, ctx.out, ctx.K, ctx.N, j0, @min(64, ctx.N - j0));
+}
+
+fn gemvCols(a: []const f32, b: []const f32, out: []f32, K: usize, N: usize, j0: usize, width: usize) void {
+    const V = @Vector(8, f32);
+    var j: usize = j0;
+    const end = j0 + width;
+    while (j + 64 <= end) : (j += 64) {
+        var acc0: V = @splat(0);
+        var acc1: V = @splat(0);
+        var acc2: V = @splat(0);
+        var acc3: V = @splat(0);
+        var acc4: V = @splat(0);
+        var acc5: V = @splat(0);
+        var acc6: V = @splat(0);
+        var acc7: V = @splat(0);
+        for (0..K) |k| {
+            const av: V = @splat(a[k]);
+            const row = b[k * N + j ..];
+            acc0 = @mulAdd(V, av, @as(V, row[0..8].*), acc0);
+            acc1 = @mulAdd(V, av, @as(V, row[8..16].*), acc1);
+            acc2 = @mulAdd(V, av, @as(V, row[16..24].*), acc2);
+            acc3 = @mulAdd(V, av, @as(V, row[24..32].*), acc3);
+            acc4 = @mulAdd(V, av, @as(V, row[32..40].*), acc4);
+            acc5 = @mulAdd(V, av, @as(V, row[40..48].*), acc5);
+            acc6 = @mulAdd(V, av, @as(V, row[48..56].*), acc6);
+            acc7 = @mulAdd(V, av, @as(V, row[56..64].*), acc7);
+        }
+        out[j..][0..8].* = acc0;
+        out[j + 8 ..][0..8].* = acc1;
+        out[j + 16 ..][0..8].* = acc2;
+        out[j + 24 ..][0..8].* = acc3;
+        out[j + 32 ..][0..8].* = acc4;
+        out[j + 40 ..][0..8].* = acc5;
+        out[j + 48 ..][0..8].* = acc6;
+        out[j + 56 ..][0..8].* = acc7;
+    }
+    while (j + 32 <= end) : (j += 32) {
+        var acc0: V = @splat(0);
+        var acc1: V = @splat(0);
+        var acc2: V = @splat(0);
+        var acc3: V = @splat(0);
+        for (0..K) |k| {
+            const av: V = @splat(a[k]);
+            const row = b[k * N + j ..];
+            acc0 = @mulAdd(V, av, @as(V, row[0..8].*), acc0);
+            acc1 = @mulAdd(V, av, @as(V, row[8..16].*), acc1);
+            acc2 = @mulAdd(V, av, @as(V, row[16..24].*), acc2);
+            acc3 = @mulAdd(V, av, @as(V, row[24..32].*), acc3);
+        }
+        out[j..][0..8].* = acc0;
+        out[j + 8 ..][0..8].* = acc1;
+        out[j + 16 ..][0..8].* = acc2;
+        out[j + 24 ..][0..8].* = acc3;
+    }
+    while (j + 8 <= end) : (j += 8) {
+        var acc: V = @splat(0);
+        for (0..K) |k| acc = @mulAdd(V, @as(V, @splat(a[k])), @as(V, b[k * N + j ..][0..8].*), acc);
+        out[j..][0..8].* = acc;
+    }
+    while (j < end) : (j += 1) {
+        var acc: f32 = 0;
+        for (0..K) |k| acc = @mulAdd(f32, a[k], b[k * N + j], acc);
+        out[j] = acc;
     }
 }
 
@@ -1431,8 +1532,6 @@ fn matmul(s: *Session, node: onnx.Node, a: Tensor, b: Tensor) LoadError!void {
     const idx = alloc.alloc(usize, batch.len) catch return error.OutOfMemory;
     defer alloc.free(idx);
     @memset(idx, 0);
-    const bt = alloc.alloc(f32, N * K) catch return error.OutOfMemory;
-    defer alloc.free(bt);
     const os = alloc.alloc(usize, batch.len) catch return error.OutOfMemory;
     defer alloc.free(os);
     {
@@ -1449,11 +1548,11 @@ fn matmul(s: *Session, node: onnx.Node, a: Tensor, b: Tensor) LoadError!void {
     var bo: usize = 0;
     var oo: usize = 0;
     for (0..n_batch) |_| {
-        for (0..K) |k| {
-            for (0..N) |n| bt[n * K + k] = bv[bo + k * N + n];
+        if (M == 1) {
+            gemvNT(av[ao..][0..K], bv[bo..][0 .. K * N], out.kind.f32[oo..][0..N], K, N);
+        } else {
+            gemmNT(av[ao..][0 .. M * K], bv[bo..][0 .. K * N], out.kind.f32[oo..][0 .. M * N], M, K, N);
         }
-        const bview = dt.TensorView{ .bytes = std.mem.sliceAsBytes(bt), .dtype = .f32, .shape = .{ N, K, 0, 0 }, .ndim = 2 };
-        dispatch.matMulPar(av[ao..][0 .. M * K], K, N, bview, null, out.kind.f32[oo..][0 .. M * N], 0);
         var q: usize = batch.len;
         while (q > 0) {
             q -= 1;
@@ -1610,6 +1709,31 @@ fn convOp(s: *Session, node: onnx.Node) LoadError!void {
     const group_in = c_in / @as(usize, @intCast(group));
     const group_out = c_out / @as(usize, @intCast(group));
 
+    // Pointwise 1x1 conv (stride 1, no padding, one group) is a plain GEMM:
+    // out[c_out, spatial] = W[c_out, c_in] @ X[c_in, spatial].
+    var kernel_numel: usize = 1;
+    for (kernel) |kd| kernel_numel *= @intCast(kd);
+    if (group == 1 and n_batch == 1 and kernel_numel == 1) {
+        var trivial = true;
+        if (strides) |ss| for (ss) |sd| {
+            if (sd != 1) trivial = false;
+        };
+        if (pads) |pp| for (pp) |pd| {
+            if (pd != 0) trivial = false;
+        };
+        if (trivial) {
+            gemmNT(wv, xv, ov, c_out, c_in, out_spatial);
+            if (bias) |bb| {
+                for (0..c_out) |co| {
+                    const bv = bb.kind.f32[co];
+                    for (ov[co * out_spatial ..][0..out_spatial]) |*v| v.* += bv;
+                }
+            }
+            try s.putOutput(node.outputs[0], out);
+            return;
+        }
+    }
+
     // Generic loop; 3/4-D only.
     if (rank != 3 and rank != 4) return error.UnsupportedFormat;
     const in_h: usize = if (rank == 4) x.shape[2] else 1;
@@ -1622,7 +1746,6 @@ fn convOp(s: *Session, node: onnx.Node) LoadError!void {
     const sw: usize = if (strides) |ss| @intCast(ss[ss.len - 1]) else 1;
     const ph: usize = if (rank == 4) (if (pads) |pp| @intCast(pp[0]) else 0) else 0;
     const pw: usize = if (pads) |pp| (if (rank == 4) @intCast(pp[1]) else @intCast(pp[0])) else 0;
-    _ = out_spatial;
     _ = in_spatial;
     for (0..n_batch) |bn| {
         for (0..c_out) |co| {
