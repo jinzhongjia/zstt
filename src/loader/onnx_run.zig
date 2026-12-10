@@ -167,6 +167,11 @@ const PackKeyCtx = struct {
 
 pub const Session = struct {
     alloc: std.mem.Allocator,
+    /// Backs every tensor produced while executing nodes. Operator outputs
+    /// are released out of allocation order, which an arena-like `alloc`
+    /// cannot reclaim, so per-run tensors live here and resetRun() drops
+    /// them all at once instead of accumulating in the model allocator.
+    run_arena: std.heap.ArenaAllocator,
     graph: onnx.Graph,
     // Legacy maps kept for API compatibility; the slot table below is the
     // authoritative tensor store during runs (env/refs stay empty).
@@ -197,6 +202,8 @@ pub const Session = struct {
         is_init: bool = false,
         // Initializer, or named in `keep`: never freed mid-run/reset.
         persistent: bool = false,
+        // Tensor was produced by a node and lives in `run_arena`.
+        run_owned: bool = false,
     };
 
     pub const BoundNode = struct {
@@ -208,6 +215,7 @@ pub const Session = struct {
     pub fn init(alloc: std.mem.Allocator, graph: onnx.Graph) LoadError!Session {
         return .{
             .alloc = alloc,
+            .run_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
             .graph = graph,
             .env = std.StringHashMap(Tensor).init(alloc),
             .refs = std.StringHashMap(usize).init(alloc),
@@ -219,9 +227,8 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
-        for (self.slots.items) |*sl| {
-            if (sl.tensor) |t| t.deinit(self.alloc);
-        }
+        for (self.slots.items) |*sl| self.dropTensor(sl);
+        self.run_arena.deinit();
         self.slots.deinit(self.alloc);
         self.slot_index.deinit();
         self.alloc.free(self.bound_nodes);
@@ -255,6 +262,16 @@ pub const Session = struct {
         self.packed_map.put(key, pw) catch return error.OutOfMemory;
         self.packed_bytes += pw.bytes();
         return pw;
+    }
+
+    fn runAlloc(self: *Session) std.mem.Allocator {
+        return self.run_arena.allocator();
+    }
+
+    fn dropTensor(self: *Session, sl: *Slot) void {
+        if (sl.tensor) |t| t.deinit(if (sl.run_owned) self.runAlloc() else self.alloc);
+        sl.tensor = null;
+        sl.run_owned = false;
     }
 
     fn ensureSlot(self: *Session, name: []const u8) LoadError!usize {
@@ -433,20 +450,25 @@ pub const Session = struct {
         self.refreshPersistent();
         for (self.slots.items) |*sl| {
             if (!sl.persistent) {
+                self.dropTensor(sl);
+            } else if (sl.run_owned) {
+                // Kept node output: move it out of the run arena before reset.
                 if (sl.tensor) |t| {
-                    t.deinit(self.alloc);
-                    sl.tensor = null;
+                    const c = try cloneTensor(self.alloc, t);
+                    sl.tensor = c;
+                    sl.run_owned = false;
                 }
             }
             sl.ref = sl.ref_base;
         }
+        _ = self.run_arena.reset(.retain_capacity);
     }
 
     pub fn setInput(self: *Session, name: []const u8, t: Tensor) LoadError!void {
         if (!self.initialized) try self.start();
         const idx = try self.ensureSlot(name);
         const sl = &self.slots.items[idx];
-        if (sl.tensor) |old| old.deinit(self.alloc);
+        self.dropTensor(sl);
         // Count the graph input like one extra consumer.
         sl.ref += 1;
         sl.tensor = t;
@@ -476,17 +498,14 @@ pub const Session = struct {
         if (slot < 0) return;
         const sl = &self.slots.items[@intCast(slot)];
         if (sl.ref > 0) sl.ref -= 1;
-        if (sl.ref == 0 and !sl.persistent) {
-            if (sl.tensor) |t| {
-                t.deinit(self.alloc);
-                sl.tensor = null;
-            }
-        }
+        if (sl.ref == 0 and !sl.persistent) self.dropTensor(sl);
     }
 
     fn putSlot(self: *Session, slot: i32, t: Tensor) void {
         if (slot < 0) return;
-        self.slots.items[@intCast(slot)].tensor = t;
+        const sl = &self.slots.items[@intCast(slot)];
+        sl.tensor = t;
+        sl.run_owned = true;
     }
 
     fn putAt(self: *Session, outs: []const i32, idx: usize, t: Tensor) void {
@@ -497,6 +516,7 @@ pub const Session = struct {
         if (name.len == 0) return;
         const idx = try self.ensureSlot(name);
         self.slots.items[idx].tensor = t;
+        self.slots.items[idx].run_owned = true;
     }
 
     /// True when `slot` holds an initializer tensor (constant weight).
@@ -1050,7 +1070,7 @@ fn binaryI64(alloc: std.mem.Allocator, a: Tensor, b: Tensor, op: BinOp) LoadErro
 // ---------------------------------------------------------------------------
 
 fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
-    const alloc = s.alloc;
+    const alloc = s.runAlloc();
     if (bnd.op == .constant) {
         if (node.attrs.get("value")) |a| {
             switch (a) {
@@ -1956,10 +1976,13 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
     if (bnd.op == .gather_elements) {
         const a = try s.inAt(bnd.ins, 0);
         const idx = try s.inAt(bnd.ins, 1);
-        const axis_i = attrInt(node, "axis", 0);
         const rank = a.shape.len;
-        const axis: usize = if (axis_i < 0) @intCast(@as(i64, @intCast(rank)) + axis_i) else @intCast(axis_i);
-        if (a.kind != .f32) return error.UnsupportedFormat;
+        if (rank == 0 or idx.shape.len != rank) return error.DimensionMismatch;
+        const axis_i = attrInt(node, "axis", 0);
+        const axis_signed: i64 = if (axis_i < 0) @as(i64, @intCast(rank)) + axis_i else axis_i;
+        if (axis_signed < 0 or axis_signed >= @as(i64, @intCast(rank))) return error.DimensionMismatch;
+        const axis: usize = @intCast(axis_signed);
+        if (a.kind != .f32 or idx.kind != .i64) return error.UnsupportedFormat;
         const out = try newF32(alloc, idx.shape);
         const v = a.kind.f32;
         const iv = idx.kind.i64;
@@ -1991,8 +2014,10 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
                 if (ax == axis) {
                     var gi = iv[e];
                     if (gi < 0) gi += @intCast(a.shape[ax]);
+                    if (gi < 0 or gi >= @as(i64, @intCast(a.shape[ax]))) return error.DimensionMismatch;
                     off += @as(usize, @intCast(gi)) * in_strides[ax];
                 } else {
+                    if (ii[ax] >= a.shape[ax]) return error.DimensionMismatch;
                     off += ii[ax] * in_strides[ax];
                 }
             }
@@ -2154,7 +2179,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
 /// the If node's output slots. No refcount releases happen inside a
 /// branch (captured outer tensors keep their outer refcounts).
 fn runIf(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
-    const alloc = s.alloc;
+    const alloc = s.runAlloc();
     const cond = try s.inAt(bnd.ins, 0);
     const cond_true: bool = switch (cond.kind) {
         .f32 => |v| v.len > 0 and v[0] != 0,
@@ -2171,7 +2196,7 @@ fn runIf(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
     for (branch.initializers) |tp| {
         const idx = try s.ensureSlot(tp.name);
         if (s.slots.items[idx].tensor == null) {
-            s.slots.items[idx].tensor = try tensorFromProto(alloc, tp);
+            s.slots.items[idx].tensor = try tensorFromProto(s.alloc, tp);
             s.slots.items[idx].is_init = true;
             s.slots.items[idx].persistent = true;
         }
@@ -2194,11 +2219,15 @@ fn runIf(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
         if (out_slot < 0) continue;
         const bidx = s.slot_index.get(bo.name) orelse return error.MissingTensor;
         const bt = s.slots.items[bidx].tensor orelse return error.MissingTensor;
+        const out_sl = &s.slots.items[@intCast(out_slot)];
         if (bidx >= slot_start and !s.slots.items[bidx].persistent) {
+            out_sl.run_owned = s.slots.items[bidx].run_owned;
             s.slots.items[bidx].tensor = null;
-            s.slots.items[@intCast(out_slot)].tensor = bt;
+            s.slots.items[bidx].run_owned = false;
+            out_sl.tensor = bt;
         } else {
-            s.slots.items[@intCast(out_slot)].tensor = try cloneTensor(alloc, bt);
+            out_sl.tensor = try cloneTensor(alloc, bt);
+            out_sl.run_owned = true;
         }
     }
     // Free branch-local tensors created above (transferred slots are
@@ -2206,12 +2235,7 @@ fn runIf(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
     var si: usize = slot_start;
     while (si < s.slots.items.len) : (si += 1) {
         const sl = &s.slots.items[si];
-        if (!sl.persistent) {
-            if (sl.tensor) |t| {
-                t.deinit(alloc);
-                sl.tensor = null;
-            }
-        }
+        if (!sl.persistent) s.dropTensor(sl);
     }
 }
 
@@ -2885,7 +2909,7 @@ fn gemvCols(a: []const f32, b: []const f32, out: []f32, K: usize, N: usize, j0: 
 }
 
 fn matmul(s: *Session, node: onnx.Node, bnd: Session.BoundNode, a: Tensor, b: Tensor) LoadError!void {
-    const alloc = s.alloc;
+    const alloc = s.runAlloc();
     if (a.kind != .f32 or b.kind != .f32) return error.UnsupportedFormat;
     const ar = a.shape.len;
     const br = b.shape.len;
@@ -3026,7 +3050,7 @@ fn matmul(s: *Session, node: onnx.Node, bnd: Session.BoundNode, a: Tensor, b: Te
 }
 
 fn sliceOp(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
-    const alloc = s.alloc;
+    const alloc = s.runAlloc();
     const a = try s.inAt(bnd.ins, 0);
     const rank = a.shape.len;
     var starts_v: []const i64 = undefined;
@@ -3220,7 +3244,7 @@ fn depthwiseConvFast(xv: []const f32, wv: []const f32, ov: []f32, bias: ?[]const
 }
 
 fn convOp(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
-    const alloc = s.alloc;
+    const alloc = s.runAlloc();
     const x = try s.inAt(bnd.ins, 0);
     const w = try s.inAt(bnd.ins, 1);
     const has_bias = node.inputs.len > 2 and node.inputs[2].len > 0;
@@ -3229,21 +3253,31 @@ fn convOp(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
     const rank = x.shape.len;
     if (w.shape.len != rank) return error.DimensionMismatch;
     const group = attrInt(node, "group", 1);
+    if (rank < 3 or rank > 6) return error.UnsupportedFormat;
     const strides = attrInts(node, "strides");
     const pads = attrInts(node, "pads");
     const kernel = attrInts(node, "kernel_shape") orelse return error.InvalidHeader;
+    const spatial = rank - 2;
+    if (kernel.len < spatial) return error.DimensionMismatch;
+    if (strides) |ss| if (ss.len < spatial) return error.DimensionMismatch;
+    if (pads) |pp| if (pp.len < spatial) return error.DimensionMismatch;
     const n_batch = x.shape[0];
     const c_in = x.shape[1];
     const c_out = w.shape[0];
+    if (group < 1 or c_in % @as(usize, @intCast(group)) != 0) return error.DimensionMismatch;
     if (w.shape[1] != c_in / @as(usize, @intCast(group))) return error.DimensionMismatch;
+    if (w.kind != .f32) return error.UnsupportedFormat;
     var out_shape: [6]usize = undefined;
     out_shape[0] = n_batch;
     out_shape[1] = c_out;
     for (0..rank - 2) |i| {
         const in_d = x.shape[2 + i];
+        if (kernel[i] < 1) return error.DimensionMismatch;
         const kd: usize = @intCast(kernel[i]);
         const sd: usize = if (strides) |ss| @intCast(ss[i]) else 1;
+        if (sd == 0) return error.DimensionMismatch;
         const pd: usize = if (pads) |pp| @intCast(pp[i]) else 0;
+        if (in_d + 2 * pd < kd) return error.DimensionMismatch;
         out_shape[2 + i] = (in_d + 2 * pd - kd) / sd + 1;
     }
     const out = try newF32(alloc, out_shape[0..rank]);
