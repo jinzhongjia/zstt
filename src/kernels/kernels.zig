@@ -487,24 +487,14 @@ pub fn matMulBlockBf16(a: []const f32, k: usize, n: usize, w: dt.TensorView, bia
 /// elements (64 KiB, L1/L2 resident) and at most the 4-wide tile width.
 pub fn q8PanelCols(k: usize) usize {
     if (k == 0) return 4;
-    return @max(1, @min(4, 16384 / k));
+    return @max(1, @min(4, q8PanelMaxElems / k));
 }
 
-const Q8PanelScratch = struct {
-    /// Per-thread reusable panel buffer (grows to the largest panel seen,
-    /// never shrinks during the thread's life). The panel kernel never
-    /// reenters itself on one thread, so reuse across calls is safe.
-    threadlocal var buf: []f32 = &.{};
-};
-
-fn q8PanelScratch(need: usize) ?[]f32 {
-    if (Q8PanelScratch.buf.len >= need) return Q8PanelScratch.buf[0..need];
-    if (need > (1 << 20)) return null;
-    const nb = std.heap.page_allocator.alloc(f32, need) catch return null;
-    if (Q8PanelScratch.buf.len > 0) std.heap.page_allocator.free(Q8PanelScratch.buf);
-    Q8PanelScratch.buf = nb;
-    return nb;
-}
+/// Upper bound on one panel in elements; q8PanelCols caps columns so a
+/// panel never exceeds this. The panel lives on the caller's stack: a
+/// thread-local heap buffer would outlive short-lived pool workers and
+/// leak every time a worker retired.
+const q8PanelMaxElems = 16384;
 
 /// Fused-dot fallback over a (row, col) range: dequantizes in registers, so
 /// it never needs scratch. Used for single-row ranges and when the panel
@@ -545,15 +535,12 @@ pub fn matMulBlockQ8_0(a: []const f32, k: usize, n: usize, w: dt.TensorView, bia
     }
     const blocks_per_row = k / 32;
     const panel_cols_max = q8PanelCols(k);
+    var panel_buf: [q8PanelMaxElems]f32 = undefined;
     var c = col_begin;
     while (c < col_end) {
         const cols_here = @min(panel_cols_max, col_end - c);
         const need = cols_here * k;
-        const scratch = q8PanelScratch(need) orelse {
-            matMulQ8FusedRange(a, k, n, w, bias, out, row_begin, row_end, c, c + cols_here);
-            c += cols_here;
-            continue;
-        };
+        const scratch = panel_buf[0..need];
         for (0..cols_here) |jc| {
             const dst = scratch[jc * k ..][0..k];
             const base = (c + jc) * blocks_per_row * 34;
