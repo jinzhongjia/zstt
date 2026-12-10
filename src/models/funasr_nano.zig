@@ -484,6 +484,8 @@ const lang_entries = [_]LangEntry{
     .{ .key = "malay", .name = "马来语" },
     .{ .key = "fil", .name = "菲律宾语" },
     .{ .key = "filipino", .name = "菲律宾语" },
+    .{ .key = "tl", .name = "菲律宾语" },
+    .{ .key = "tagalog", .name = "菲律宾语" },
     .{ .key = "ar", .name = "阿拉伯语" },
     .{ .key = "arabic", .name = "阿拉伯语" },
     .{ .key = "hi", .name = "印地语" },
@@ -529,13 +531,20 @@ const lang_entries = [_]LangEntry{
 };
 
 fn mappedLanguage(lang: []const u8) ?[]const u8 {
-    var code = lang;
-    if (lang.len > 2 and lang[2] == '-') code = lang[0..2];
-    for (lang_entries) |e| {
-        if (std.ascii.eqlIgnoreCase(code, e.key)) return e.name;
-    }
+    // Match the complete spelling first (`filipino`, `cantonese`, ...),
+    // then the BCP-47 base subtag. In particular, do not truncate every
+    // regional tag to two bytes. In particular, `fil-PH` must remain
+    // Filipino and three-letter bases such as `yue-Hant` must survive as
+    // Cantonese instead of falling back to auto-detection.
     for (lang_entries) |e| {
         if (std.ascii.eqlIgnoreCase(lang, e.key)) return e.name;
+    }
+    const sep = std.mem.indexOfAny(u8, lang, "-_") orelse lang.len;
+    const base = lang[0..sep];
+    if (base.len != lang.len) {
+        for (lang_entries) |e| {
+            if (std.ascii.eqlIgnoreCase(base, e.key)) return e.name;
+        }
     }
     return null;
 }
@@ -726,13 +735,11 @@ pub fn transcribe(self: *const FunAsrNanoModel, alloc: std.mem.Allocator, mel: m
 }
 
 /// Decode generated ids with the Qwen3 (GPT-2 style byte-level) BPE
-/// mapping. `Tokenizer.decode` only applies the byte mapping when its
-/// `byte_level` flag is set, which `loadTokenizerJson` fails to set for
-/// Qwen3's tokenizer.json (`pretokenizers` spelling), yielding mojibake;
-/// since this model's tokenizer is byte-level by construction, decode
-/// through the byte decoder here whenever the tokenizer is neither
-/// sentencepiece nor byte-BPE. Allocated with `tok.alloc` (like
-/// `Tokenizer.decode`).
+/// mapping. The Qwen3 tokenizer.json loader normally sets `byte_level`;
+/// keep the explicit byte-decoder fallback here as well because this
+/// model's tokenizer is byte-level by construction and older/imported
+/// token tables may not carry that flag. Allocated with `tok.alloc`
+/// (like `Tokenizer.decode`).
 fn decodeGenerated(tok: *tokenizer_mod.Tokenizer, ids: []const u32) LoadError![]u8 {
     if (tok.byte_level or tok.sentencepiece or tok.byte_bpe) {
         return tok.decode(ids);
@@ -769,6 +776,32 @@ fn decodeGenerated(tok: *tokenizer_mod.Tokenizer, ids: []const u32) LoadError![]
     return tokenizer_mod.replaceInvalidUtf8(tok.alloc, out.items) catch return error.OutOfMemory;
 }
 
+test "funasr-nano prompt covers all MLT language codes" {
+    const cases = [_]struct { code: []const u8, want: []const u8 }{
+        .{ .code = "zh", .want = "中文" }, .{ .code = "en", .want = "英文" },
+        .{ .code = "yue", .want = "粤语" }, .{ .code = "ja", .want = "日文" },
+        .{ .code = "ko", .want = "韩文" }, .{ .code = "vi", .want = "越南语" },
+        .{ .code = "id", .want = "印尼语" }, .{ .code = "th", .want = "泰语" },
+        .{ .code = "ms", .want = "马来语" }, .{ .code = "fil", .want = "菲律宾语" },
+        .{ .code = "ar", .want = "阿拉伯语" }, .{ .code = "hi", .want = "印地语" },
+        .{ .code = "bg", .want = "保加利亚语" }, .{ .code = "hr", .want = "克罗地亚语" },
+        .{ .code = "cs", .want = "捷克语" }, .{ .code = "da", .want = "丹麦语" },
+        .{ .code = "nl", .want = "荷兰语" }, .{ .code = "et", .want = "爱沙尼亚语" },
+        .{ .code = "fi", .want = "芬兰语" }, .{ .code = "el", .want = "希腊语" },
+        .{ .code = "hu", .want = "匈牙利语" }, .{ .code = "ga", .want = "爱尔兰语" },
+        .{ .code = "lv", .want = "拉脱维亚语" }, .{ .code = "lt", .want = "立陶宛语" },
+        .{ .code = "mt", .want = "马耳他语" }, .{ .code = "pl", .want = "波兰语" },
+        .{ .code = "pt", .want = "葡萄牙语" }, .{ .code = "ro", .want = "罗马尼亚语" },
+        .{ .code = "sk", .want = "斯洛伐克语" }, .{ .code = "sl", .want = "斯洛文尼亚语" },
+        .{ .code = "sv", .want = "瑞典语" },
+    };
+    try std.testing.expectEqual(@as(usize, 31), cases.len);
+    for (cases) |c| {
+        const got = mappedLanguage(c.code) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(c.want, got);
+    }
+}
+
 test "funasr-nano prompt text" {
     const a = std.testing.allocator;
     const cases = [_]struct { lang: []const u8, hotwords: []const []const u8, want: []const u8 }{
@@ -778,6 +811,10 @@ test "funasr-nano prompt text" {
         .{ .lang = "zh-CN", .hotwords = &.{}, .want = "语音转写成中文：" },
         .{ .lang = "en", .hotwords = &.{}, .want = "语音转写成英文：" },
         .{ .lang = "ja", .hotwords = &.{}, .want = "语音转写成日文：" },
+        .{ .lang = "tl", .hotwords = &.{}, .want = "语音转写成菲律宾语：" },
+        .{ .lang = "fil-PH", .hotwords = &.{}, .want = "语音转写成菲律宾语：" },
+        .{ .lang = "yue-Hant", .hotwords = &.{}, .want = "语音转写成粤语：" },
+        .{ .lang = "pt_BR", .hotwords = &.{}, .want = "语音转写成葡萄牙语：" },
         .{ .lang = "中文", .hotwords = &.{}, .want = "语音转写成中文：" },
         .{ .lang = "Chinese", .hotwords = &.{}, .want = "语音转写成中文：" },
         .{ .lang = "", .hotwords = &.{"天气"}, .want = "请结合上下文信息，更加准确地完成语音转写任务。如果没有相关信息，我们会留空。\n\n\n**上下文信息：**\n\n\n热词列表：[天气]\n语音转写：" },
@@ -1275,6 +1312,21 @@ test "funasr-nano fixture end-to-end (skipped if absent)" {
     if (platform.readFileAlloc(io, alloc, try std.fmt.allocPrint(alloc, "{s}/Qwen3-0.6B/tokenizer_config.json", .{fixture_model_dir(alloc)}))) |cbytes| {
         tokenizer_mod.mergeAddedTokens(&tok, cbytes) catch {};
     } else |_| {}
+    // The real Qwen3 tokenizer must reproduce the HF byte-level BPE ids
+    // for the hotword prompt. In particular `\n\n\n` is one regex chunk,
+    // `]\n` is one punctuation chunk, and English hotwords keep their
+    // leading-space word chunks. These ids were dumped from
+    // `Qwen3-0.6B/tokenizer.json` with transformers.
+    const seq_hw = try buildPrompt(alloc, &tok, "zh", &.{ "天气", "tribal chieftain" });
+    const want_hw = [_]u32{
+        14880, 100374, 102285, 16744, 27369, 3837, 101896, 102188, 29490, 60548,
+        105761, 46670, 61443, 88802, 1773, 107427, 110984, 3837, 107233, 99337,
+        34794, 1773, 1406, 334, 102285, 16744, 27369, 5122, 334, 1406,
+        99259, 99689, 44177, 5122, 58, 104307, 11, 39389, 521, 645,
+        723, 466, 921, 105761, 46670, 61443, 12857, 104811, 5122,
+    };
+    try std.testing.expect(seq_hw.pre.len >= want_hw.len);
+    try std.testing.expectEqualSlices(u32, want_hw[0..], seq_hw.pre[seq_hw.pre.len - want_hw.len ..]);
     // Inferred dims must equal the known Fun-ASR-Nano-2512 values.
     const dims = try inferDims(alloc, table);
     try std.testing.expectEqual(@as(usize, 50), dims.enc_num_blocks);
