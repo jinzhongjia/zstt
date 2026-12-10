@@ -162,6 +162,169 @@ fn loadDirWeights(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, table: 
     return error.InvalidHeader;
 }
 
+/// Preset inference for icefall Zipformer checkpoints that ship
+/// without a `config.json` (public training/export `pretrained.pt`
+/// directories): derive every structural field from tensor shapes.
+///
+/// Stack dims, layer counts, downsampling factors, FF dims and conv
+/// kernels come straight from tensor shapes. Head counts are solved
+/// from the shared-attention shapes (`in_proj` rows = 2*Q+P,
+/// `linear_pos` rows = P, `self_attn1.in_proj` rows = H*vhd) trying
+/// the standard Zipformer2 head dims (32/4) first. `chunk_frames` /
+/// `left_context_frames` are runtime masking parameters not present
+/// in weights at all; the preset uses 32/256 (the ZipCfg defaults,
+/// matching the sherpa streaming CTC export) validated exact on
+/// both the CTC-small and X-ASR checkpoints. Raw `model.*` weights are preferred over a
+/// training checkpoint's `model_avg.*` (which can be a degraded
+/// mid-training average); averaged-only exports still load via the
+/// loader's prefix fallback. A user-supplied `config.json` always
+/// takes precedence over this preset.
+pub fn inferZipformerConfig(alloc: std.mem.Allocator, table: st.TensorTable) LoadError!cfgmod.ModelConfig {
+    const prefix: []const u8 = blk: {
+        if (table.get("model.encoder_embed.conv.0.weight") != null) break :blk "model.";
+        if (table.get("model_avg.encoder_embed.conv.0.weight") != null) break :blk "model_avg.";
+        if (table.get("encoder_embed.conv.0.weight") != null) break :blk "";
+        return error.MissingTensor;
+    };
+    const Helper = struct {
+        alloc: std.mem.Allocator,
+        table: st.TensorTable,
+        prefix: []const u8,
+        fn view(self: @This(), suffix: []const u8) ?dt.TensorView {
+            const name = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ self.prefix, suffix }) catch return null;
+            return self.table.get(name);
+        }
+        fn named(self: @This(), full: []const u8) ?dt.TensorView {
+            return self.table.get(full);
+        }
+    };
+    const ld = Helper{ .alloc = alloc, .table = table, .prefix = prefix };
+    var zc = cfgmod.ZipCfg{
+        .chunk_frames = 32,
+        .left_context_frames = 256,
+        .feature_dim = 80,
+        .blank_id = 0,
+        .context_size = 2,
+        .use_model_avg = false,
+    };
+    var p_rows: [8]usize = @splat(0);
+    var q_rows: [8]usize = @splat(0);
+    var sa1_rows: [8]usize = @splat(0);
+    var stacks: usize = 0;
+    while (stacks < 8) : (stacks += 1) {
+        const i = stacks;
+        // Layer path: stack 0 uses `.layers.`, downsampled stacks use
+        // `.encoder.layers.` (mirrors zipformer.load naming).
+        var base: []const u8 = undefined;
+        var ds: usize = 1;
+        const lay_a = std.fmt.allocPrint(alloc, "{s}encoder.encoders.{d}.layers.0.self_attn_weights.in_proj.weight", .{ prefix, i }) catch return error.OutOfMemory;
+        const lay_b = std.fmt.allocPrint(alloc, "{s}encoder.encoders.{d}.encoder.layers.0.self_attn_weights.in_proj.weight", .{ prefix, i }) catch return error.OutOfMemory;
+        if (ld.named(lay_a) != null) {
+            base = try std.fmt.allocPrint(alloc, "encoder.encoders.{d}.layers.", .{i});
+        } else if (ld.named(lay_b) != null) {
+            base = try std.fmt.allocPrint(alloc, "encoder.encoders.{d}.encoder.layers.", .{i});
+            const ds_name = std.fmt.allocPrint(alloc, "{s}encoder.encoders.{d}.downsample.bias", .{ prefix, i }) catch return error.OutOfMemory;
+            const ds_view = table.get(ds_name) orelse return error.MissingTensor;
+            ds = ds_view.dim(0);
+            if (ds == 0) return error.DimensionMismatch;
+        } else break;
+        // Layer count.
+        var n_layers: usize = 0;
+        while (n_layers < 64) : (n_layers += 1) {
+            const nm = std.fmt.allocPrint(alloc, "{s}{s}{d}.self_attn_weights.in_proj.weight", .{ prefix, base, n_layers }) catch return error.OutOfMemory;
+            if (table.get(nm) == null) break;
+        }
+        if (n_layers == 0) break;
+        const l0 = std.fmt.allocPrint(alloc, "{s}{s}0.", .{ prefix, base }) catch return error.OutOfMemory;
+        const ff2 = ld.view(try std.fmt.allocPrint(alloc, "{s}feed_forward2.in_proj.weight", .{l0[prefix.len..]})) orelse return error.MissingTensor;
+        const attn = ld.view(try std.fmt.allocPrint(alloc, "{s}self_attn_weights.in_proj.weight", .{l0[prefix.len..]})) orelse return error.MissingTensor;
+        const linpos = ld.view(try std.fmt.allocPrint(alloc, "{s}self_attn_weights.linear_pos.weight", .{l0[prefix.len..]})) orelse return error.MissingTensor;
+        const sa1 = ld.view(try std.fmt.allocPrint(alloc, "{s}self_attn1.in_proj.weight", .{l0[prefix.len..]})) orelse return error.MissingTensor;
+        const convw = ld.view(try std.fmt.allocPrint(alloc, "{s}conv_module1.depthwise_conv.chunkwise_conv.weight", .{l0[prefix.len..]})) orelse return error.MissingTensor;
+        if (ff2.ndim != 2 or attn.ndim != 2 or linpos.ndim != 2 or sa1.ndim != 2 or convw.ndim < 3) return error.DimensionMismatch;
+        const dim = ff2.dim(1);
+        if (dim == 0 or attn.dim(1) != dim) return error.DimensionMismatch;
+        zc.encoder_dim[i] = @intCast(dim);
+        zc.num_layers[i] = @intCast(n_layers);
+        zc.ff_dim[i] = @intCast(ff2.dim(0));
+        zc.downsampling_factor[i] = @intCast(ds);
+        zc.cnn_kernel[i] = @intCast(convw.dim(2));
+        p_rows[i] = linpos.dim(0);
+        if (attn.dim(0) <= p_rows[i] or (attn.dim(0) - p_rows[i]) % 2 != 0) return error.DimensionMismatch;
+        q_rows[i] = (attn.dim(0) - p_rows[i]) / 2;
+        sa1_rows[i] = sa1.dim(0);
+        if (i == 0) {
+            zc.pos_dim = @intCast(linpos.dim(1));
+        } else if (linpos.dim(1) != zc.pos_dim) {
+            return error.DimensionMismatch;
+        }
+    }
+    if (stacks == 0) return error.MissingTensor;
+    zc.num_stacks = @intCast(stacks);
+    // Solve head counts: try standard Zipformer2 head dims first.
+    const candidates = [_][2]u32{ .{ 32, 4 }, .{ 32, 2 }, .{ 16, 4 }, .{ 16, 2 }, .{ 8, 4 }, .{ 8, 2 }, .{ 4, 4 }, .{ 4, 2 }, .{ 32, 1 }, .{ 16, 1 }, .{ 8, 1 }, .{ 4, 1 } };
+    var solved = false;
+    for (candidates) |cand| {
+        var ok = true;
+        var vhd: usize = 0;
+        var heads_tmp: [8]u32 = @splat(0);
+        for (0..stacks) |i| {
+            if (p_rows[i] % cand[1] != 0) {
+                ok = false;
+                break;
+            }
+            const h = p_rows[i] / cand[1];
+            if (h == 0 or q_rows[i] % h != 0 or q_rows[i] / h != cand[0] or sa1_rows[i] % h != 0) {
+                ok = false;
+                break;
+            }
+            const v = sa1_rows[i] / h;
+            if (v == 0) {
+                ok = false;
+                break;
+            }
+            if (vhd == 0) vhd = v;
+            if (v != vhd) {
+                ok = false;
+                break;
+            }
+            heads_tmp[i] = @intCast(h);
+        }
+        if (ok) {
+            zc.query_head_dim = cand[0];
+            zc.pos_head_dim = cand[1];
+            zc.value_head_dim = @intCast(vhd);
+            zc.num_heads = heads_tmp;
+            solved = true;
+            break;
+        }
+    }
+    if (!solved) return error.DimensionMismatch;
+    // Heads: transducer iff joiner tensors present, else CTC.
+    if (ld.view("ctc_output.1.weight")) |cw| {
+        zc.is_ctc = true;
+        zc.vocab_size = @intCast(cw.dim(0));
+        zc.has_encoder_proj = ld.view("encoder_proj.weight") != null;
+    } else {
+        const emb = ld.view("decoder.embedding.weight") orelse return error.MissingTensor;
+        const conv = ld.view("decoder.conv.weight") orelse return error.MissingTensor;
+        const jout = ld.view("joiner.output_linear.weight") orelse return error.MissingTensor;
+        if (emb.ndim < 2 or conv.ndim != 3 or jout.ndim != 2) return error.DimensionMismatch;
+        zc.is_ctc = false;
+        zc.vocab_size = @intCast(emb.dim(0));
+        zc.decoder_dim = @intCast(emb.dim(1));
+        zc.context_size = @intCast(conv.dim(2));
+        zc.joiner_dim = @intCast(jout.dim(1));
+        if (jout.dim(0) != zc.vocab_size) return error.DimensionMismatch;
+        zc.has_encoder_proj = ld.view("joiner.encoder_proj.weight") != null or ld.view("encoder_proj.weight") != null;
+    }
+    if (zc.vocab_size == 0) return error.DimensionMismatch;
+    var cfg = cfgmod.ModelConfig{ .family = .zipformer, .frontend = .{} };
+    cfg.zipformer = zc;
+    cfg.frontend.n_mels = zc.feature_dim;
+    return cfg;
+}
+
 fn loadSentencePieceForDir(io: std.Io, alloc: std.mem.Allocator, dir: []const u8) LoadError!?tokenizer_mod.Tokenizer {
     const candidates = [_][]const u8{ "chn_jpn_yue_eng_ko_spectok.bpe.model", "sensevoice.bpe.model", "tokens.bpe.model" };
     for (candidates) |name| {
@@ -262,7 +425,8 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
     if (cfg_bytes_opt == null) {
         // Native FunASR SenseVoice directory: config.yaml + model.pt + SentencePiece model.
         const yaml_path = try pathJoin(alloc, path, "config.yaml");
-        const yaml_bytes = tryReadFile(io, alloc, yaml_path) orelse return error.InvalidHeader;
+        const yaml_bytes_opt = tryReadFile(io, alloc, yaml_path);
+        if (yaml_bytes_opt) |yaml_bytes| {
         if (std.mem.indexOf(u8, yaml_bytes, "FunASRNano") != null) {
             // Native Fun-ASR-Nano directory: config.yaml + model.pt + Qwen3-0.6B/tokenizer.json.
             const fcfg = try cfgmod.parseFunAsrNanoYaml(alloc, yaml_bytes);
@@ -300,6 +464,23 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
         };
         try loadModelStructs(&eng2);
         return eng2;
+        }
+        // Preset inference for icefall Zipformer `.pt` directories
+        // shipped without config.json (see inferZipformerConfig).
+        try loadDirWeights(io, alloc, path, &table, &mapped);
+        const pcfg = inferZipformerConfig(alloc, table) catch return error.InvalidHeader;
+        const ptok = try loadTokenizerForDir(io, alloc, path);
+        var peng = Engine{
+            .io = io,
+            .alloc = alloc,
+            .table = table,
+            .config = pcfg,
+            .tokenizer = ptok,
+            .mapped = try mapped.toOwnedSlice(alloc),
+            .options = options,
+        };
+        try loadModelStructs(&peng);
+        return peng;
     }
     const cfg_bytes = cfg_bytes_opt.?;
     var cfg = try cfgmod.parseConfig(alloc, cfg_bytes);
@@ -1001,11 +1182,11 @@ fn transcribeInternal(self: *Engine, samples_in: []const f32, sample_rate: u32, 
     const alloc = arena.allocator();
     var samples = samples_in;
     if (sample_rate != 16000) {
-        samples = try wav.resampleLinear(alloc, samples_in, sample_rate, 16000);
+        samples = try wav.resample(alloc, samples_in, sample_rate, 16000);
     }
     const srate: u32 = @intCast(self.config.frontend.sample_rate);
     if (srate != 16000) {
-        samples = try wav.resampleLinear(alloc, samples, 16000, srate);
+        samples = try wav.resample(alloc, samples, 16000, srate);
     }
     const seg_len: ?usize = blk: {
         if (self.config.family == .cohere_asr_v2 and samples.len > 35 * 16000) break :blk 35 * 16000;
@@ -1365,8 +1546,35 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
             try out.print("kernels: {s}\n", .{dispatch.selectedName()});
             return;
         }
-        try out.writeAll("error: config.json not found\n");
-        return;
+        // Preset inference for Zipformer `.pt` dirs without config.json.
+        {
+            var table0 = st.TensorTable.init(alloc);
+            defer table0.deinit();
+            var mapped0: std.ArrayList(platform.Mapped) = .empty;
+            defer {
+                for (mapped0.items) |*mm| mm.deinit(alloc);
+                mapped0.deinit(alloc);
+            }
+            loadDirWeights(io, alloc, path, &table0, &mapped0) catch {
+                try out.writeAll("error: config.json not found\n");
+                return;
+            };
+            const pcfg = inferZipformerConfig(alloc, table0) catch {
+                try out.writeAll("error: config.json not found\n");
+                return;
+            };
+            try out.print("family: zipformer (preset inferred)\n", .{});
+            try out.print("stacks={d} dims=", .{pcfg.zipformer.num_stacks});
+            for (0..pcfg.zipformer.num_stacks) |i| {
+                if (i > 0) try out.writeAll(",");
+                try out.print("{d}", .{pcfg.zipformer.encoder_dim[i]});
+            }
+            try out.print(" heads={d} vocab={d} chunk={d} left={d}\n", .{
+                pcfg.zipformer.num_heads[0], pcfg.zipformer.vocab_size, pcfg.zipformer.chunk_frames, pcfg.zipformer.left_context_frames,
+            });
+            try out.print("kernels: {s}\n", .{dispatch.selectedName()});
+            return;
+        }
     };
     const cfg = try cfgmod.parseConfig(alloc, cfg_bytes);
     try out.print("family: {s}\n", .{@tagName(cfg.family)});
@@ -1444,17 +1652,32 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     var cfg_bytes = tryReadFile(io, aalloc, cfg_path);
     var native_sensevoice = false;
     var native_funasr = false;
+    var preset_cfg: ?cfgmod.ModelConfig = null;
     if (cfg_bytes == null) {
         const yaml_path = try pathJoin(aalloc, in_dir, "config.yaml");
-        const yb = tryReadFile(io, aalloc, yaml_path) orelse return error.InvalidHeader;
-        cfg_bytes = yb;
-        if (std.mem.indexOf(u8, yb, "FunASRNano") != null) {
-            native_funasr = true;
+        if (tryReadFile(io, aalloc, yaml_path)) |yb| {
+            cfg_bytes = yb;
+            if (std.mem.indexOf(u8, yb, "FunASRNano") != null) {
+                native_funasr = true;
+            } else {
+                native_sensevoice = true;
+            }
         } else {
-            native_sensevoice = true;
+            // Preset inference for Zipformer `.pt` dirs without config.json.
+            var ttable = st.TensorTable.init(aalloc);
+            defer ttable.deinit();
+            var tmapped: std.ArrayList(platform.Mapped) = .empty;
+            defer {
+                for (tmapped.items) |*mm| mm.deinit(aalloc);
+                tmapped.deinit(aalloc);
+            }
+            try loadDirWeights(io, aalloc, in_dir, &ttable, &tmapped);
+            preset_cfg = inferZipformerConfig(aalloc, ttable) catch return error.InvalidHeader;
         }
     }
-    var cfg = if (native_funasr)
+    var cfg = if (preset_cfg) |pc|
+        pc
+    else if (native_funasr)
         try cfgmod.parseFunAsrNanoYaml(aalloc, cfg_bytes.?)
     else if (native_sensevoice)
         try cfgmod.parseSenseVoiceYaml(aalloc, cfg_bytes.?)

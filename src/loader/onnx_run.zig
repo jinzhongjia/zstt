@@ -59,8 +59,9 @@ pub const OpKind = enum {
     cast, shape, gather, concat, unsqueeze, squeeze, reshape,
     transpose, softmax, log_softmax, matmul, gemm, slice, range,
     expand, constant_of_shape, tile, where,
-    equal, less_or_equal, greater_or_equal,
+    equal, less_or_equal, greater_or_equal, less,
     reduce_mean, reduce_sum, conv, gather_elements, clip,
+    identity, mod, sign, sin, cos, atan, scatter_nd, if_,
     other,
 };
 
@@ -101,6 +102,15 @@ fn opKindOf(op: []const u8) OpKind {
     if (std.mem.eql(u8, op, "Equal")) return .equal;
     if (std.mem.eql(u8, op, "LessOrEqual")) return .less_or_equal;
     if (std.mem.eql(u8, op, "GreaterOrEqual")) return .greater_or_equal;
+    if (std.mem.eql(u8, op, "Less")) return .less;
+    if (std.mem.eql(u8, op, "Identity")) return .identity;
+    if (std.mem.eql(u8, op, "Mod")) return .mod;
+    if (std.mem.eql(u8, op, "Sign")) return .sign;
+    if (std.mem.eql(u8, op, "Sin")) return .sin;
+    if (std.mem.eql(u8, op, "Cos")) return .cos;
+    if (std.mem.eql(u8, op, "Atan")) return .atan;
+    if (std.mem.eql(u8, op, "ScatterND")) return .scatter_nd;
+    if (std.mem.eql(u8, op, "If")) return .if_;
     if (std.mem.eql(u8, op, "ReduceMean")) return .reduce_mean;
     if (std.mem.eql(u8, op, "ReduceSum")) return .reduce_sum;
     if (std.mem.eql(u8, op, "Conv")) return .conv;
@@ -265,6 +275,28 @@ pub const Session = struct {
         }
     }
 
+    /// Register slots/refcounts for a subgraph's tensors (recursive
+    /// for nested branches). See start() for why captures count.
+    fn scanSubgraphRefs(self: *Session, parts: onnx.GraphParts) LoadError!void {
+        for (parts.initializers) |tp| _ = try self.ensureSlot(tp.name);
+        for (parts.inputs) |vi| _ = try self.ensureSlot(vi.name);
+        for (parts.outputs) |vi| _ = try self.ensureSlot(vi.name);
+        for (parts.nodes) |node| {
+            for (node.inputs) |in| {
+                if (in.len == 0) continue;
+                const idx = try self.ensureSlot(in);
+                self.slots.items[idx].ref_base += 1;
+            }
+            for (node.outputs) |out| {
+                if (out.len > 0) _ = try self.ensureSlot(out);
+            }
+            var ait = node.attrs.valueIterator();
+            while (ait.next()) |a| {
+                if (a.* == .g) try self.scanSubgraphRefs(a.g.*);
+            }
+        }
+    }
+
     /// Resolve all tensor names to slots, materialize initializers,
     /// precompute per-slot reference counts, bind node in/out slots and
     /// pack constant weights. Runs once; scopes of values/shapes still
@@ -299,6 +331,16 @@ pub const Session = struct {
         for (self.graph.outputs) |out| {
             const idx = try self.ensureSlot(out.name);
             self.slots.items[idx].ref_base += 1;
+        }
+        // Subgraph (If branch) node inputs are implicit captures of
+        // outer tensors: count them as consumers too, or the outer
+        // refcount release frees a captured tensor before the branch
+        // that reads it runs. Branch-local names also get slots here.
+        for (self.graph.nodes) |node| {
+            var ait = node.attrs.valueIterator();
+            while (ait.next()) |a| {
+                if (a.* == .g) try self.scanSubgraphRefs(a.g.*);
+            }
         }
         self.refreshPersistent();
         for (self.slots.items) |*sl| sl.ref = sl.ref_base;
@@ -772,6 +814,10 @@ fn scalarUnaryF(op: OpKind, x: f32) f32 {
         .tanh => std.math.tanh(x),
         .relu => @max(x, 0),
         .sqrt => @sqrt(x),
+        .sin => @sin(x),
+        .cos => @cos(x),
+        .atan => std.math.atan(x),
+        .sign => if (x > 0) @as(f32, 1) else if (x < 0) @as(f32, -1) else @as(f32, 0),
         else => x,
     };
 }
@@ -1048,7 +1094,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         s.putAt(bnd.outs, 0, out);
         return;
     }
-    if (bnd.op == .neg or bnd.op == .abs or bnd.op == .exp or bnd.op == .log or bnd.op == .sigmoid or bnd.op == .tanh or bnd.op == .relu or bnd.op == .sqrt) {
+    if (bnd.op == .neg or bnd.op == .abs or bnd.op == .exp or bnd.op == .log or bnd.op == .sigmoid or bnd.op == .tanh or bnd.op == .relu or bnd.op == .sqrt or bnd.op == .sin or bnd.op == .cos or bnd.op == .atan or bnd.op == .sign) {
         const a = try s.inAt(bnd.ins, 0);
         switch (a.kind) {
             .f32 => |v| {
@@ -1059,7 +1105,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
             .i64 => |v| {
                 const out = try newI64(alloc, a.shape);
                 const o = out.kind.i64;
-                for (v, o) |x, *y| y.* = if (bnd.op == .neg) -x else if (bnd.op == .abs) @intCast(@abs(x)) else return error.UnsupportedFormat;
+                for (v, o) |x, *y| y.* = if (bnd.op == .neg) -x else if (bnd.op == .abs) @intCast(@abs(x)) else if (bnd.op == .sign) @as(i64, if (x > 0) 1 else if (x < 0) -1 else 0) else return error.UnsupportedFormat;
                 s.putAt(bnd.outs, 0, out);
             },
         }
@@ -1782,7 +1828,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         }
         return;
     }
-    if (bnd.op == .equal or bnd.op == .less_or_equal or bnd.op == .greater_or_equal) {
+    if (bnd.op == .equal or bnd.op == .less_or_equal or bnd.op == .greater_or_equal or bnd.op == .less) {
         const a = try s.inAt(bnd.ins, 0);
         const b = try s.inAt(bnd.ins, 1);
         const out_shape = try broadcastShape(alloc, a.shape, b.shape);
@@ -1800,6 +1846,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         var bo: usize = 0;
         const is_eq = bnd.op == .equal;
         const is_le = bnd.op == .less_or_equal;
+        const is_lt = bnd.op == .less;
         switch (a.kind) {
             .f32 => {
                 const av = a.kind.f32;
@@ -1808,7 +1855,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
                 for (0..n) |e| {
                     const x = av[ao];
                     const y = bv[bo];
-                    out.kind.i64[e] = if (is_eq) @intFromBool(x == y) else if (is_le) @intFromBool(x <= y) else @intFromBool(x >= y);
+                    out.kind.i64[e] = if (is_eq) @intFromBool(x == y) else if (is_le) @intFromBool(x <= y) else if (is_lt) @intFromBool(x < y) else @intFromBool(x >= y);
                     advance(out_shape, idx, as, bs, &ao, &bo);
                 }
             },
@@ -1819,7 +1866,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
                 for (0..n) |e| {
                     const x = av[ao];
                     const y = bv[bo];
-                    out.kind.i64[e] = if (is_eq) @intFromBool(x == y) else if (is_le) @intFromBool(x <= y) else @intFromBool(x >= y);
+                    out.kind.i64[e] = if (is_eq) @intFromBool(x == y) else if (is_le) @intFromBool(x <= y) else if (is_lt) @intFromBool(x < y) else @intFromBool(x >= y);
                     advance(out_shape, idx, as, bs, &ao, &bo);
                 }
             },
@@ -1989,7 +2036,181 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         }
         return;
     }
+    if (bnd.op == .identity) {
+        const a = try s.inAt(bnd.ins, 0);
+        s.putAt(bnd.outs, 0, try cloneTensor(alloc, a));
+        return;
+    }
+    if (bnd.op == .mod) {
+        const a = try s.inAt(bnd.ins, 0);
+        const b = try s.inAt(bnd.ins, 1);
+        const fmod = attrInt(node, "fmod", 0) != 0;
+        const out_shape = try broadcastShape(alloc, a.shape, b.shape);
+        defer alloc.free(out_shape);
+        const as = try stridesFor(alloc, a.shape, out_shape);
+        defer alloc.free(as);
+        const bs = try stridesFor(alloc, b.shape, out_shape);
+        defer alloc.free(bs);
+        const idx = alloc.alloc(usize, out_shape.len) catch return error.OutOfMemory;
+        defer alloc.free(idx);
+        @memset(idx, 0);
+        var ao: usize = 0;
+        var bo: usize = 0;
+        switch (a.kind) {
+            .f32 => {
+                if (b.kind != .f32) return error.UnsupportedFormat;
+                const out = try newF32(alloc, out_shape);
+                const av = a.kind.f32;
+                const bv = b.kind.f32;
+                for (0..out.numel()) |e| {
+                    const x = av[ao];
+                    const y = bv[bo];
+                    out.kind.f32[e] = if (y == 0) 0 else if (fmod) @rem(x, y) else @mod(x, y);
+                    advance(out_shape, idx, as, bs, &ao, &bo);
+                }
+                s.putAt(bnd.outs, 0, out);
+            },
+            .i64 => {
+                if (b.kind != .i64) return error.UnsupportedFormat;
+                const out = try newI64(alloc, out_shape);
+                const av = a.kind.i64;
+                const bv = b.kind.i64;
+                for (0..out.numel()) |e| {
+                    const x = av[ao];
+                    const y = bv[bo];
+                    out.kind.i64[e] = if (y == 0) 0 else if (fmod) @rem(x, y) else @mod(x, y);
+                    advance(out_shape, idx, as, bs, &ao, &bo);
+                }
+                s.putAt(bnd.outs, 0, out);
+            },
+        }
+        return;
+    }
+    if (bnd.op == .scatter_nd) {
+        if (attrInt(node, "axis", 0) != 0) return error.UnsupportedFormat;
+        const data = try s.inAt(bnd.ins, 0);
+        const indices = try s.inAt(bnd.ins, 1);
+        const updates = try s.inAt(bnd.ins, 2);
+        if (indices.kind != .i64 or indices.shape.len == 0) return error.UnsupportedFormat;
+        const k: usize = @intCast(indices.shape[indices.shape.len - 1]);
+        if (k == 0 or k > data.shape.len) return error.DimensionMismatch;
+        var outer: usize = 1;
+        for (indices.shape[0 .. indices.shape.len - 1]) |d| outer *= d;
+        var slice: usize = 1;
+        for (data.shape[k..]) |d| slice *= d;
+        if (updates.numel() != outer * slice) return error.DimensionMismatch;
+        const idxv = indices.kind.i64;
+        switch (data.kind) {
+            .f32 => {
+                if (updates.kind != .f32) return error.UnsupportedFormat;
+                const out = try cloneTensor(alloc, data);
+                const dst = out.kind.f32;
+                const upd = updates.kind.f32;
+                for (0..outer) |q| {
+                    var off: usize = 0;
+                    for (0..k) |kk| {
+                        var ii = idxv[q * k + kk];
+                        if (ii < 0) ii += @intCast(data.shape[kk]);
+                        if (ii < 0 or ii >= @as(i64, @intCast(data.shape[kk]))) return error.DimensionMismatch;
+                        off = off * data.shape[kk] + @as(usize, @intCast(ii));
+                    }
+                    @memcpy(dst[off * slice ..][0..slice], upd[q * slice ..][0..slice]);
+                }
+                s.putAt(bnd.outs, 0, out);
+            },
+            .i64 => {
+                if (updates.kind != .i64) return error.UnsupportedFormat;
+                const out = try cloneTensor(alloc, data);
+                const dst = out.kind.i64;
+                const upd = updates.kind.i64;
+                for (0..outer) |q| {
+                    var off: usize = 0;
+                    for (0..k) |kk| {
+                        var ii = idxv[q * k + kk];
+                        if (ii < 0) ii += @intCast(data.shape[kk]);
+                        if (ii < 0 or ii >= @as(i64, @intCast(data.shape[kk]))) return error.DimensionMismatch;
+                        off = off * data.shape[kk] + @as(usize, @intCast(ii));
+                    }
+                    @memcpy(dst[off * slice ..][0..slice], upd[q * slice ..][0..slice]);
+                }
+                s.putAt(bnd.outs, 0, out);
+            },
+        }
+        return;
+    }
+    if (bnd.op == .if_) {
+        try runIf(s, node, bnd);
+        return;
+    }
     return error.UnsupportedFormat;
+}
+
+/// Execute the selected branch of an ONNX `If` node against the same
+/// slot store as the enclosing graph. Branch tensors capture outer
+/// tensors by name; branch-local slots are created on demand and
+/// freed when the If completes, with branch outputs transferred to
+/// the If node's output slots. No refcount releases happen inside a
+/// branch (captured outer tensors keep their outer refcounts).
+fn runIf(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
+    const alloc = s.alloc;
+    const cond = try s.inAt(bnd.ins, 0);
+    const cond_true: bool = switch (cond.kind) {
+        .f32 => |v| v.len > 0 and v[0] != 0,
+        .i64 => |v| v.len > 0 and v[0] != 0,
+    };
+    const branch_attr = node.attrs.get(if (cond_true) "then_branch" else "else_branch") orelse return error.UnsupportedFormat;
+    const branch: *const onnx.GraphParts = switch (branch_attr) {
+        .g => |g| g,
+        else => return error.UnsupportedFormat,
+    };
+    if (branch.outputs.len != node.outputs.len) return error.DimensionMismatch;
+    const slot_start = s.slots.items.len;
+    // Materialize branch-local initializers as persistent slots.
+    for (branch.initializers) |tp| {
+        const idx = try s.ensureSlot(tp.name);
+        if (s.slots.items[idx].tensor == null) {
+            s.slots.items[idx].tensor = try tensorFromProto(alloc, tp);
+            s.slots.items[idx].is_init = true;
+            s.slots.items[idx].persistent = true;
+        }
+    }
+    for (branch.nodes) |bnode| {
+        const ins = try alloc.alloc(i32, bnode.inputs.len);
+        defer alloc.free(ins);
+        for (bnode.inputs, 0..) |name, ii| {
+            ins[ii] = if (name.len == 0) -1 else @intCast(try s.ensureSlot(name));
+        }
+        const outs = try alloc.alloc(i32, bnode.outputs.len);
+        defer alloc.free(outs);
+        for (bnode.outputs, 0..) |name, oo| {
+            outs[oo] = if (name.len == 0) -1 else @intCast(try s.ensureSlot(name));
+        }
+        try runNode(s, bnode, .{ .op = opKindOf(bnode.op), .ins = ins, .outs = outs });
+    }
+    // Transfer branch outputs to the If output slots.
+    for (branch.outputs, bnd.outs) |bo, out_slot| {
+        if (out_slot < 0) continue;
+        const bidx = s.slot_index.get(bo.name) orelse return error.MissingTensor;
+        const bt = s.slots.items[bidx].tensor orelse return error.MissingTensor;
+        if (bidx >= slot_start and !s.slots.items[bidx].persistent) {
+            s.slots.items[bidx].tensor = null;
+            s.slots.items[@intCast(out_slot)].tensor = bt;
+        } else {
+            s.slots.items[@intCast(out_slot)].tensor = try cloneTensor(alloc, bt);
+        }
+    }
+    // Free branch-local tensors created above (transferred slots are
+    // null now; persistent initializers stay for later runs).
+    var si: usize = slot_start;
+    while (si < s.slots.items.len) : (si += 1) {
+        const sl = &s.slots.items[si];
+        if (!sl.persistent) {
+            if (sl.tensor) |t| {
+                t.deinit(alloc);
+                sl.tensor = null;
+            }
+        }
+    }
 }
 
 fn transpose2dTiled(comptime T: type, src: []const T, dst: []T, m: usize, n: usize) void {
@@ -3433,10 +3654,132 @@ test "onnx interpreter runs a small matmul graph" {
     try std.testing.expectApproxEqAbs(@as(f32, 34), y.kind.f32[1], 1e-6);
 }
 
+test "onnx interpreter If branch, identity and capture lifetime" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const empty_attrs = std.StringHashMap(onnx.Attr).init(a);
+    // then_branch: Identity xid -> tout
+    const then_nodes = [_]onnx.Node{
+        .{ .op = "Identity", .name = "id", .inputs = &.{"xid"}, .outputs = &.{"tout"}, .attrs = empty_attrs },
+    };
+    var then_parts = onnx.GraphParts{
+        .nodes = @constCast(&then_nodes),
+        .initializers = &.{},
+        .inputs = &.{},
+        .outputs = @constCast(&[_]onnx.ValueInfo{.{ .name = "tout" }}),
+    };
+    // else_branch: Constant(value_float=9) -> eout
+    var const_attrs = std.StringHashMap(onnx.Attr).init(a);
+    try const_attrs.put("value_float", .{ .f = 9.0 });
+    const else_nodes = [_]onnx.Node{
+        .{ .op = "Constant", .name = "c", .inputs = &.{}, .outputs = &.{"eout"}, .attrs = const_attrs },
+    };
+    var else_parts = onnx.GraphParts{
+        .nodes = @constCast(&else_nodes),
+        .initializers = &.{},
+        .inputs = &.{},
+        .outputs = @constCast(&[_]onnx.ValueInfo{.{ .name = "eout" }}),
+    };
+    _ = &then_parts;
+    _ = &else_parts;
+    var if_attrs = std.StringHashMap(onnx.Attr).init(a);
+    try if_attrs.put("then_branch", .{ .g = &then_parts });
+    try if_attrs.put("else_branch", .{ .g = &else_parts });
+    const nodes = [_]onnx.Node{
+        .{ .op = "Identity", .name = "id0", .inputs = &.{"x"}, .outputs = &.{"xid"}, .attrs = empty_attrs },
+        .{ .op = "If", .name = "if0", .inputs = &.{"cond"}, .outputs = &.{"y"}, .attrs = if_attrs },
+    };
+    const outs = [_]onnx.ValueInfo{.{ .name = "y" }};
+    const graph = onnx.Graph{ .nodes = @constCast(&nodes), .initializers = &.{}, .inputs = &.{}, .outputs = @constCast(&outs), .metadata = &.{}, .arena = std.heap.ArenaAllocator.init(a) };
+    var sess = try Session.init(a, graph);
+    defer sess.deinit();
+    // cond=true: Identity branch over the captured outer tensor xid.
+    {
+        const xdata = try a.dupe(f32, &.{ 2, 3 });
+        try sess.setInput("x", .{ .shape = try a.dupe(usize, &.{2}), .kind = .{ .f32 = xdata }, .owned = false });
+        const cdata = try a.dupe(i64, &.{1});
+        try sess.setInput("cond", .{ .shape = try a.dupe(usize, &.{}), .kind = .{ .i64 = cdata }, .owned = false });
+        try sess.run();
+        const y = sess.get("y").?;
+        try std.testing.expectEqualSlices(f32, &.{ 2, 3 }, y.kind.f32);
+    }
+    // cond=false: Constant branch.
+    try sess.resetRun();
+    {
+        const xdata = try a.dupe(f32, &.{ 2, 3 });
+        try sess.setInput("x", .{ .shape = try a.dupe(usize, &.{2}), .kind = .{ .f32 = xdata }, .owned = false });
+        const cdata = try a.dupe(i64, &.{0});
+        try sess.setInput("cond", .{ .shape = try a.dupe(usize, &.{}), .kind = .{ .i64 = cdata }, .owned = false });
+        try sess.run();
+        const y = sess.get("y").?;
+        try std.testing.expectEqual(@as(usize, 1), y.numel());
+        try std.testing.expectApproxEqAbs(@as(f32, 9), y.kind.f32[0], 1e-6);
+    }
+}
+
+test "onnx interpreter mod less scatter_nd and unary trig/sign" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const empty_attrs = std.StringHashMap(onnx.Attr).init(a);
+    var mod_attrs = std.StringHashMap(onnx.Attr).init(a);
+    try mod_attrs.put("fmod", .{ .i = 1 });
+    const nodes = [_]onnx.Node{
+        .{ .op = "Mod", .name = "mod", .inputs = &.{ "mi", "mj" }, .outputs = &.{"mout"}, .attrs = mod_attrs },
+        .{ .op = "Less", .name = "lt", .inputs = &.{ "lf", "lc" }, .outputs = &.{"lout"}, .attrs = empty_attrs },
+        .{ .op = "ScatterND", .name = "sc", .inputs = &.{ "sdata", "sidx", "supd" }, .outputs = &.{"sout"}, .attrs = empty_attrs },
+        .{ .op = "Sin", .name = "sin", .inputs = &.{"ux"}, .outputs = &.{"s1"}, .attrs = empty_attrs },
+        .{ .op = "Cos", .name = "cos", .inputs = &.{"s1"}, .outputs = &.{"nout"}, .attrs = empty_attrs },
+        .{ .op = "Atan", .name = "atan", .inputs = &.{"ux"}, .outputs = &.{"aout"}, .attrs = empty_attrs },
+        .{ .op = "Sign", .name = "sign", .inputs = &.{"ux"}, .outputs = &.{"sgout"}, .attrs = empty_attrs },
+    };
+    const inits = [_]onnx.TensorProto{
+        .{ .name = "lc", .dims = &.{1}, .dtype = 1, .floats = &.{3.0} },
+        .{ .name = "sdata", .dims = &.{ 3, 2 }, .dtype = 1, .floats = &.{ 0, 0, 0, 0, 0, 0 } },
+        .{ .name = "supd", .dims = &.{ 1, 2 }, .dtype = 1, .floats = &.{ 9, 8 } },
+    };
+    const outs = [_]onnx.ValueInfo{ .{ .name = "mout" }, .{ .name = "lout" }, .{ .name = "sout" }, .{ .name = "nout" }, .{ .name = "aout" }, .{ .name = "sgout" } };
+    const graph = onnx.Graph{ .nodes = @constCast(&nodes), .initializers = @constCast(&inits), .inputs = &.{}, .outputs = @constCast(&outs), .metadata = &.{}, .arena = std.heap.ArenaAllocator.init(a) };
+    var sess = try Session.init(a, graph);
+    defer sess.deinit();
+    try sess.setInput("mi", .{ .shape = try a.dupe(usize, &.{3}), .kind = .{ .i64 = try a.dupe(i64, &.{ -7, 7, 8 }) }, .owned = false });
+    try sess.setInput("mj", .{ .shape = try a.dupe(usize, &.{1}), .kind = .{ .i64 = try a.dupe(i64, &.{3}) }, .owned = false });
+    try sess.setInput("lf", .{ .shape = try a.dupe(usize, &.{3}), .kind = .{ .f32 = try a.dupe(f32, &.{ 1, 5, 3 }) }, .owned = false });
+    try sess.setInput("sidx", .{ .shape = try a.dupe(usize, &.{ 1, 1 }), .kind = .{ .i64 = try a.dupe(i64, &.{1}) }, .owned = false });
+    try sess.setInput("ux", .{ .shape = try a.dupe(usize, &.{3}), .kind = .{ .f32 = try a.dupe(f32, &.{ -2, 0, 0.5 }) }, .owned = false });
+    try sess.run();
+    // fmod=1: truncated remainder (sign of dividend).
+    try std.testing.expectEqualSlices(i64, &.{ -1, 1, 2 }, sess.get("mout").?.kind.i64);
+    try std.testing.expectEqualSlices(i64, &.{ 1, 0, 0 }, sess.get("lout").?.kind.i64);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 0, 9, 8, 0, 0 }, sess.get("sout").?.kind.f32);
+    const uxvals = [_]f32{ -2.0, 0.0, 0.5 };
+    for (sess.get("nout").?.kind.f32, &uxvals) |got, x| {
+        try std.testing.expectApproxEqAbs(@cos(@sin(x)), got, 1e-5);
+    }
+    for (sess.get("aout").?.kind.f32, &uxvals) |got, x| {
+        try std.testing.expectApproxEqAbs(std.math.atan(x), got, 1e-5);
+    }
+    try std.testing.expectEqualSlices(f32, &.{ -1, 0, 1 }, sess.get("sgout").?.kind.f32);
+}
+
 /// Local ONNX fixtures for the optional parity tests. Missing files (e.g. on
 /// CI) simply skip the test.
+/// Test-only env lookup (page allocator, small leak is fine). Returns
+/// null on freestanding/no-libc targets where env access is not
+/// available; the parity tests simply skip there.
+fn testEnv(name: []const u8) ?[]const u8 {
+    if (comptime @import("builtin").os.tag == .freestanding) return null;
+    if (comptime !@import("builtin").link_libc) return null;
+    return std.process.getEnvVarOwned(std.heap.page_allocator, name) catch null;
+}
+
 fn onnxDir() ?[]const u8 {
     if (comptime @import("builtin").os.tag == .freestanding) return null;
+    // Override with ZSTT_ONNX_DIR (dir holding encoder-160ms.onnx,
+    // decoder-160ms.onnx, chunk_feats.raw/chunk_enc.raw probes);
+    // fall back to the original macOS fixture location.
+    if (testEnv("ZSTT_ONNX_DIR")) |dir| return dir;
     return "/private/var/folders/18/56mh_8j53vj704f_cfjpwcvw0000gn/T/opencode/models/x-asr/onnx";
 }
 
