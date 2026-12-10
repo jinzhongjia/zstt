@@ -40,7 +40,15 @@ GPU only wins when GEMM work is large enough to amortize device init, buffer upl
 | Model | CPU (`--no-gpu`) | GPU auto |
 |---|---|---|
 | cohere-transcribe-2.0-nano | 0.94 s | 1.28 s |
+| cohere-transcribe-2.0 (native BF16 safetensors, 10.02 s en clip) | 3.94 s | — |
+| cohere-transcribe-2.0 (zstt Q8 GGUF, 10.02 s en clip) | 4.48 s | — |
 | Qwen3-ASR-0.6B | 3.28 s | 2.84 s |
+
+On the 10.02 s full-Cohere clip, `/usr/bin/time` reported 4.36 GiB maximum
+RSS for native BF16 (dominated by demand-mapped weight pages) and 129 MiB
+peak anonymous memory; the 2.8 GiB Q8 GGUF run reported 3.06 GiB maximum RSS
+and 100 MiB peak anonymous memory. zstt GGUF export currently emits F32 or
+Q8_0, not Q4.
 
 BF16/F16 weights are packed into blocked f32 panels per GEMM call
 (dispatch `packWeight`), eliminating repeated bf16->f32 conversion in the
@@ -123,6 +131,7 @@ tokenizer load measured at ~18 ms (not a bottleneck).
 
 - whisper-tiny: English transcript exact (auto and `--lang en`); encoder/decoder match independent NumPy references layer by layer. Frontend matches torchaudio slaney at 2.4e-05 max.
 - cohere-transcribe-2.0-nano: English and Chinese transcripts exact; generated ids match transformers reference.
+- cohere-transcribe-2.0 full: upstream's 28-sample/14-language verbatim suite matched transformers exactly for 27/28 clips with explicit language prompts and 26/28 with `--lang auto`. The explicit-language exception is upstream's known ambiguous English citation clip: zstt emits the same `Eroctive 2002.` transcript as the upstream NeMo reference rather than transformers' `(RockTiv, 2002)`. Auto-mode differences were punctuation/tokenization-only on one Arabic clip and one Japanese clip. Native BF16 and zstt Q8 GGUF both reproduced the 10.02 s English transcript exactly; `--mode clean` was smoke-validated against upstream's clean transcript on that clip.
 - Qwen3-ASR-0.6B: English and Chinese transcripts exact (auto and forced language).
 
 ## Model matrix: Moonshine / Zipformer / X-ASR (Apple M5 Pro, macOS, 4 threads)

@@ -107,8 +107,14 @@ builds are CPU-only, since Zig's built-in ELF loader cannot resolve
   suppress-token and repetition handling, auto language detection.
 - **Cohere v2**: Conv2D subsampling (SiLU, channel-major flatten), FastConformer
   encoder (Macaron FFN x0.5, QK-norm + NeoX RoPE, GLU depthwise conv with
-  folded BatchNorm), GQA decoder with encoder bridge, `verbatim` prompt.
-  Long audio is split at low-energy points near 35 s (processor-compatible).
+  folded BatchNorm), GQA decoder with encoder bridge, language prompt plus
+  `verbatim` or `clean` mode. Empty/`auto` language maps to upstream's
+  `<|unklang|>` prompt. Long audio is split at low-energy points near 35 s
+  (processor-compatible). The auxiliary CTC/alignment-head tensors in the
+  checkpoint are ignored: word timestamps and forced alignment are not part
+  of the current public text-only API. GGUF export is Q8_0/F32 only; generic
+  Q4 GGUF tensor decoding exists but there is currently no zstt Q4 exporter
+  or validated Cohere Q4 artifact.
 - **Qwen3-ASR**: per-100-frame Conv2D chunks (480ch, GELU), per-chunk
   sinusoidal positions (sin first half, cos second half), 104-token window
   attention, `ln_post/proj1/proj2`, Qwen3 LLM with Q/K RMSNorm + NeoX RoPE,
