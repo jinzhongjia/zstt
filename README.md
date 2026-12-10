@@ -1,65 +1,96 @@
 # zstt
 
-Pure-Zig offline speech-to-text engine. No third-party inference dependencies.
-Supports Whisper, Cohere Transcribe 2.0, Qwen3-ASR, Nemotron 3.5 ASR
-Streaming (FastConformer-RNNT with language prompting), SenseVoiceSmall
-(SAN-M encoder + CTC), Fun-ASR-Nano-2512 (SenseVoice encoder + adaptor +
-Qwen3-0.6B decoder), Moonshine (conv frontend + RoPE encoder-decoder) and
-Zipformer (icefall/k2 encoder with CTC or RNNT transducer heads)
-from native Hugging Face directories
-(`.safetensors` + `config.json` / `processor_config.json` + tokenizer),
-GGUF, or ONNX (X-ASR encoder/decoder/joiner through a built-in ONNX-subset
-interpreter) (zstt's own, plus the llama.cpp SenseVoice GGUF and the
-NeMo-Speech.cpp Nemotron GGUF layouts). SenseVoice also loads natively
-from its FunASR directory (`model.pt` + `config.yaml` +
-SentencePiece `.bpe.model`); Fun-ASR-Nano-2512 loads from its FunAudioLLM
-directory (`model.pt` + `config.yaml` + `Qwen3-0.6B/tokenizer.json`);
-`tools/convert_sensevoice.py` converts it to
-the safetensors layout.
-Cross-compiles to Windows, macOS, Linux (musl static), and WebAssembly.
+**zstt** is a pure-Zig, offline speech-to-text engine with no third-party inference engine dependencies. It loads model weights directly, runs optimized CPU kernels with optional Vulkan acceleration, and provides both a CLI and a small C ABI for embedding.
 
-Validated on real weights: whisper-tiny, cohere-transcribe-2.0-nano,
-Qwen3-ASR-0.6B, nemotron-3.5-asr-streaming-0.6b, SenseVoiceSmall,
-Fun-ASR-Nano-2512, Moonshine tiny/base and streaming Zipformer2 CTC Chinese produce exact
-transcripts (en/zh/ja/ko/yue as applicable) matching transformers /
-FunASR-family / sherpa-onnx references. The X-ASR Zipformer transducer
-checkpoint transcribes zh/en test audio correctly when paired with its
-matching `lang_5000` token table.
-See `docs/BENCHMARKS.md` for the sherpa-onnx comparison.
+## Highlights
 
-## Build
+- **Self-contained inference:** no PyTorch, ONNX Runtime, or Python required at runtime.
+- **Fast:** zero-copy weight mapping where supported, SIMD CPU kernels, multithreading, and optional Vulkan GEMM offload.
+- **Portable:** cross-compiles to Windows, macOS, Linux (including static musl), and WebAssembly.
+- **Embeddable:** C ABI with examples for C, Python, Go, and Rust.
+
+## Supported models
+
+- **Whisper** — validated with `whisper-tiny`; multilingual transcription with automatic language detection.
+- **Cohere Transcribe 2.0** — validated with `cohere-transcribe-2.0-nano`.
+- **Qwen3-ASR** — validated with `Qwen3-ASR-0.6B`.
+- **Nemotron 3.5 ASR** — validated with `nemotron-3.5-asr-streaming-0.6b`; streaming FastConformer-RNNT architecture with language prompting.
+- **SenseVoiceSmall** — SAN-M encoder + CTC; validated on English, Chinese, Japanese, Korean, and Cantonese.
+- **Fun-ASR-Nano-2512** — SenseVoice encoder/adaptor + Qwen3-0.6B decoder; hotwords can be used as prompt context.
+- **Moonshine** — validated with tiny and base checkpoints; raw-waveform convolutional frontend.
+- **Zipformer / X-ASR** — icefall/k2 Zipformer2 CTC and RNNT transducer checkpoints, including X-ASR ONNX deployment graphs; decode-time hotword boosting. Use the token table that matches each checkpoint.
+
+Real-weight validation compares transcripts (and, where available, intermediate tensors) against transformers, FunASR-family, or sherpa-onnx references. See [docs/DESIGN.md](docs/DESIGN.md) for model-specific implementation notes.
+
+### Weight formats
+
+- Model directories with `.safetensors` weights (single or sharded) or supported PyTorch zip checkpoints (`.pt`), plus the model config and tokenizer files.
+- Native FunASR/FunAudioLLM directories for SenseVoiceSmall and Fun-ASR-Nano-2512 (`model.pt` + `config.yaml` + tokenizer files).
+- GGUF v2/v3 inference (F32/F16/BF16/Q8_0/Q4_0/Q4_K) and zstt GGUF export (Q8_0 by default, F32 with `--f32`). The llama.cpp SenseVoice and NeMo-Speech.cpp Nemotron GGUF layouts are also recognized.
+- Built-in ONNX-subset interpreter for supported Zipformer/X-ASR encoder/decoder/joiner and CTC graphs; no ONNX Runtime dependency.
+
+## Performance snapshot
+
+Representative end-to-end measurements from [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (Apple M5 Pro, 4 threads, `ReleaseFast`; RTF = wall time / audio duration, lower is better):
+
+| Model / format | Audio | zstt | sherpa-onnx reference | Speed-up |
+|---|---:|---:|---:|---:|
+| Whisper tiny fp32 (`--trim-padding`) | en 5.46 s | 0.12 s (RTF 0.02) | 0.29 s (RTF 0.05) | ~2.4x |
+| Zipformer2 CTC small zh (`.pt`) | zh 4.05 s | 0.060 s (RTF 0.015) | 0.216 s (RTF 0.053) | ~3.6x |
+| X-ASR transducer (`.pt`) | zh 4.05 s | 0.111 s (RTF 0.028) | 0.695 s (RTF 0.172) | ~6.3x |
+| Fun-ASR-Nano-2512 (q8 GGUF) | zh 4.05 s | 0.593 s (RTF 0.147) | 1.768 s (RTF 0.437) | ~3.0x |
+
+zstt rows are CLI totals including model load; sherpa-onnx rows use its Python API and include recognizer/session creation, so a native sherpa binary would narrow the gap. The Whisper row uses `--trim-padding` to match the sherpa comparison; zstt's default is exact 30-second padding. Full methodology, CPU/GPU measurements, memory usage, and additional models are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md); the RTF chart is in [docs/perf.svg](docs/perf.svg).
+
+## Quick start
+
+Requires Zig 0.17.1.
 
 ```sh
 zig build test
 zig build -Doptimize=ReleaseFast
-./zig-out/bin/zstt transcribe --model <HF-dir|.gguf> --audio <16k.wav>
-./zig-out/bin/zstt inspect --model <HF-dir|.gguf>
-./zig-out/bin/zstt quantize --model <HF-dir> --out model.gguf
+
+./zig-out/bin/zstt transcribe --model <model-dir|model.gguf|onnx-dir> --audio <audio.wav>
 ```
 
-Targets: `x86_64-windows-gnu`, `aarch64-macos`, `x86_64-macos`,
-`x86_64-linux-musl`, `aarch64-linux-musl`, `wasm32-freestanding`, `wasm32-wasi`.
+Other commands:
 
-Options: `-Doptimize`, `-Dbuild-lib`, `-Denable-avxvnni`, `-Denable-vulkan`,
-`-Dwasm-threads`. CLI: `--threads N`, `--lang auto|xx`, `--max-tokens N`, `--hotword <text>` (repeatable, transducer models), `--hotword-boost N`,
-`--trim-padding` (Whisper: encode only the real audio frames; faster but
-prone to repetition, default is standard 30 s padding), `--no-gpu`, `--debug`.
+```sh
+./zig-out/bin/zstt inspect --model <model-dir|model.gguf>
+./zig-out/bin/zstt quantize --model <model-dir> --out model.gguf
+./zig-out/bin/zstt serve --model <model-dir>
+```
+
+Useful CLI options include `--threads N`, `--lang auto|xx`, `--max-tokens N`, `--hotword <text>` (repeatable, where supported), `--hotword-boost N`, `--trim-padding`, `--no-gpu`, and `--debug`.
+
+## Platforms and build options
+
+Cross-compile targets:
+
+- `x86_64-windows-gnu`
+- `aarch64-macos`, `x86_64-macos`
+- `x86_64-linux-musl`, `aarch64-linux-musl`
+- `wasm32-freestanding`, `wasm32-wasi`
+
+Use the standard `-Dtarget` and `-Doptimize` options for cross-compilation and optimization. Project-specific options include `-Dbuild-lib`, `-Denable-avxvnni`, `-Denable-vulkan`, and `-Dwasm-threads`. Vulkan offload is detected at runtime and falls back to CPU on failure; static musl builds are CPU-only.
 
 ## C ABI
 
-See `include/zstt.h`. Consumers: `examples/c/smoke.c` (C),
-`examples/python/ctypes_smoke.py` (ctypes), `examples/go/main.go` (cgo),
-`examples/rust/README.md` (extern declarations).
+The public header is [include/zstt.h](include/zstt.h). Examples are available for [C](examples/c/smoke.c), [Python ctypes](examples/python/ctypes_smoke.py), [Go cgo](examples/go/main.go), and [Rust](examples/rust/README.md).
 
 ```c
 zstt_engine* eng = NULL;
 zstt_engine_create("model-dir", &eng);
+
 char* text = NULL;
 zstt_transcribe_pcm(eng, samples, n, 16000, &text); /* caller owns text */
+
 zstt_free_text(text);
 zstt_engine_destroy(eng);
 ```
 
-## Design
+## Documentation
 
-See `docs/DESIGN.md`. Baseline: Zig 0.17.1.
+- [Architecture and design notes](docs/DESIGN.md)
+- [Benchmarks and reproduction steps](docs/BENCHMARKS.md)
+- [Inline assembly guidelines](docs/INLINE_ASM.md)
