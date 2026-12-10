@@ -2084,7 +2084,9 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         .sensevoice => "sensevoice",
         .fun_asr_nano => "funasr_nano",
         .moonshine => "moonshine",
-        .moonshine_streaming => "moonshine_streaming",
+        // GGUF config metadata for the nested streaming architecture is not
+        // yet implemented; fail explicitly rather than writing an unloadable artifact.
+        .moonshine_streaming => return error.UnsupportedFormat,
         .zipformer => "zipformer",
         .xasr_onnx => return error.UnsupportedFormat,
         .unknown => return error.UnsupportedFormat,

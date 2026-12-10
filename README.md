@@ -101,7 +101,7 @@ zstt_stream_finalize(stream, &text);  /* caller owns text */
 zstt_stream_destroy(stream);
 ```
 
-A stream is single-threaded and must be destroyed before its parent engine. `partial`/`finalize` greedily redecode the currently committed encoder memory; this can revise earlier partial text when new audio arrives. Encoder state is windowed, while decoder cross-attention memory necessarily grows with the current utterance (bounded by the checkpoint's 4096 adapter positions).
+A stream is single-threaded and must be destroyed before its parent engine. `partial`/`finalize` greedily redecode the currently committed encoder memory; this can revise earlier partial text when new audio arrives. Encoder state is windowed, while decoder cross-attention memory necessarily grows with the current utterance (bounded by the checkpoint's 4096 adapter positions). GGUF export is not yet supported for this nested architecture.
 
 ## Documentation
 
