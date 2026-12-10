@@ -757,6 +757,19 @@ test "detect families" {
     try std.testing.expectEqual(Family.qwen3_asr, q.family);
     try std.testing.expectEqual(@as(u32, 896), q.qwen.audio_d_model);
     try std.testing.expectEqual(@as(u32, 151936), q.qwen.vocab_size);
+    const q17 = try parseConfig(a,
+        \\{"model_type":"qwen3_asr","thinker_config":{"audio_config":{"d_model":1024,"encoder_layers":24,"num_hidden_layers":24,"encoder_attention_heads":16,"num_attention_heads":16,"downsample_hidden_size":480,"n_window":50,"num_mel_bins":128},"text_config":{"hidden_size":2048,"num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"vocab_size":151936,"rope_theta":1000000,"rms_norm_eps":0.000001}}}
+    );
+    try std.testing.expectEqual(Family.qwen3_asr, q17.family);
+    try std.testing.expectEqual(@as(u32, 1024), q17.qwen.audio_d_model);
+    try std.testing.expectEqual(@as(u32, 24), q17.qwen.audio_layers);
+    try std.testing.expectEqual(@as(u32, 16), q17.qwen.audio_heads);
+    try std.testing.expectEqual(@as(u32, 2048), q17.qwen.hidden_size);
+    try std.testing.expectEqual(@as(u32, 28), q17.qwen.text_layers);
+    try std.testing.expectEqual(@as(u32, 16), q17.qwen.text_heads);
+    try std.testing.expectEqual(@as(u32, 8), q17.qwen.text_kv_heads);
+    try std.testing.expectEqual(@as(u32, 128), q17.qwen.head_dim);
+    try std.testing.expectEqual(@as(u32, 151936), q17.qwen.vocab_size);
     try std.testing.expectError(error.InvalidConfig, parseConfig(a, "{\"model_type\":\"whisper\",\"d_model\":100,\"encoder_attention_heads\":3,\"decoder_attention_heads\":3,\"vocab_size\":100}"));
 }
 
