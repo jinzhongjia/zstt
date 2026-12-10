@@ -237,6 +237,10 @@ pub const XasrOnnx = struct {
 
     pub fn transcribe(self: *XasrOnnx, alloc: std.mem.Allocator, samples: []const f32, tok: *tokenizer_mod.Tokenizer, params: common.DecodeParams) LoadError![]const u32 {
         _ = tok;
+        const threads: usize = @intCast(params.threads);
+        self.enc.threads = threads;
+        if (self.dec) |*dec| dec.threads = threads;
+        if (self.join) |*join| join.threads = threads;
         // Streaming exports need sherpa-onnx's 0.66 s tail silence so
         // the last chunk is emitted; offline exports take the exact
         // utterance length via x_lens and must not be padded.
