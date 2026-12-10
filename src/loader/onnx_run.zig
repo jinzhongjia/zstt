@@ -2468,6 +2468,76 @@ fn sliceOp(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
     s.putAt(bnd.outs, 0, out);
 }
 
+/// Depthwise conv (one output channel per input channel), stride 1 in
+/// both spatial dims. One task = one (batch, channel, out-row): the row
+/// is seeded with bias, then each tap adds a scaled shifted input row
+/// with a vector loop over the contiguous width.
+const DepthwiseCtx = struct {
+    xv: []const f32,
+    wv: []const f32,
+    ov: []f32,
+    bias: ?[]const f32,
+    channels: usize,
+    in_h: usize,
+    in_w: usize,
+    oh: usize,
+    ow: usize,
+    kh: usize,
+    kw: usize,
+    ph: usize,
+    pw: usize,
+};
+
+fn depthwiseRow(ctx: *DepthwiseCtx, task: usize) void {
+    const V = @Vector(8, f32);
+    const ti = task % ctx.oh;
+    const tmp = task / ctx.oh;
+    const c = tmp % ctx.channels;
+    const bn = tmp / ctx.channels;
+    const out_row = ctx.ov[((bn * ctx.channels + c) * ctx.oh + ti) * ctx.ow ..][0..ctx.ow];
+    @memset(out_row, if (ctx.bias) |bv| bv[c] else 0);
+    const wk = ctx.wv[c * ctx.kh * ctx.kw ..][0..ctx.kh * ctx.kw];
+    const xchan = ctx.xv[(bn * ctx.channels + c) * ctx.in_h * ctx.in_w ..];
+    for (0..ctx.kh) |kti| {
+        const src_h = @as(i64, @intCast(ti + kti)) - @as(i64, @intCast(ctx.ph));
+        if (src_h < 0 or src_h >= @as(i64, @intCast(ctx.in_h))) continue;
+        const xrow = xchan[@as(usize, @intCast(src_h)) * ctx.in_w ..];
+        for (0..ctx.kw) |kfi| {
+            const wscalar: V = @splat(wk[kti * ctx.kw + kfi]);
+            const off = @as(i64, @intCast(kfi)) - @as(i64, @intCast(ctx.pw));
+            const fi_lo: usize = if (off < 0) @intCast(@min(@as(i64, @intCast(ctx.ow)), -off)) else 0;
+            const fi_hi: usize = blk: {
+                const lim = @as(i64, @intCast(ctx.in_w)) - off;
+                break :blk @intCast(@min(@as(i64, @intCast(ctx.ow)), @max(0, lim)));
+            };
+            if (fi_lo >= fi_hi) continue;
+            var fi = fi_lo;
+            // fi + off >= 0 by fi_lo; compute the x offset once via a
+            // signed-to-unsigned shift of the row pointer arithmetic.
+            const xoff: usize = @intCast(@as(i64, @intCast(fi)) + off);
+            while (fi + 8 <= fi_hi) : (fi += 8) {
+                const xv8: V = xrow[fi + xoff - fi_lo ..][0..8].*;
+                const ov8: V = out_row[fi..][0..8].*;
+                out_row[fi..][0..8].* = @mulAdd(V, wscalar, xv8, ov8);
+            }
+            while (fi < fi_hi) : (fi += 1) {
+                out_row[fi] += wk[kti * ctx.kw + kfi] * xrow[xoff + (fi - fi_lo)];
+            }
+        }
+    }
+}
+
+fn depthwiseConvFast(xv: []const f32, wv: []const f32, ov: []f32, bias: ?[]const f32, n_batch: usize, channels: usize, in_h: usize, in_w: usize, oh: usize, ow: usize, kh: usize, kw: usize, ph: usize, pw: usize) void {
+    var ctx = DepthwiseCtx{ .xv = xv, .wv = wv, .ov = ov, .bias = bias, .channels = channels, .in_h = in_h, .in_w = in_w, .oh = oh, .ow = ow, .kh = kh, .kw = kw, .ph = ph, .pw = pw };
+    const rows = n_batch * channels * oh;
+    const work = @as(u128, rows) * ow * kh * kw;
+    if (work < (1 << 18) or rows < 2) {
+        for (0..rows) |r| depthwiseRow(&ctx, r);
+        return;
+    }
+    pool.parRows(DepthwiseCtx, &ctx, rows, parThreads(), depthwiseRow);
+}
+
 fn convOp(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
     const alloc = s.alloc;
     const x = try s.inAt(bnd.ins, 0);
@@ -2595,6 +2665,15 @@ fn convOp(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
             return;
         }
     }
+    // Depthwise conv (group == cin == cout), unit strides: vectorized
+    // shifted-row accumulation, parallel over (batch, channel, row).
+    if (group_in == 1 and group_out == 1 and sw == 1 and sh == 1 and w.kind == .f32) {
+        const bias_slice: ?[]const f32 = if (bias) |bb| bb.kind.f32 else null;
+        depthwiseConvFast(xv, wv, ov, bias_slice, n_batch, c_in, in_h, in_w, oh, ow, kh, kw, ph, pw);
+        s.putAt(bnd.outs, 0, out);
+        return;
+    }
+
     for (0..n_batch) |bn| {
         for (0..c_out) |co| {
             const g = co / group_out;
@@ -2733,6 +2812,52 @@ test "packed gemm/gemv/conv match scalar reference on odd shapes" {
                 var acc: f32 = 0;
                 for (0..cin) |kk| acc += wv[c * cin + kk] * xv[kk * spatial + s];
                 try std.testing.expectApproxEqAbs(acc, got[c * spatial + s], 1e-4);
+            }
+        }
+    }
+}
+
+test "depthwise conv fast path matches scalar reference" {
+    const a_alloc = std.testing.allocator;
+    const cfgs = [_][8]usize{
+        .{ 2, 3, 5, 9, 2, 4, 1, 2 }, // batch,ch,oh,ow,kh,kw,ph,pw (oh/in_h derived below)
+        .{ 1, 5, 1, 17, 1, 8, 0, 3 },
+        .{ 3, 4, 7, 6, 3, 1, 2, 0 },
+    };
+    for (cfgs) |cfg| {
+        const n_batch, const ch, const oh, const ow, const kh, const kw, const ph, const pw = cfg;
+        const in_h = oh + ph * 2 - kh + 1;
+        const in_w = ow + pw * 2 - kw + 1;
+        if (in_h == 0 or in_w == 0) continue;
+        const xv = try a_alloc.alloc(f32, n_batch * ch * in_h * in_w);
+        defer a_alloc.free(xv);
+        for (xv, 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx)) * 0.41);
+        const wv = try a_alloc.alloc(f32, ch * kh * kw);
+        defer a_alloc.free(wv);
+        for (wv, 0..) |*v, idx| v.* = @cos(@as(f32, @floatFromInt(idx)) * 0.17);
+        const bias = try a_alloc.alloc(f32, ch);
+        defer a_alloc.free(bias);
+        for (bias, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(idx % 5)) * 0.1;
+        const got = try a_alloc.alloc(f32, n_batch * ch * oh * ow);
+        defer a_alloc.free(got);
+        depthwiseConvFast(xv, wv, got, bias, n_batch, ch, in_h, in_w, oh, ow, kh, kw, ph, pw);
+        for (0..n_batch) |bn| {
+            for (0..ch) |c| {
+                for (0..oh) |ti| {
+                    for (0..ow) |fi| {
+                        var acc: f32 = bias[c];
+                        for (0..kh) |kti| {
+                            const sh_ = @as(i64, @intCast(ti + kti)) - @as(i64, @intCast(ph));
+                            if (sh_ < 0 or sh_ >= @as(i64, @intCast(in_h))) continue;
+                            for (0..kw) |kfi| {
+                                const sw_ = @as(i64, @intCast(fi + kfi)) - @as(i64, @intCast(pw));
+                                if (sw_ < 0 or sw_ >= @as(i64, @intCast(in_w))) continue;
+                                acc += xv[((bn * ch + c) * in_h + @as(usize, @intCast(sh_))) * in_w + @as(usize, @intCast(sw_))] * wv[(c * kh + kti) * kw + kfi];
+                            }
+                        }
+                        try std.testing.expectApproxEqAbs(acc, got[((bn * ch + c) * oh + ti) * ow + fi], 1e-4);
+                    }
+                }
             }
         }
     }
