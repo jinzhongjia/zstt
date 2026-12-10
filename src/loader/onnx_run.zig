@@ -212,10 +212,7 @@ fn tensorFromProto(alloc: std.mem.Allocator, tp: onnx.TensorProto) LoadError!Ten
             } else return error.InvalidHeader;
             return .{ .shape = shape, .kind = .{ .i64 = data }, .owned = true };
         },
-        else => {
-            std.debug.print("onnx_run: unsupported tensor dtype {d} name '{s}'\n", .{ tp.dtype, tp.name });
-            return error.UnsupportedFormat;
-        },
+        else => return error.UnsupportedFormat,
     }
 }
 
