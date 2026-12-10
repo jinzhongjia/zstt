@@ -154,7 +154,17 @@ const Executor = struct {
 var executor: Executor = .{};
 
 fn lock(m: *std.atomic.Mutex) void {
-    while (!m.tryLock()) std.atomic.spinLoopHint();
+    var spins: usize = 0;
+    while (!m.tryLock()) {
+        std.atomic.spinLoopHint();
+        spins += 1;
+        if (spins == 64) {
+            // call_lock is held for a whole job. Pure spinning here can starve
+            // the job's own helper threads on small machines.
+            std.Thread.yield() catch {};
+            spins = 0;
+        }
+    }
 }
 
 fn runRows(job: *Job) void {
