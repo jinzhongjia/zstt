@@ -3765,14 +3765,12 @@ test "onnx interpreter mod less scatter_nd and unary trig/sign" {
 
 /// Local ONNX fixtures for the optional parity tests. Missing files (e.g. on
 /// CI) simply skip the test.
-/// Test-only env lookup (page allocator, small leak is fine). Returns
-/// null on freestanding/no-libc targets where env access is not
-/// available; the parity tests simply skip there.
+/// Test-only env lookup (page allocator, small leak is fine). Returns null on
+/// freestanding targets where env access is not available; the parity tests
+/// simply skip there.
 fn testEnv(name: []const u8) ?[]const u8 {
     if (comptime @import("builtin").os.tag == .freestanding) return null;
-    if (comptime !@import("builtin").link_libc) return null;
-    const v = std.c.getenv(@ptrCast(name.ptr)) orelse return null;
-    return std.mem.span(v);
+    return std.testing.environ.getAlloc(std.heap.page_allocator, name) catch null;
 }
 
 fn onnxDir() ?[]const u8 {
