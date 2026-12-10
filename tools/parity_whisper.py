@@ -111,7 +111,7 @@ def build_model(model_dir):
 
 
 def main():
-    exe = sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/zstt"
+    exe = sys.argv[1] if len(sys.argv) > 1 else ("zig-out/bin/zstt.exe" if os.name == "nt" else "zig-out/bin/zstt")
     if not os.path.exists(exe):
         raise SystemExit(f"zstt binary not found: {exe} (run zig build first)")
     with tempfile.TemporaryDirectory() as td:
