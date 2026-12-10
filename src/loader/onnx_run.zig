@@ -99,6 +99,8 @@ const PackKeyCtx = struct {
 pub const Session = struct {
     alloc: std.mem.Allocator,
     graph: onnx.Graph,
+    // Legacy maps kept for API compatibility; the slot table below is the
+    // authoritative tensor store during runs (env/refs stay empty).
     env: std.StringHashMap(Tensor),
     refs: std.StringHashMap(usize),
     keep: std.StringHashMap(void),
@@ -106,6 +108,30 @@ pub const Session = struct {
     packed_map: std.HashMap(PackKey, PackedWeight, PackKeyCtx, 80),
     packed_bytes: usize = 0,
     initialized: bool = false,
+
+    // Pre-bound graph: every tensor name (initializer, graph input/output,
+    // node input/output) owns a stable slot index resolved once in start().
+    // Per-run execution indexes slots directly -- no string hash lookups.
+    slots: std.ArrayList(Slot) = .empty,
+    slot_index: std.StringHashMap(usize),
+    bound_nodes: []BoundNode = &.{},
+    bound_ins: []i32 = &.{},
+    bound_outs: []i32 = &.{},
+
+    pub const Slot = struct {
+        name: []const u8,
+        tensor: ?Tensor = null,
+        ref_base: usize = 0,
+        ref: usize = 0,
+        is_init: bool = false,
+        // Initializer, or named in `keep`: never freed mid-run/reset.
+        persistent: bool = false,
+    };
+
+    pub const BoundNode = struct {
+        ins: []const i32,
+        outs: []const i32,
+    };
 
     pub fn init(alloc: std.mem.Allocator, graph: onnx.Graph) LoadError!Session {
         return .{
@@ -116,12 +142,19 @@ pub const Session = struct {
             .keep = std.StringHashMap(void).init(alloc),
             .trans_cache = std.StringHashMap([]f32).init(alloc),
             .packed_map = std.HashMap(PackKey, PackedWeight, PackKeyCtx, 80).init(alloc),
+            .slot_index = std.StringHashMap(usize).init(alloc),
         };
     }
 
     pub fn deinit(self: *Session) void {
-        var it = self.env.valueIterator();
-        while (it.next()) |t| t.deinit(self.alloc);
+        for (self.slots.items) |*sl| {
+            if (sl.tensor) |t| t.deinit(self.alloc);
+        }
+        self.slots.deinit(self.alloc);
+        self.slot_index.deinit();
+        self.alloc.free(self.bound_nodes);
+        self.alloc.free(self.bound_ins);
+        self.alloc.free(self.bound_outs);
         self.env.deinit();
         self.refs.deinit();
         self.keep.deinit();
@@ -152,30 +185,90 @@ pub const Session = struct {
         return pw;
     }
 
-    fn bumpRef(self: *Session, name: []const u8) LoadError!void {
-        if (name.len == 0) return;
-        const gop = self.refs.getOrPut(name) catch return error.OutOfMemory;
-        if (!gop.found_existing) gop.value_ptr.* = 0;
-        gop.value_ptr.* += 1;
+    fn ensureSlot(self: *Session, name: []const u8) LoadError!usize {
+        if (self.slot_index.get(name)) |idx| return idx;
+        const idx = self.slots.items.len;
+        self.slots.append(self.alloc, .{ .name = name }) catch return error.OutOfMemory;
+        self.slot_index.put(name, idx) catch return error.OutOfMemory;
+        return idx;
     }
 
-    /// Materialize initializers and compute reference counts.
+    fn slotByName(self: *Session, name: []const u8) ?*Slot {
+        const idx = self.slot_index.get(name) orelse return null;
+        return &self.slots.items[idx];
+    }
+
+    fn refreshPersistent(self: *Session) void {
+        var it = self.keep.keyIterator();
+        while (it.next()) |k| {
+            if (self.slotByName(k.*)) |sl| sl.persistent = true;
+        }
+    }
+
+    /// Resolve all tensor names to slots, materialize initializers,
+    /// precompute per-slot reference counts, bind node in/out slots and
+    /// pack constant weights. Runs once; scopes of values/shapes still
+    /// change per run(chunk) through the slots.
     pub fn start(self: *Session) LoadError!void {
+        if (self.initialized) return;
         for (self.graph.initializers) |tp| {
             const t = try tensorFromProto(self.alloc, tp);
-            self.env.put(tp.name, t) catch return error.OutOfMemory;
+            const idx = try self.ensureSlot(tp.name);
+            self.slots.items[idx].tensor = t;
+            self.slots.items[idx].is_init = true;
+            self.slots.items[idx].persistent = true;
             self.keep.put(tp.name, {}) catch return error.OutOfMemory;
         }
+        for (self.graph.inputs) |vi| _ = try self.ensureSlot(vi.name);
+        // Reference counts: +1 per node-input occurrence, +1 per graph
+        // output (so graph outputs survive the run for `get`).
+        var total_in: usize = 0;
+        var total_out: usize = 0;
         for (self.graph.nodes) |node| {
-            for (node.inputs) |in| try self.bumpRef(in);
+            total_in += node.inputs.len;
+            total_out += node.outputs.len;
+            for (node.inputs) |in| {
+                if (in.len == 0) continue;
+                const idx = try self.ensureSlot(in);
+                self.slots.items[idx].ref_base += 1;
+            }
             for (node.outputs) |out| {
-                if (out.len > 0) {
-                    const gop = self.refs.getOrPut(out) catch return error.OutOfMemory;
-                    if (!gop.found_existing) gop.value_ptr.* = 0;
-                }
+                if (out.len > 0) _ = try self.ensureSlot(out);
             }
         }
-        for (self.graph.outputs) |out| try self.bumpRef(out.name);
+        for (self.graph.outputs) |out| {
+            const idx = try self.ensureSlot(out.name);
+            self.slots.items[idx].ref_base += 1;
+        }
+        self.refreshPersistent();
+        for (self.slots.items) |*sl| sl.ref = sl.ref_base;
+
+        // Bind nodes to flat slot-index arrays.
+        const bound_nodes = try self.alloc.alloc(BoundNode, self.graph.nodes.len);
+        errdefer self.alloc.free(bound_nodes);
+        const bound_ins = try self.alloc.alloc(i32, total_in);
+        errdefer self.alloc.free(bound_ins);
+        const bound_outs = try self.alloc.alloc(i32, total_out);
+        errdefer self.alloc.free(bound_outs);
+        var ii: usize = 0;
+        var oi: usize = 0;
+        for (self.graph.nodes, 0..) |node, ni| {
+            const in0 = ii;
+            for (node.inputs) |in| {
+                bound_ins[ii] = if (in.len == 0) -1 else @intCast(self.slot_index.get(in) orelse return error.MissingTensor);
+                ii += 1;
+            }
+            const out0 = oi;
+            for (node.outputs) |out| {
+                bound_outs[oi] = if (out.len == 0) -1 else @intCast(self.slot_index.get(out) orelse return error.MissingTensor);
+                oi += 1;
+            }
+            bound_nodes[ni] = .{ .ins = bound_ins[in0..ii], .outs = bound_outs[out0..oi] };
+        }
+        self.bound_nodes = bound_nodes;
+        self.bound_ins = bound_ins;
+        self.bound_outs = bound_outs;
+
         try self.packConstantWeights();
         self.initialized = true;
     }
@@ -189,7 +282,9 @@ pub const Session = struct {
             const op = node.op;
             if (std.mem.eql(u8, op, "MatMul")) {
                 if (node.inputs.len < 2 or node.inputs[1].len == 0) continue;
-                const t = self.env.get(node.inputs[1]) orelse continue;
+                const sl = self.slotByName(node.inputs[1]) orelse continue;
+                if (!sl.is_init) continue;
+                const t = sl.tensor orelse continue;
                 if (t.kind != .f32 or t.shape.len < 2) continue;
                 const k = t.shape[t.shape.len - 2];
                 const n = t.shape[t.shape.len - 1];
@@ -199,7 +294,9 @@ pub const Session = struct {
                 _ = try self.getOrPackPacked(key, t.kind.f32);
             } else if (std.mem.eql(u8, op, "Gemm")) {
                 if (node.inputs.len < 2 or node.inputs[1].len == 0) continue;
-                const t = self.env.get(node.inputs[1]) orelse continue;
+                const sl = self.slotByName(node.inputs[1]) orelse continue;
+                if (!sl.is_init) continue;
+                const t = sl.tensor orelse continue;
                 if (t.kind != .f32 or t.shape.len != 2) continue;
                 const tb = attrInt(node, "transB", 0) != 0;
                 const k = if (tb) t.shape[1] else t.shape[0];
@@ -210,7 +307,9 @@ pub const Session = struct {
             } else if (std.mem.eql(u8, op, "Conv")) {
                 if (node.inputs.len < 2 or node.inputs[1].len == 0) continue;
                 if (!convIsTrivial1x1(node)) continue;
-                const t = self.env.get(node.inputs[1]) orelse continue;
+                const sl = self.slotByName(node.inputs[1]) orelse continue;
+                if (!sl.is_init) continue;
+                const t = sl.tensor orelse continue;
                 if (t.kind != .f32 or t.shape.len < 2) continue;
                 const co = t.shape[0];
                 const ci = t.shape[1];
@@ -222,76 +321,100 @@ pub const Session = struct {
         }
     }
 
-    /// Drop everything from the previous run except initializers, so the same
-    /// Session can execute the graph again (e.g. per streaming chunk).
+    /// Drop everything from the previous run except initializers/kept
+    /// tensors, so the same Session can execute the graph again (e.g. per
+    /// streaming chunk). Packed weights and slot bindings persist.
     pub fn resetRun(self: *Session) LoadError!void {
-        var doomed: std.ArrayList([]const u8) = .empty;
-        defer doomed.deinit(self.alloc);
-        var it = self.env.keyIterator();
-        while (it.next()) |k| {
-            if (self.keep.contains(k.*)) continue;
-            doomed.append(self.alloc, k.*) catch return error.OutOfMemory;
-        }
-        for (doomed.items) |k| {
-            if (self.env.fetchRemove(k)) |kv| kv.value.deinit(self.alloc);
-        }
-        self.refs.clearRetainingCapacity();
-        for (self.graph.nodes) |node| {
-            for (node.inputs) |in| try self.bumpRef(in);
-            for (node.outputs) |out| {
-                if (out.len > 0) {
-                    const gop = self.refs.getOrPut(out) catch return error.OutOfMemory;
-                    if (!gop.found_existing) gop.value_ptr.* = 0;
+        if (!self.initialized) try self.start();
+        self.refreshPersistent();
+        for (self.slots.items) |*sl| {
+            if (!sl.persistent) {
+                if (sl.tensor) |t| {
+                    t.deinit(self.alloc);
+                    sl.tensor = null;
                 }
             }
+            sl.ref = sl.ref_base;
         }
-        for (self.graph.outputs) |out| try self.bumpRef(out.name);
     }
 
     pub fn setInput(self: *Session, name: []const u8, t: Tensor) LoadError!void {
         if (!self.initialized) try self.start();
+        const idx = try self.ensureSlot(name);
+        const sl = &self.slots.items[idx];
+        if (sl.tensor) |old| old.deinit(self.alloc);
         // Count the graph input like one extra consumer.
-        const gop = self.refs.getOrPut(name) catch return error.OutOfMemory;
-        if (!gop.found_existing) gop.value_ptr.* = 0;
-        gop.value_ptr.* += 1;
-        self.env.put(name, t) catch return error.OutOfMemory;
+        sl.ref += 1;
+        sl.tensor = t;
     }
 
     pub fn get(self: *Session, name: []const u8) ?Tensor {
-        return self.env.get(name);
+        const sl = self.slotByName(name) orelse return null;
+        return sl.tensor;
     }
 
     fn input(self: *Session, name: []const u8) LoadError!Tensor {
         if (name.len == 0) return error.InvalidHeader;
-        return self.env.get(name) orelse error.MissingTensor;
+        const sl = self.slotByName(name) orelse return error.MissingTensor;
+        return sl.tensor orelse error.MissingTensor;
     }
 
-    fn releaseInput(self: *Session, name: []const u8) void {
-        if (name.len == 0) return;
-        const gop = self.refs.getEntry(name) orelse return;
-        if (gop.value_ptr.* > 0) gop.value_ptr.* -= 1;
-        if (gop.value_ptr.* == 0) {
-            // Initializers stay owned by the session until deinit.
-            if (self.keep.contains(name)) return;
-            if (self.env.fetchRemove(name)) |kv| kv.value.deinit(self.alloc);
+    fn inSlot(self: *Session, slot: i32) LoadError!Tensor {
+        if (slot < 0) return error.InvalidHeader;
+        return self.slots.items[@intCast(slot)].tensor orelse error.MissingTensor;
+    }
+
+    fn inAt(self: *Session, ins: []const i32, idx: usize) LoadError!Tensor {
+        return self.inSlot(ins[idx]);
+    }
+
+    fn releaseSlot(self: *Session, slot: i32) void {
+        if (slot < 0) return;
+        const sl = &self.slots.items[@intCast(slot)];
+        if (sl.ref > 0) sl.ref -= 1;
+        if (sl.ref == 0 and !sl.persistent) {
+            if (sl.tensor) |t| {
+                t.deinit(self.alloc);
+                sl.tensor = null;
+            }
         }
+    }
+
+    fn putSlot(self: *Session, slot: i32, t: Tensor) void {
+        if (slot < 0) return;
+        self.slots.items[@intCast(slot)].tensor = t;
+    }
+
+    fn putAt(self: *Session, outs: []const i32, idx: usize, t: Tensor) void {
+        self.putSlot(outs[idx], t);
     }
 
     fn putOutput(self: *Session, name: []const u8, t: Tensor) LoadError!void {
         if (name.len == 0) return;
-        self.env.put(name, t) catch return error.OutOfMemory;
+        const idx = try self.ensureSlot(name);
+        self.slots.items[idx].tensor = t;
     }
 
-    /// Run all nodes. Graph outputs stay in `env`.
+    /// True when `slot` holds an initializer tensor (constant weight).
+    fn slotIsInit(self: *Session, slot: i32) bool {
+        if (slot < 0) return false;
+        return self.slots.items[@intCast(slot)].is_init;
+    }
+
+    fn slotName(self: *Session, slot: i32) []const u8 {
+        return self.slots.items[@intCast(slot)].name;
+    }
+
+    /// Run all nodes. Graph outputs stay in their slots.
     pub fn run(self: *Session) LoadError!void {
         if (!self.initialized) try self.start();
-        for (self.graph.nodes) |node| {
-            try runNode(self, node);
-            for (node.inputs) |in| self.releaseInput(in);
+        self.refreshPersistent();
+        for (self.graph.nodes, self.bound_nodes) |node, bnd| {
+            try runNode(self, node, bnd);
+            for (bnd.ins) |slot| self.releaseSlot(slot);
         }
     }
 };
-
 fn tensorFromProto(alloc: std.mem.Allocator, tp: onnx.TensorProto) LoadError!Tensor {
     const shape = alloc.dupe(usize, tp.dims) catch return error.OutOfMemory;
     errdefer alloc.free(shape);
@@ -530,13 +653,13 @@ fn binaryI64(alloc: std.mem.Allocator, a: Tensor, b: Tensor, op: BinOp) LoadErro
 // Node dispatch
 // ---------------------------------------------------------------------------
 
-fn runNode(s: *Session, node: onnx.Node) LoadError!void {
+fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
     const alloc = s.alloc;
     const op = node.op;
     if (std.mem.eql(u8, op, "Constant")) {
         if (node.attrs.get("value")) |a| {
             switch (a) {
-                .t => |tp| try s.putOutput(node.outputs[0], try tensorFromProto(alloc, tp)),
+                .t => |tp| s.putAt(bnd.outs, 0, try tensorFromProto(alloc, tp)),
                 else => return error.UnsupportedFormat,
             }
             return;
@@ -544,42 +667,42 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
         if (node.attrs.get("value_float")) |v| {
             const out = try newF32(alloc, &.{});
             out.kind.f32[0] = v.f;
-            try s.putOutput(node.outputs[0], out);
+            s.putAt(bnd.outs, 0, out);
             return;
         }
         if (node.attrs.get("value_int")) |v| {
             const out = try newI64(alloc, &.{});
             out.kind.i64[0] = v.i;
-            try s.putOutput(node.outputs[0], out);
+            s.putAt(bnd.outs, 0, out);
             return;
         }
         if (node.attrs.get("value_floats")) |v| {
             const out = try newF32(alloc, &.{v.floats.len});
             @memcpy(out.kind.f32, v.floats);
-            try s.putOutput(node.outputs[0], out);
+            s.putAt(bnd.outs, 0, out);
             return;
         }
         if (node.attrs.get("value_ints")) |v| {
             const out = try newI64(alloc, &.{v.ints.len});
             @memcpy(out.kind.i64, v.ints);
-            try s.putOutput(node.outputs[0], out);
+            s.putAt(bnd.outs, 0, out);
             return;
         }
         return error.InvalidHeader;
     }
     if (std.mem.eql(u8, op, "Add") or std.mem.eql(u8, op, "Sub") or std.mem.eql(u8, op, "Mul") or std.mem.eql(u8, op, "Div") or std.mem.eql(u8, op, "Pow") or std.mem.eql(u8, op, "Max")) {
-        const a = try s.input(node.inputs[0]);
-        const b = try s.input(node.inputs[1]);
+        const a = try s.inAt(bnd.ins, 0);
+        const b = try s.inAt(bnd.ins, 1);
         const bop: BinOp = if (std.mem.eql(u8, op, "Add")) .add else if (std.mem.eql(u8, op, "Sub")) .sub else if (std.mem.eql(u8, op, "Mul")) .mul else if (std.mem.eql(u8, op, "Div")) .div else if (std.mem.eql(u8, op, "Pow")) .pow else .max;
         const out = switch (a.kind) {
             .f32 => try binaryF32(alloc, a, b, bop),
             .i64 => try binaryI64(alloc, a, b, bop),
         };
-        try s.putOutput(node.outputs[0], out);
+        s.putAt(bnd.outs, 0, out);
         return;
     }
     if (std.mem.eql(u8, op, "Neg") or std.mem.eql(u8, op, "Abs") or std.mem.eql(u8, op, "Exp") or std.mem.eql(u8, op, "Log") or std.mem.eql(u8, op, "Sigmoid") or std.mem.eql(u8, op, "Tanh") or std.mem.eql(u8, op, "Relu") or std.mem.eql(u8, op, "Sqrt")) {
-        const a = try s.input(node.inputs[0]);
+        const a = try s.inAt(bnd.ins, 0);
         switch (a.kind) {
             .f32 => |v| {
                 const out = try newF32(alloc, a.shape);
@@ -587,19 +710,19 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                 for (v, o) |x, *y| {
                     y.* = if (std.mem.eql(u8, op, "Neg")) -x else if (std.mem.eql(u8, op, "Abs")) @abs(x) else if (std.mem.eql(u8, op, "Exp")) @exp(x) else if (std.mem.eql(u8, op, "Log")) @log(x) else if (std.mem.eql(u8, op, "Sigmoid")) 1.0 / (1.0 + @exp(-x)) else if (std.mem.eql(u8, op, "Tanh")) std.math.tanh(x) else if (std.mem.eql(u8, op, "Relu")) @max(x, 0) else @sqrt(x);
                 }
-                try s.putOutput(node.outputs[0], out);
+                s.putAt(bnd.outs, 0, out);
             },
             .i64 => |v| {
                 const out = try newI64(alloc, a.shape);
                 const o = out.kind.i64;
                 for (v, o) |x, *y| y.* = if (std.mem.eql(u8, op, "Neg")) -x else if (std.mem.eql(u8, op, "Abs")) @intCast(@abs(x)) else return error.UnsupportedFormat;
-                try s.putOutput(node.outputs[0], out);
+                s.putAt(bnd.outs, 0, out);
             },
         }
         return;
     }
     if (std.mem.eql(u8, op, "Cast")) {
-        const a = try s.input(node.inputs[0]);
+        const a = try s.inAt(bnd.ins, 0);
         const to = attrInt(node, "to", 1);
         if (to == 1) {
             const out = try newF32(alloc, a.shape);
@@ -610,7 +733,7 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                     y.* = @floatFromInt(x);
                 },
             }
-            try s.putOutput(node.outputs[0], out);
+            s.putAt(bnd.outs, 0, out);
         } else if (to == 7 or to == 6) {
             const out = try newI64(alloc, a.shape);
             const o = out.kind.i64;
@@ -620,7 +743,7 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                 },
                 .i64 => |v| @memcpy(o, v),
             }
-            try s.putOutput(node.outputs[0], out);
+            s.putAt(bnd.outs, 0, out);
         } else if (to == 9) { // bool as i64
             const out = try newI64(alloc, a.shape);
             const o = out.kind.i64;
@@ -632,7 +755,7 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                     y.* = @intFromBool(x != 0);
                 },
             }
-            try s.putOutput(node.outputs[0], out);
+            s.putAt(bnd.outs, 0, out);
         } else if (to == 10 or to == 11) { // f16/f64 -> f32
             const out = try newF32(alloc, a.shape);
             const o = out.kind.f32;
@@ -642,12 +765,12 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                     y.* = @floatFromInt(x);
                 },
             }
-            try s.putOutput(node.outputs[0], out);
+            s.putAt(bnd.outs, 0, out);
         } else return error.UnsupportedFormat;
         return;
     }
     if (std.mem.eql(u8, op, "Shape")) {
-        const a = try s.input(node.inputs[0]);
+        const a = try s.inAt(bnd.ins, 0);
         const rank = a.shape.len;
         var start = attrInt(node, "start", 0);
         var end = attrInt(node, "end", @intCast(rank));
@@ -658,12 +781,12 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
         if (e0 < s0) return error.InvalidHeader;
         const out = try newI64(alloc, &.{e0 - s0});
         for (a.shape[s0..e0], out.kind.i64) |d, *y| y.* = @intCast(d);
-        try s.putOutput(node.outputs[0], out);
+        s.putAt(bnd.outs, 0, out);
         return;
     }
     if (std.mem.eql(u8, op, "Gather")) {
-        const a = try s.input(node.inputs[0]);
-        const idx = try s.input(node.inputs[1]);
+        const a = try s.inAt(bnd.ins, 0);
+        const idx = try s.inAt(bnd.ins, 1);
         const axis_i = attrInt(node, "axis", 0);
         const rank = a.shape.len;
         const axis: usize = if (axis_i < 0) @intCast(@as(i64, @intCast(rank)) + axis_i) else @intCast(axis_i);
@@ -690,7 +813,7 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                         @memcpy(dst[(o * nidx + q) * inner ..][0..inner], src[base..][0..inner]);
                     }
                 }
-                try s.putOutput(node.outputs[0], out);
+                s.putAt(bnd.outs, 0, out);
             },
             .i64 => {
                 const out = try newI64(alloc, out_shape);
@@ -705,7 +828,7 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                         @memcpy(dst[(o * nidx + q) * inner ..][0..inner], src[base..][0..inner]);
                     }
                 }
-                try s.putOutput(node.outputs[0], out);
+                s.putAt(bnd.outs, 0, out);
             },
         }
         return;
@@ -714,9 +837,9 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
         const axis_i = attrInt(node, "axis", 0);
         var rank: usize = 0;
         var n_in: usize = 0;
-        for (node.inputs) |in| {
-            if (in.len == 0) continue;
-            const t = try s.input(in);
+        for (bnd.ins) |slot| {
+            if (slot < 0) continue;
+            const t = try s.inSlot(slot);
             rank = t.shape.len;
             n_in += 1;
         }
@@ -724,12 +847,12 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
         const axis: usize = if (axis_i < 0) @intCast(@as(i64, @intCast(rank)) + axis_i) else @intCast(axis_i);
         const out_shape = alloc.alloc(usize, rank) catch return error.OutOfMemory;
         defer alloc.free(out_shape);
-        const first = try s.input(node.inputs[0]);
+        const first = try s.inAt(bnd.ins, 0);
         @memcpy(out_shape, first.shape);
         var axis_total: usize = first.shape[axis];
-        for (node.inputs[1..]) |in| {
-            if (in.len == 0) continue;
-            const t = try s.input(in);
+        for (bnd.ins[1..]) |slot| {
+            if (slot < 0) continue;
+            const t = try s.inSlot(slot);
             axis_total += t.shape[axis];
         }
         out_shape[axis] = axis_total;
@@ -739,39 +862,39 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
             var off: usize = 0;
             const outer = prod(out_shape[0..axis]);
             for (0..outer) |o| {
-                for (node.inputs) |in| {
-                    if (in.len == 0) continue;
-                    const t = try s.input(in);
+                for (bnd.ins) |slot| {
+                    if (slot < 0) continue;
+                    const t = try s.inSlot(slot);
                     const piece = t.shape[axis] * prod(out_shape[axis + 1 ..]);
                     @memcpy(out.kind.f32[off..][0..piece], t.kind.f32[o * piece ..][0..piece]);
                     off += piece;
                 }
             }
-            try s.putOutput(node.outputs[0], out);
+            s.putAt(bnd.outs, 0, out);
         } else {
             const out = try newI64(alloc, out_shape);
             var off: usize = 0;
             const outer = prod(out_shape[0..axis]);
             for (0..outer) |o| {
-                for (node.inputs) |in| {
-                    if (in.len == 0) continue;
-                    const t = try s.input(in);
+                for (bnd.ins) |slot| {
+                    if (slot < 0) continue;
+                    const t = try s.inSlot(slot);
                     const piece = t.shape[axis] * prod(out_shape[axis + 1 ..]);
                     @memcpy(out.kind.i64[off..][0..piece], t.kind.i64[o * piece ..][0..piece]);
                     off += piece;
                 }
             }
-            try s.putOutput(node.outputs[0], out);
+            s.putAt(bnd.outs, 0, out);
         }
         return;
     }
     if (std.mem.eql(u8, op, "Unsqueeze") or std.mem.eql(u8, op, "Squeeze")) {
-        const a = try s.input(node.inputs[0]);
+        const a = try s.inAt(bnd.ins, 0);
         var axes: []const i64 = &.{};
         if (attrInts(node, "axes")) |v| {
             axes = v;
         } else if (node.inputs.len > 1 and node.inputs[1].len > 0) {
-            axes = (try s.input(node.inputs[1])).kind.i64;
+            axes = (try s.inAt(bnd.ins, 1)).kind.i64;
         }
         if (std.mem.eql(u8, op, "Unsqueeze")) {
             const out_shape = alloc.alloc(usize, a.shape.len + axes.len) catch return error.OutOfMemory;
@@ -801,7 +924,7 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                     dst += 1;
                 }
             }
-            try s.putOutput(node.outputs[0], try reshapeTensor(alloc, a, out_shape));
+            s.putAt(bnd.outs, 0, try reshapeTensor(alloc, a, out_shape));
         } else {
             // squeeze: remove axes (dims must be 1); if axes empty remove all 1s
             var out_shape: std.ArrayList(usize) = .empty;
@@ -818,13 +941,13 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                 }
                 if (!remove) out_shape.append(alloc, d) catch return error.OutOfMemory;
             }
-            try s.putOutput(node.outputs[0], try reshapeTensor(alloc, a, out_shape.items));
+            s.putAt(bnd.outs, 0, try reshapeTensor(alloc, a, out_shape.items));
         }
         return;
     }
     if (std.mem.eql(u8, op, "Reshape")) {
-        const a = try s.input(node.inputs[0]);
-        const shp = try s.input(node.inputs[1]);
+        const a = try s.inAt(bnd.ins, 0);
+        const shp = try s.inAt(bnd.ins, 1);
         const target = alloc.alloc(usize, shp.numel()) catch return error.OutOfMemory;
         defer alloc.free(target);
         var known: usize = 1;
@@ -848,11 +971,11 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
             if (known == 0) return error.DimensionMismatch;
             target[ii] = total / known;
         } else if (known != total) return error.DimensionMismatch;
-        try s.putOutput(node.outputs[0], try reshapeTensor(alloc, a, target));
+        s.putAt(bnd.outs, 0, try reshapeTensor(alloc, a, target));
         return;
     }
     if (std.mem.eql(u8, op, "Transpose")) {
-        const a = try s.input(node.inputs[0]);
+        const a = try s.inAt(bnd.ins, 0);
         const rank = a.shape.len;
         var perm: []const i64 = undefined;
         var default_perm: [8]i64 = undefined;
@@ -898,12 +1021,12 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                 idx[q] = 0;
             }
         }
-        try s.putOutput(node.outputs[0], out);
+        s.putAt(bnd.outs, 0, out);
         return;
     }
     if (std.mem.eql(u8, op, "Softmax") or std.mem.eql(u8, op, "LogSoftmax")) {
         const is_log = std.mem.eql(u8, op, "LogSoftmax");
-        const a = try s.input(node.inputs[0]);
+        const a = try s.inAt(bnd.ins, 0);
         const axis_i = attrInt(node, "axis", -1);
         const rank = a.shape.len;
         const axis: usize = if (axis_i < 0) @intCast(@as(i64, @intCast(rank)) + axis_i) else @intCast(axis_i);
@@ -934,18 +1057,18 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                 }
             }
         }
-        try s.putOutput(node.outputs[0], out);
+        s.putAt(bnd.outs, 0, out);
         return;
     }
     if (std.mem.eql(u8, op, "MatMul")) {
-        const a = try s.input(node.inputs[0]);
-        const b = try s.input(node.inputs[1]);
-        try matmul(s, node, a, b);
+        const a = try s.inAt(bnd.ins, 0);
+        const b = try s.inAt(bnd.ins, 1);
+        try matmul(s, node, bnd, a, b);
         return;
     }
     if (std.mem.eql(u8, op, "Gemm")) {
-        const a = try s.input(node.inputs[0]);
-        const b = try s.input(node.inputs[1]);
+        const a = try s.inAt(bnd.ins, 0);
+        const b = try s.inAt(bnd.ins, 1);
         const alpha: f32 = blk: {
             const at = node.attrs.get("alpha") orelse break :blk 1.0;
             break :blk switch (at) {
@@ -976,8 +1099,8 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
             // Packed path (initializer B): the packed copy already encodes
             // the transB effective matrix, so it serves both tb values.
             const packed_b: ?PackedWeight = blk2: {
-                if (node.inputs[1].len == 0 or !s.keep.contains(node.inputs[1])) break :blk2 null;
-                const key = PackKey{ .name = node.inputs[1], .k = k, .n = n, .batch = 1, .transposed = tb };
+                if (!s.slotIsInit(bnd.ins[1])) break :blk2 null;
+                const key = PackKey{ .name = s.slotName(bnd.ins[1]), .k = k, .n = n, .batch = 1, .transposed = tb };
                 if (s.findPacked(key)) |pw| break :blk2 pw;
                 if (k * n >= 4096) break :blk2 try s.getOrPackPacked(key, bv);
                 break :blk2 null;
@@ -1027,7 +1150,7 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
             }
         }
         if (node.inputs.len > 2 and node.inputs[2].len > 0) {
-            const c = try s.input(node.inputs[2]);
+            const c = try s.inAt(bnd.ins, 2);
             const cv = c.kind.f32;
             if (c.numel() == 1) {
                 for (o) |*v| v.* += beta * cv[0];
@@ -1039,17 +1162,17 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                 for (o, cv) |*v, cval| v.* += beta * cval;
             }
         }
-        try s.putOutput(node.outputs[0], out);
+        s.putAt(bnd.outs, 0, out);
         return;
     }
     if (std.mem.eql(u8, op, "Slice")) {
-        try sliceOp(s, node);
+        try sliceOp(s, node, bnd);
         return;
     }
     if (std.mem.eql(u8, op, "Range")) {
-        const start = try s.input(node.inputs[0]);
-        const limit = try s.input(node.inputs[1]);
-        const delta = try s.input(node.inputs[2]);
+        const start = try s.inAt(bnd.ins, 0);
+        const limit = try s.inAt(bnd.ins, 1);
+        const delta = try s.inAt(bnd.ins, 2);
         if (start.kind != .i64) return error.UnsupportedFormat;
         const st0 = start.kind.i64[0];
         const li0 = limit.kind.i64[0];
@@ -1062,12 +1185,12 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
             @intCast(@max(0, @divTrunc(span + de0 + 1, de0)));
         const out = try newI64(alloc, &.{count});
         for (0..count) |i| out.kind.i64[i] = st0 + @as(i64, @intCast(i)) * de0;
-        try s.putOutput(node.outputs[0], out);
+        s.putAt(bnd.outs, 0, out);
         return;
     }
     if (std.mem.eql(u8, op, "Expand")) {
-        const a = try s.input(node.inputs[0]);
-        const shp = try s.input(node.inputs[1]);
+        const a = try s.inAt(bnd.ins, 0);
+        const shp = try s.inAt(bnd.ins, 1);
         const target = alloc.alloc(usize, shp.numel()) catch return error.OutOfMemory;
         defer alloc.free(target);
         for (shp.kind.i64, 0..) |v, i| target[i] = @intCast(v);
@@ -1099,11 +1222,11 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                 off -= strides[q] * out_shape[q];
             }
         }
-        try s.putOutput(node.outputs[0], out);
+        s.putAt(bnd.outs, 0, out);
         return;
     }
     if (std.mem.eql(u8, op, "ConstantOfShape")) {
-        const shp = try s.input(node.inputs[0]);
+        const shp = try s.inAt(bnd.ins, 0);
         const target = alloc.alloc(usize, shp.numel()) catch return error.OutOfMemory;
         defer alloc.free(target);
         for (shp.kind.i64, 0..) |v, i| target[i] = @intCast(v);
@@ -1129,17 +1252,17 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
         if (is_i64) {
             const out = try newI64(alloc, target);
             @memset(out.kind.i64, val_i);
-            try s.putOutput(node.outputs[0], out);
+            s.putAt(bnd.outs, 0, out);
         } else {
             const out = try newF32(alloc, target);
             @memset(out.kind.f32, val_f);
-            try s.putOutput(node.outputs[0], out);
+            s.putAt(bnd.outs, 0, out);
         }
         return;
     }
     if (std.mem.eql(u8, op, "Tile")) {
-        const a = try s.input(node.inputs[0]);
-        const reps = try s.input(node.inputs[1]);
+        const a = try s.inAt(bnd.ins, 0);
+        const reps = try s.inAt(bnd.ins, 1);
         const rank = @max(a.shape.len, reps.numel());
         const target = alloc.alloc(usize, rank) catch return error.OutOfMemory;
         defer alloc.free(target);
@@ -1185,13 +1308,13 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                 idx[q] = 0;
             }
         }
-        try s.putOutput(node.outputs[0], out);
+        s.putAt(bnd.outs, 0, out);
         return;
     }
     if (std.mem.eql(u8, op, "Where")) {
-        const cond = try s.input(node.inputs[0]);
-        const a = try s.input(node.inputs[1]);
-        const b = try s.input(node.inputs[2]);
+        const cond = try s.inAt(bnd.ins, 0);
+        const a = try s.inAt(bnd.ins, 1);
+        const b = try s.inAt(bnd.ins, 2);
         if (cond.kind != .i64 or std.meta.activeTag(a.kind) != std.meta.activeTag(b.kind)) return error.UnsupportedFormat;
         const sh1 = try broadcastShape(alloc, cond.shape, a.shape);
         defer alloc.free(sh1);
@@ -1229,7 +1352,7 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                         bo -= bs[q] * out_shape[q];
                     }
                 }
-                try s.putOutput(node.outputs[0], out);
+                s.putAt(bnd.outs, 0, out);
             },
             .i64 => {
                 const out = try newI64(alloc, out_shape);
@@ -1252,14 +1375,14 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                         bo -= bs[q] * out_shape[q];
                     }
                 }
-                try s.putOutput(node.outputs[0], out);
+                s.putAt(bnd.outs, 0, out);
             },
         }
         return;
     }
     if (std.mem.eql(u8, op, "Equal") or std.mem.eql(u8, op, "LessOrEqual") or std.mem.eql(u8, op, "GreaterOrEqual")) {
-        const a = try s.input(node.inputs[0]);
-        const b = try s.input(node.inputs[1]);
+        const a = try s.inAt(bnd.ins, 0);
+        const b = try s.inAt(bnd.ins, 1);
         const out_shape = try broadcastShape(alloc, a.shape, b.shape);
         defer alloc.free(out_shape);
         const out = try newI64(alloc, out_shape);
@@ -1299,16 +1422,16 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                 }
             },
         }
-        try s.putOutput(node.outputs[0], out);
+        s.putAt(bnd.outs, 0, out);
         return;
     }
     if (std.mem.eql(u8, op, "ReduceMean") or std.mem.eql(u8, op, "ReduceSum")) {
-        const a = try s.input(node.inputs[0]);
+        const a = try s.inAt(bnd.ins, 0);
         var axes: []const i64 = &.{};
         if (attrInts(node, "axes")) |v| {
             axes = v;
         } else if (node.inputs.len > 1 and node.inputs[1].len > 0) {
-            axes = (try s.input(node.inputs[1])).kind.i64;
+            axes = (try s.inAt(bnd.ins, 1)).kind.i64;
         }
         const keep = attrInt(node, "keepdims", 1) != 0;
         var mask_buf: [16]bool = @splat(false);
@@ -1372,16 +1495,16 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
             };
             for (o) |*ov| ov.* /= @floatFromInt(denom);
         }
-        try s.putOutput(node.outputs[0], out);
+        s.putAt(bnd.outs, 0, out);
         return;
     }
     if (std.mem.eql(u8, op, "Conv")) {
-        try convOp(s, node);
+        try convOp(s, node, bnd);
         return;
     }
     if (std.mem.eql(u8, op, "GatherElements")) {
-        const a = try s.input(node.inputs[0]);
-        const idx = try s.input(node.inputs[1]);
+        const a = try s.inAt(bnd.ins, 0);
+        const idx = try s.inAt(bnd.ins, 1);
         const axis_i = attrInt(node, "axis", 0);
         const rank = a.shape.len;
         const axis: usize = if (axis_i < 0) @intCast(@as(i64, @intCast(rank)) + axis_i) else @intCast(axis_i);
@@ -1431,11 +1554,11 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
                 ii[q] = 0;
             }
         }
-        try s.putOutput(node.outputs[0], out);
+        s.putAt(bnd.outs, 0, out);
         return;
     }
     if (std.mem.eql(u8, op, "Clip")) {
-        const a = try s.input(node.inputs[0]);
+        const a = try s.inAt(bnd.ins, 0);
         var lo: f32 = -std.math.inf(f32);
         var hi: f32 = std.math.inf(f32);
         if (node.attrs.get("min")) |m| switch (m) {
@@ -1446,20 +1569,20 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
             .f => |v| hi = v,
             else => {},
         };
-        if (node.inputs.len > 1 and node.inputs[1].len > 0) lo = scalarF(try s.input(node.inputs[1]));
-        if (node.inputs.len > 2 and node.inputs[2].len > 0) hi = scalarF(try s.input(node.inputs[2]));
+        if (node.inputs.len > 1 and node.inputs[1].len > 0) lo = scalarF(try s.inAt(bnd.ins, 1));
+        if (node.inputs.len > 2 and node.inputs[2].len > 0) hi = scalarF(try s.inAt(bnd.ins, 2));
         switch (a.kind) {
             .f32 => |v| {
                 const out = try newF32(alloc, a.shape);
                 for (v, out.kind.f32) |x, *o| o.* = @min(@max(x, lo), hi);
-                try s.putOutput(node.outputs[0], out);
+                s.putAt(bnd.outs, 0, out);
             },
             .i64 => |v| {
                 const li: i64 = if (lo == -std.math.inf(f32)) std.math.minInt(i64) else @intFromFloat(lo);
                 const hi_: i64 = if (hi == std.math.inf(f32)) std.math.maxInt(i64) else @intFromFloat(hi);
                 const out = try newI64(alloc, a.shape);
                 for (v, out.kind.i64) |x, *o| o.* = std.math.clamp(x, li, hi_);
-                try s.putOutput(node.outputs[0], out);
+                s.putAt(bnd.outs, 0, out);
             },
         }
         return;
@@ -2042,7 +2165,7 @@ fn gemvCols(a: []const f32, b: []const f32, out: []f32, K: usize, N: usize, j0: 
     }
 }
 
-fn matmul(s: *Session, node: onnx.Node, a: Tensor, b: Tensor) LoadError!void {
+fn matmul(s: *Session, node: onnx.Node, bnd: Session.BoundNode, a: Tensor, b: Tensor) LoadError!void {
     const alloc = s.alloc;
     if (a.kind != .f32 or b.kind != .f32) return error.UnsupportedFormat;
     const ar = a.shape.len;
@@ -2055,7 +2178,7 @@ fn matmul(s: *Session, node: onnx.Node, a: Tensor, b: Tensor) LoadError!void {
         if (a.shape[0] != b.shape[0]) return error.DimensionMismatch;
         const out = try newF32(alloc, &.{});
         out.kind.f32[0] = dispatch.dotF32(av, bv);
-        try s.putOutput(node.outputs[0], out);
+        s.putAt(bnd.outs, 0, out);
         return;
     }
     // vector x matrix: [K] x [...,K,N] -> [...,N]
@@ -2072,8 +2195,8 @@ fn matmul(s: *Session, node: onnx.Node, a: Tensor, b: Tensor) LoadError!void {
         const n_batch = prod(batch);
         const packed_b: ?PackedWeight = blk: {
             if (node.inputs.len < 2 or node.inputs[1].len == 0) break :blk null;
-            if (!s.keep.contains(node.inputs[1])) break :blk null;
-            const key = PackKey{ .name = node.inputs[1], .k = K, .n = N, .batch = n_batch, .transposed = false };
+            if (!s.slotIsInit(bnd.ins[1])) break :blk null;
+            const key = PackKey{ .name = s.slotName(bnd.ins[1]), .k = K, .n = N, .batch = n_batch, .transposed = false };
             if (s.findPacked(key)) |pw| break :blk pw;
             if (n_batch * K * N >= 4096) break :blk try s.getOrPackPacked(key, bv);
             break :blk null;
@@ -2085,7 +2208,7 @@ fn matmul(s: *Session, node: onnx.Node, a: Tensor, b: Tensor) LoadError!void {
                 gemvNT(av, bv[ba * K * N ..][0 .. K * N], out.kind.f32[ba * N ..][0..N], K, N);
             }
         }
-        try s.putOutput(node.outputs[0], out);
+        s.putAt(bnd.outs, 0, out);
         return;
     }
     // matrix x vector: [...,M,K] x [K] -> [...,M]
@@ -2105,7 +2228,7 @@ fn matmul(s: *Session, node: onnx.Node, a: Tensor, b: Tensor) LoadError!void {
                 out.kind.f32[ba * M + i] = dispatch.dotF32(av[(ba * M + i) * K ..][0..K], bv);
             }
         }
-        try s.putOutput(node.outputs[0], out);
+        s.putAt(bnd.outs, 0, out);
         return;
     }
     const M = a.shape[ar - 2];
@@ -2141,10 +2264,10 @@ fn matmul(s: *Session, node: onnx.Node, a: Tensor, b: Tensor) LoadError!void {
     const n_batch = prod(batch);
     const packed_b: ?PackedWeight = blk: {
         if (node.inputs.len < 2 or node.inputs[1].len == 0) break :blk null;
-        if (!s.keep.contains(node.inputs[1])) break :blk null;
+        if (!s.slotIsInit(bnd.ins[1])) break :blk null;
         // Number of KxN matrices in B as stored (batch may broadcast).
         const b_batch = prod(b.shape[0 .. br - 2]);
-        const key = PackKey{ .name = node.inputs[1], .k = K, .n = N, .batch = b_batch, .transposed = false };
+        const key = PackKey{ .name = s.slotName(bnd.ins[1]), .k = K, .n = N, .batch = b_batch, .transposed = false };
         if (s.findPacked(key)) |pw| break :blk pw;
         if (b_batch * K * N >= 4096) break :blk try s.getOrPackPacked(key, bv);
         break :blk null;
@@ -2180,12 +2303,12 @@ fn matmul(s: *Session, node: onnx.Node, a: Tensor, b: Tensor) LoadError!void {
             oo -= os[q] * batch[q];
         }
     }
-    try s.putOutput(node.outputs[0], out);
+    s.putAt(bnd.outs, 0, out);
 }
 
-fn sliceOp(s: *Session, node: onnx.Node) LoadError!void {
+fn sliceOp(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
     const alloc = s.alloc;
-    const a = try s.input(node.inputs[0]);
+    const a = try s.inAt(bnd.ins, 0);
     const rank = a.shape.len;
     var starts_v: []const i64 = undefined;
     var ends_v: []const i64 = undefined;
@@ -2194,16 +2317,16 @@ fn sliceOp(s: *Session, node: onnx.Node) LoadError!void {
     var tmp_axes: [16]i64 = undefined;
     var tmp_steps: [16]i64 = undefined;
     if (node.inputs.len > 1 and node.inputs[1].len > 0) {
-        starts_v = (try s.input(node.inputs[1])).kind.i64;
-        ends_v = (try s.input(node.inputs[2])).kind.i64;
+        starts_v = (try s.inAt(bnd.ins, 1)).kind.i64;
+        ends_v = (try s.inAt(bnd.ins, 2)).kind.i64;
         if (node.inputs.len > 3 and node.inputs[3].len > 0) {
-            axes_v = (try s.input(node.inputs[3])).kind.i64;
+            axes_v = (try s.inAt(bnd.ins, 3)).kind.i64;
         } else {
             for (0..starts_v.len) |i| tmp_axes[i] = @intCast(i);
             axes_v = tmp_axes[0..starts_v.len];
         }
         if (node.inputs.len > 4 and node.inputs[4].len > 0) {
-            steps_v = (try s.input(node.inputs[4])).kind.i64;
+            steps_v = (try s.inAt(bnd.ins, 4)).kind.i64;
         } else {
             for (0..starts_v.len) |i| tmp_steps[i] = 1;
             steps_v = tmp_steps[0..starts_v.len];
@@ -2283,15 +2406,15 @@ fn sliceOp(s: *Session, node: onnx.Node) LoadError!void {
             idx[q] = 0;
         }
     }
-    try s.putOutput(node.outputs[0], out);
+    s.putAt(bnd.outs, 0, out);
 }
 
-fn convOp(s: *Session, node: onnx.Node) LoadError!void {
+fn convOp(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
     const alloc = s.alloc;
-    const x = try s.input(node.inputs[0]);
-    const w = try s.input(node.inputs[1]);
+    const x = try s.inAt(bnd.ins, 0);
+    const w = try s.inAt(bnd.ins, 1);
     const has_bias = node.inputs.len > 2 and node.inputs[2].len > 0;
-    const bias: ?Tensor = if (has_bias) try s.input(node.inputs[2]) else null;
+    const bias: ?Tensor = if (has_bias) try s.inAt(bnd.ins, 2) else null;
     if (x.kind != .f32) return error.UnsupportedFormat;
     const rank = x.shape.len;
     if (w.shape.len != rank) return error.DimensionMismatch;
@@ -2337,8 +2460,8 @@ fn convOp(s: *Session, node: onnx.Node) LoadError!void {
         if (trivial) {
             const packed_w: ?PackedWeight = blk: {
                 if (node.inputs.len < 2 or node.inputs[1].len == 0) break :blk null;
-                if (!s.keep.contains(node.inputs[1])) break :blk null;
-                const key = PackKey{ .name = node.inputs[1], .k = c_in, .n = c_out, .batch = 1, .transposed = true };
+                if (!s.slotIsInit(bnd.ins[1])) break :blk null;
+                const key = PackKey{ .name = s.slotName(bnd.ins[1]), .k = c_in, .n = c_out, .batch = 1, .transposed = true };
                 if (s.findPacked(key)) |pw| break :blk pw;
                 if (c_in * c_out >= 4096) break :blk try s.getOrPackPacked(key, wv);
                 break :blk null;
@@ -2355,7 +2478,7 @@ fn convOp(s: *Session, node: onnx.Node) LoadError!void {
                     }
                 }
             }
-            try s.putOutput(node.outputs[0], out);
+            s.putAt(bnd.outs, 0, out);
             return;
         }
     }
@@ -2408,7 +2531,7 @@ fn convOp(s: *Session, node: onnx.Node) LoadError!void {
             }
         }
     }
-    try s.putOutput(node.outputs[0], out);
+    s.putAt(bnd.outs, 0, out);
 }
 
 test "packed gemm/gemv/conv match scalar reference on odd shapes" {
