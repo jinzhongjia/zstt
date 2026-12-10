@@ -3,7 +3,8 @@
 Pure-Zig offline speech-to-text engine. No third-party inference dependencies.
 Supports Whisper, Cohere Transcribe 2.0, Qwen3-ASR, Nemotron 3.5 ASR
 Streaming (FastConformer-RNNT with language prompting), SenseVoiceSmall
-(SAN-M encoder + CTC), Moonshine (conv frontend + RoPE encoder-decoder) and
+(SAN-M encoder + CTC), Fun-ASR-Nano-2512 (SenseVoice encoder + adaptor +
+Qwen3-0.6B decoder), Moonshine (conv frontend + RoPE encoder-decoder) and
 Zipformer (icefall/k2 encoder with CTC or RNNT transducer heads)
 from native Hugging Face directories
 (`.safetensors` + `config.json` / `processor_config.json` + tokenizer),
@@ -11,13 +12,15 @@ GGUF, or ONNX (X-ASR encoder/decoder/joiner through a built-in ONNX-subset
 interpreter) (zstt's own, plus the llama.cpp SenseVoice GGUF and the
 NeMo-Speech.cpp Nemotron GGUF layouts). SenseVoice also loads natively
 from its FunASR directory (`model.pt` + `config.yaml` +
-SentencePiece `.bpe.model`); `tools/convert_sensevoice.py` converts it to
+SentencePiece `.bpe.model`); Fun-ASR-Nano-2512 loads from its FunAudioLLM
+directory (`model.pt` + `config.yaml` + `Qwen3-0.6B/tokenizer.json`);
+`tools/convert_sensevoice.py` converts it to
 the safetensors layout.
 Cross-compiles to Windows, macOS, Linux (musl static), and WebAssembly.
 
 Validated on real weights: whisper-tiny, cohere-transcribe-2.0-nano,
 Qwen3-ASR-0.6B, nemotron-3.5-asr-streaming-0.6b, SenseVoiceSmall,
-Moonshine tiny/base and streaming Zipformer2 CTC Chinese produce exact
+Fun-ASR-Nano-2512, Moonshine tiny/base and streaming Zipformer2 CTC Chinese produce exact
 transcripts (en/zh/ja/ko/yue as applicable) matching transformers /
 FunASR-family / sherpa-onnx references. The X-ASR Zipformer transducer
 checkpoint transcribes zh/en test audio correctly when paired with its
