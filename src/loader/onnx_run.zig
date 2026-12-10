@@ -177,6 +177,8 @@ pub const Session = struct {
     packed_map: std.HashMap(PackKey, PackedWeight, PackKeyCtx, 80),
     packed_bytes: usize = 0,
     initialized: bool = false,
+    /// Requested worker count for tensor kernels; 0 uses the pool default.
+    threads: usize = 0,
 
     // Pre-bound graph: every tensor name (initializer, graph input/output,
     // node input/output) owns a stable slot index resolved once in start().
@@ -724,10 +726,10 @@ fn binTask(ctx: *BinCtx, task: usize) void {
     binF32Range(ctx.op, ctx.av[start..][0..len], ctx.bv[start..][0..len], ctx.out[start..][0..len]);
 }
 
-fn binF32Equal(op: BinOp, av: []const f32, bv: []const f32, out: []f32) void {
+fn binF32Equal(op: BinOp, av: []const f32, bv: []const f32, out: []f32, threads: usize) void {
     if (out.len >= (1 << 18)) {
         var ctx = BinCtx{ .op = op, .av = av, .bv = bv, .out = out, .chunks = 16 };
-        pool.parRows(BinCtx, &ctx, 16, parThreads(), binTask);
+        pool.parRows(BinCtx, &ctx, 16, parThreads(threads), binTask);
         return;
     }
     binF32Range(op, av, bv, out);
@@ -868,7 +870,7 @@ fn unaryF32(op: OpKind, v: []const f32, o: []f32) void {
     while (i < o.len) : (i += 1) o[i] = scalarUnaryF(op, v[i]);
 }
 
-fn binaryF32(alloc: std.mem.Allocator, a: Tensor, b: Tensor, op: BinOp) LoadError!Tensor {
+fn binaryF32(alloc: std.mem.Allocator, a: Tensor, b: Tensor, op: BinOp, threads: usize) LoadError!Tensor {
     const out_shape = try broadcastShape(alloc, a.shape, b.shape);
     errdefer alloc.free(out_shape);
     const n = prod(out_shape);
@@ -877,7 +879,7 @@ fn binaryF32(alloc: std.mem.Allocator, a: Tensor, b: Tensor, op: BinOp) LoadErro
     const bv = b.kind.f32;
     // Fast paths avoiding the generic broadcast index walk.
     if (shapesEqual(a.shape, b.shape)) {
-        binF32Equal(op, av, bv, data);
+        binF32Equal(op, av, bv, data, threads);
         return .{ .shape = out_shape, .kind = .{ .f32 = data } };
     }
     if (b.numel() == 1) {
@@ -1088,7 +1090,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         const b = try s.inAt(bnd.ins, 1);
         const bop: BinOp = if (bnd.op == .add) .add else if (bnd.op == .sub) .sub else if (bnd.op == .mul) .mul else if (bnd.op == .div) .div else if (bnd.op == .pow) .pow else .max;
         const out = switch (a.kind) {
-            .f32 => try binaryF32(alloc, a, b, bop),
+            .f32 => try binaryF32(alloc, a, b, bop, s.threads),
             .i64 => try binaryI64(alloc, a, b, bop),
         };
         s.putAt(bnd.outs, 0, out);
@@ -1556,9 +1558,9 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
             if (packed_b) |pw| {
                 const pdata = pw.batchSlice(0);
                 if (m == 1) {
-                    packedGemv(av, pdata, o, k, n, alpha);
+                    packedGemv(av, pdata, o, k, n, alpha, s.threads);
                 } else if (!ta) {
-                    packedGemm(av, pdata, o, m, k, n, alpha);
+                    packedGemm(av, pdata, o, m, k, n, alpha, s.threads);
                 } else break :blk false;
                 break :blk true;
             }
@@ -1566,12 +1568,12 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
             if (ta) break :blk false;
             if (!tb) {
                 if (m == 1) {
-                    gemvNT(av, bv, o, k, n);
+                    gemvNT(av, bv, o, k, n, s.threads);
                     if (alpha != 1.0) {
                         for (o) |*v| v.* = v.* * alpha;
                     }
                 } else {
-                    gemmNTPar(av, bv, o, m, k, n);
+                    gemmNTPar(av, bv, o, m, k, n, s.threads);
                     if (alpha != 1.0) {
                         for (o) |*v| v.* = v.* * alpha;
                     }
@@ -2367,8 +2369,15 @@ fn convIsTrivial1x1(node: onnx.Node) bool {
 
 const par_threads_cap: usize = 4;
 
-fn parThreads() usize {
-    return @min(pool.defaultThreads(), par_threads_cap);
+fn parThreads(threads: usize) usize {
+    const requested = if (threads == 0) pool.defaultThreads() else threads;
+    return @min(requested, par_threads_cap);
+}
+
+test "requested ONNX worker counts are honored up to the cap" {
+    try std.testing.expectEqual(@as(usize, 1), parThreads(1));
+    try std.testing.expectEqual(@as(usize, 2), parThreads(2));
+    try std.testing.expectEqual(@as(usize, 4), parThreads(8));
 }
 
 /// 4 rows x 16 cols tile against one packed panel slab.
@@ -2489,7 +2498,7 @@ fn packedGemmTask(ctx: *PackedGemmCtx, task: usize) void {
     packedGemmPanelRows(ctx.a, ctx.pdata, ctx.out, ctx.kdim, ctx.n, ctx.alpha, p, row0, @min(row0 + 4, ctx.m));
 }
 
-fn packedGemm(a: []const f32, pdata: []const f32, out: []f32, m: usize, kdim: usize, n: usize, alpha: f32) void {
+fn packedGemm(a: []const f32, pdata: []const f32, out: []f32, m: usize, kdim: usize, n: usize, alpha: f32, threads: usize) void {
     const work = @as(u128, m) * kdim * n;
     const panels = (n + panel_cols - 1) / panel_cols;
     const row_blocks = (m + 3) / 4;
@@ -2499,7 +2508,7 @@ fn packedGemm(a: []const f32, pdata: []const f32, out: []f32, m: usize, kdim: us
         return;
     }
     var ctx = PackedGemmCtx{ .a = a, .pdata = pdata, .out = out, .m = m, .kdim = kdim, .n = n, .alpha = alpha, .row_blocks = row_blocks };
-    pool.parRows(PackedGemmCtx, &ctx, tasks, parThreads(), packedGemmTask);
+    pool.parRows(PackedGemmCtx, &ctx, tasks, parThreads(threads), packedGemmTask);
 }
 
 /// Palette of one packed panel into out[j0..] (width <= 32, padded loads).
@@ -2571,7 +2580,7 @@ fn packedGemvTask(ctx: *PackedGemvCtx, p: usize) void {
     packedGemvPanel(ctx.a, ctx.pdata[p * ctx.kdim * panel_cols ..][0..ctx.kdim * panel_cols], ctx.out, ctx.kdim, ctx.n, p, ctx.alpha);
 }
 
-fn packedGemv(a: []const f32, pdata: []const f32, out: []f32, kdim: usize, n: usize, alpha: f32) void {
+fn packedGemv(a: []const f32, pdata: []const f32, out: []f32, kdim: usize, n: usize, alpha: f32, threads: usize) void {
     const work = @as(u128, kdim) * n;
     const panels = (n + panel_cols - 1) / panel_cols;
     if (work < (1 << 16) or panels < 2) {
@@ -2579,7 +2588,7 @@ fn packedGemv(a: []const f32, pdata: []const f32, out: []f32, kdim: usize, n: us
         return;
     }
     var ctx = PackedGemvCtx{ .a = a, .pdata = pdata, .out = out, .kdim = kdim, .n = n, .alpha = alpha };
-    pool.parRows(PackedGemvCtx, &ctx, panels, parThreads(), packedGemvTask);
+    pool.parRows(PackedGemvCtx, &ctx, panels, parThreads(threads), packedGemvTask);
 }
 
 /// Packed 1x1 conv: computes out[co][s] tiles directly from W^T panels
@@ -2706,7 +2715,7 @@ fn packedConvTask(ctx: *PackedConvCtx, task: usize) void {
     packedConvPanelRows(ctx.x, ctx.pdata, ctx.out, ctx.cin, ctx.co, ctx.spatial, ctx.bias, p, s0, @min(s0 + 4, ctx.spatial));
 }
 
-fn packedConv1x1(x: []const f32, pdata: []const f32, out: []f32, cin: usize, co: usize, spatial: usize, bias: ?[]const f32) void {
+fn packedConv1x1(x: []const f32, pdata: []const f32, out: []f32, cin: usize, co: usize, spatial: usize, bias: ?[]const f32, threads: usize) void {
     const work = @as(u128, co) * spatial * cin;
     const panels = (co + panel_cols - 1) / panel_cols;
     const s_blocks = (spatial + 3) / 4;
@@ -2721,7 +2730,7 @@ fn packedConv1x1(x: []const f32, pdata: []const f32, out: []f32, cin: usize, co:
         return;
     }
     var ctx = PackedConvCtx{ .x = x, .pdata = pdata, .out = out, .cin = cin, .co = co, .spatial = spatial, .bias = bias, .s_blocks = s_blocks };
-    pool.parRows(PackedConvCtx, &ctx, tasks, parThreads(), packedConvTask);
+    pool.parRows(PackedConvCtx, &ctx, tasks, parThreads(threads), packedConvTask);
 }
 
 /// A @ B for row-major [M,K] x [K,N] (B in its native ONNX layout, N
@@ -2780,25 +2789,25 @@ fn gemmNtBlock(ctx: *GemmNtCtx, blk: usize) void {
 }
 
 /// gemmNT with row blocks spread over the pool for large dynamic-B calls.
-fn gemmNTPar(a: []const f32, b: []const f32, out: []f32, m: usize, kdim: usize, n: usize) void {
+fn gemmNTPar(a: []const f32, b: []const f32, out: []f32, m: usize, kdim: usize, n: usize, threads: usize) void {
     const work = @as(u128, m) * kdim * n;
     if (work < (1 << 20) or m < 8) {
         gemmNT(a, b, out, m, kdim, n);
         return;
     }
     var ctx = GemmNtCtx{ .a = a, .b = b, .out = out, .m = m, .kdim = kdim, .n = n };
-    pool.parRows(GemmNtCtx, &ctx, (m + 3) / 4, parThreads(), gemmNtBlock);
+    pool.parRows(GemmNtCtx, &ctx, (m + 3) / 4, parThreads(threads), gemmNtBlock);
 }
 
 /// Matrix-vector [K] x [K,N] -> [N], vectorized over the contiguous N axis.
 /// Each k-sweep covers 64 output columns with 8 independent accumulator
 /// chains, so each B cache line is used 8 times and FMA latency is hidden.
-fn gemvNT(a: []const f32, b: []const f32, out: []f32, K: usize, N: usize) void {
+fn gemvNT(a: []const f32, b: []const f32, out: []f32, K: usize, N: usize, threads: usize) void {
     // Big GEMVs are memory-bound on one core; split the columns across workers.
     const nblk = (N + 63) / 64;
     if (K * N >= (1 << 20) and nblk > 1) {
         var ctx = GemvCtx{ .a = a, .b = b, .out = out, .K = K, .N = N };
-        pool.parRows(GemvCtx, &ctx, nblk, @min(pool.defaultThreads(), 4), gemvBlockFn);
+        pool.parRows(GemvCtx, &ctx, nblk, parThreads(threads), gemvBlockFn);
         return;
     }
     gemvCols(a, b, out, K, N, 0, N);
@@ -2913,9 +2922,9 @@ fn matmul(s: *Session, node: onnx.Node, bnd: Session.BoundNode, a: Tensor, b: Te
         };
         for (0..n_batch) |ba| {
             if (packed_b) |pw| {
-                packedGemv(av, pw.batchSlice(ba), out.kind.f32[ba * N ..][0..N], K, N, 1.0);
+                packedGemv(av, pw.batchSlice(ba), out.kind.f32[ba * N ..][0..N], K, N, 1.0, s.threads);
             } else {
-                gemvNT(av, bv[ba * K * N ..][0 .. K * N], out.kind.f32[ba * N ..][0..N], K, N);
+                gemvNT(av, bv[ba * K * N ..][0 .. K * N], out.kind.f32[ba * N ..][0..N], K, N, s.threads);
             }
         }
         s.putAt(bnd.outs, 0, out);
@@ -2990,14 +2999,14 @@ fn matmul(s: *Session, node: onnx.Node, bnd: Session.BoundNode, a: Tensor, b: Te
             const b_idx = if (K * N == 0) 0 else bo / (K * N);
             const pdata = pw.batchSlice(b_idx);
             if (M == 1) {
-                packedGemv(av[ao..][0..K], pdata, out.kind.f32[oo..][0..N], K, N, 1.0);
+                packedGemv(av[ao..][0..K], pdata, out.kind.f32[oo..][0..N], K, N, 1.0, s.threads);
             } else {
-                packedGemm(av[ao..][0 .. M * K], pdata, out.kind.f32[oo..][0 .. M * N], M, K, N, 1.0);
+                packedGemm(av[ao..][0 .. M * K], pdata, out.kind.f32[oo..][0 .. M * N], M, K, N, 1.0, s.threads);
             }
         } else if (M == 1) {
-            gemvNT(av[ao..][0..K], bv[bo..][0 .. K * N], out.kind.f32[oo..][0..N], K, N);
+            gemvNT(av[ao..][0..K], bv[bo..][0 .. K * N], out.kind.f32[oo..][0..N], K, N, s.threads);
         } else {
-            gemmNTPar(av[ao..][0 .. M * K], bv[bo..][0 .. K * N], out.kind.f32[oo..][0 .. M * N], M, K, N);
+            gemmNTPar(av[ao..][0 .. M * K], bv[bo..][0 .. K * N], out.kind.f32[oo..][0 .. M * N], M, K, N, s.threads);
         }
         var q: usize = batch.len;
         while (q > 0) {
@@ -3199,7 +3208,7 @@ fn depthwiseRow(ctx: *DepthwiseCtx, task: usize) void {
     }
 }
 
-fn depthwiseConvFast(xv: []const f32, wv: []const f32, ov: []f32, bias: ?[]const f32, n_batch: usize, channels: usize, in_h: usize, in_w: usize, oh: usize, ow: usize, kh: usize, kw: usize, ph: usize, pw: usize) void {
+fn depthwiseConvFast(xv: []const f32, wv: []const f32, ov: []f32, bias: ?[]const f32, n_batch: usize, channels: usize, in_h: usize, in_w: usize, oh: usize, ow: usize, kh: usize, kw: usize, ph: usize, pw: usize, threads: usize) void {
     var ctx = DepthwiseCtx{ .xv = xv, .wv = wv, .ov = ov, .bias = bias, .channels = channels, .in_h = in_h, .in_w = in_w, .oh = oh, .ow = ow, .kh = kh, .kw = kw, .ph = ph, .pw = pw };
     const rows = n_batch * channels * oh;
     const work = @as(u128, rows) * ow * kh * kw;
@@ -3207,7 +3216,7 @@ fn depthwiseConvFast(xv: []const f32, wv: []const f32, ov: []f32, bias: ?[]const
         for (0..rows) |r| depthwiseRow(&ctx, r);
         return;
     }
-    pool.parRows(DepthwiseCtx, &ctx, rows, parThreads(), depthwiseRow);
+    pool.parRows(DepthwiseCtx, &ctx, rows, parThreads(threads), depthwiseRow);
 }
 
 fn convOp(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
@@ -3269,9 +3278,9 @@ fn convOp(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
             };
             if (packed_w) |pw| {
                 const bias_slice: ?[]const f32 = if (bias) |bb| bb.kind.f32 else null;
-                packedConv1x1(xv, pw.batchSlice(0), ov, c_in, c_out, out_spatial, bias_slice);
+                packedConv1x1(xv, pw.batchSlice(0), ov, c_in, c_out, out_spatial, bias_slice, s.threads);
             } else {
-                gemmNTPar(wv, xv, ov, c_out, c_in, out_spatial);
+                gemmNTPar(wv, xv, ov, c_out, c_in, out_spatial, s.threads);
                 if (bias) |bb| {
                     for (0..c_out) |co| {
                         const bv = bb.kind.f32[co];
@@ -3332,7 +3341,7 @@ fn convOp(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
                 }
             }
             const bias_slice: ?[]const f32 = if (bias) |bb| bb.kind.f32 else null;
-            packedConv1x1(cols, pwgt.batchSlice(0), ov, k_eff, c_out, out_spatial, bias_slice);
+            packedConv1x1(cols, pwgt.batchSlice(0), ov, k_eff, c_out, out_spatial, bias_slice, s.threads);
             s.putAt(bnd.outs, 0, out);
             return;
         }
@@ -3341,7 +3350,7 @@ fn convOp(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
     // shifted-row accumulation, parallel over (batch, channel, row).
     if (group_in == 1 and group_out == 1 and sw == 1 and sh == 1 and w.kind == .f32) {
         const bias_slice: ?[]const f32 = if (bias) |bb| bb.kind.f32 else null;
-        depthwiseConvFast(xv, wv, ov, bias_slice, n_batch, c_in, in_h, in_w, oh, ow, kh, kw, ph, pw);
+        depthwiseConvFast(xv, wv, ov, bias_slice, n_batch, c_in, in_h, in_w, oh, ow, kh, kw, ph, pw, s.threads);
         s.putAt(bnd.outs, 0, out);
         return;
     }
@@ -3402,7 +3411,7 @@ test "packed gemm/gemv/conv match scalar reference on odd shapes" {
         defer a_alloc.free(got);
         const pdata = pw.batchSlice(0);
         packedGemmSerial(av, pdata, got, m, k, n, 1.3);
-        packedGemm(av, pdata, got, m, k, n, 1.3);
+        packedGemm(av, pdata, got, m, k, n, 1.3, 0);
         for (0..m) |i| {
             for (0..n) |j| {
                 var acc: f32 = 0;
@@ -3412,7 +3421,7 @@ test "packed gemm/gemv/conv match scalar reference on odd shapes" {
         }
         if (m == 1) {
             packedGemvSerial(av, pdata, got, k, n, 0.7);
-            packedGemv(av, pdata, got, k, n, 0.7);
+            packedGemv(av, pdata, got, k, n, 0.7, 0);
             for (0..n) |j| {
                 var acc: f32 = 0;
                 for (0..k) |kk| acc += av[kk] * bv[kk * n + j];
@@ -3428,7 +3437,7 @@ test "packed gemm/gemv/conv match scalar reference on odd shapes" {
         };
         const pwt = try packTransposedWeight(a_alloc, bt, k, n, 1);
         defer a_alloc.free(pwt.data);
-        packedGemm(av, pwt.batchSlice(0), got, m, k, n, 1.0);
+        packedGemm(av, pwt.batchSlice(0), got, m, k, n, 1.0, 0);
         for (0..m) |i| {
             for (0..n) |j| {
                 var acc: f32 = 0;
@@ -3443,7 +3452,7 @@ test "packed gemm/gemv/conv match scalar reference on odd shapes" {
         for (bv2[k * n ..], 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx)) * 0.11);
         const pw2 = try packNativeWeight(a_alloc, bv2, k, n, 2);
         defer a_alloc.free(pw2.data);
-        packedGemm(av, pw2.batchSlice(1), got, m, k, n, 1.0);
+        packedGemm(av, pw2.batchSlice(1), got, m, k, n, 1.0, 0);
         for (0..m) |i| {
             for (0..n) |j| {
                 var acc: f32 = 0;
@@ -3470,7 +3479,7 @@ test "packed gemm/gemv/conv match scalar reference on odd shapes" {
         defer a_alloc.free(pw.data);
         const got = try a_alloc.alloc(f32, co * spatial);
         defer a_alloc.free(got);
-        packedConv1x1(xv, pw.batchSlice(0), got, cin, co, spatial, bias);
+        packedConv1x1(xv, pw.batchSlice(0), got, cin, co, spatial, bias, 0);
         for (0..co) |c| {
             for (0..spatial) |s| {
                 var acc: f32 = bias[c];
@@ -3478,7 +3487,7 @@ test "packed gemm/gemv/conv match scalar reference on odd shapes" {
                 try std.testing.expectApproxEqAbs(acc, got[c * spatial + s], 1e-4);
             }
         }
-        packedConv1x1(xv, pw.batchSlice(0), got, cin, co, spatial, null);
+        packedConv1x1(xv, pw.batchSlice(0), got, cin, co, spatial, null, 0);
         for (0..co) |c| {
             for (0..spatial) |s| {
                 var acc: f32 = 0;
@@ -3512,7 +3521,7 @@ test "depthwise conv fast path matches scalar reference" {
         for (bias, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(idx % 5)) * 0.1;
         const got = try a_alloc.alloc(f32, n_batch * ch * oh * ow);
         defer a_alloc.free(got);
-        depthwiseConvFast(xv, wv, got, bias, n_batch, ch, in_h, in_w, oh, ow, kh, kw, ph, pw);
+        depthwiseConvFast(xv, wv, got, bias, n_batch, ch, in_h, in_w, oh, ow, kh, kw, ph, pw, 0);
         for (0..n_batch) |bn| {
             for (0..ch) |c| {
                 for (0..oh) |ti| {
@@ -3571,7 +3580,7 @@ test "vector unary and binary fast paths match scalar references" {
     defer a_alloc.free(b_t.shape);
     const bin_ops = [_]BinOp{ .add, .sub, .mul, .div, .max };
     for (bin_ops) |op| {
-        const out_t = try binaryF32(a_alloc, a_t, b_t, op);
+        const out_t = try binaryF32(a_alloc, a_t, b_t, op, 0);
         defer {
             a_alloc.free(out_t.shape);
             a_alloc.free(out_t.kind.f32);
