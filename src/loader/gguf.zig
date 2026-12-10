@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const dt = @import("dtype.zig");
 const st = @import("safetensors.zig");
 
@@ -328,6 +329,105 @@ pub const WriteEntry = struct {
     shape: []const usize,
     data: []const f32,
     quantize_q8_0: bool,
+
+    pub fn isQuantized(self: WriteEntry) bool {
+        return self.quantize_q8_0 and self.shape.len == 2;
+    }
+};
+
+/// Metadata-only tensor description for the streaming writer: everything
+/// needed to size the header and every tensor offset without holding any
+/// tensor payload in memory.
+pub const HeaderEntry = struct {
+    name: []const u8,
+    shape: []const usize,
+    numel: usize,
+    quantize_q8_0: bool,
+
+    pub fn isQuantized(self: HeaderEntry) bool {
+        return self.quantize_q8_0 and self.shape.len == 2;
+    }
+
+    /// On-disk payload size. Mirrors the historical in-memory writer
+    /// exactly: q8_0 tensors store `(numel / 32) * 34` bytes (a 2-byte
+    /// fp16 scale plus 32 int8 values per block), everything else stores
+    /// raw little-endian f32 (`numel * 4`).
+    pub fn byteLen(self: HeaderEntry) LoadError!u64 {
+        if (self.isQuantized()) {
+            if (self.numel % 32 != 0) return error.DimensionMismatch;
+            return @intCast((self.numel / 32) * 34);
+        }
+        const r = @mulWithOverflow(self.numel, @as(usize, 4));
+        if (r[1] != 0) return error.ShapeOverflow;
+        return @intCast(r[0]);
+    }
+
+    pub fn fromWriteEntry(e: WriteEntry) HeaderEntry {
+        return .{
+            .name = e.name,
+            .shape = e.shape,
+            .numel = e.data.len,
+            .quantize_q8_0 = e.quantize_q8_0,
+        };
+    }
+};
+
+/// Counting wrapper around `std.Io.Writer` so the streaming writer can
+/// track the logical file position (the `Io.Writer` interface itself does
+/// not expose a total). IO failures surface as `write_failed_error`:
+/// `error.InvalidHeader` for file writers (matching the historical
+/// file-writing call sites), or `error.OutOfMemory` when wrapping an
+/// `Allocating` writer while building an in-memory image.
+pub const StreamWriter = struct {
+    w: *std.Io.Writer,
+    pos: u64 = 0,
+    write_failed_error: LoadError = error.InvalidHeader,
+
+    pub fn writeAll(self: *StreamWriter, bytes: []const u8) LoadError!void {
+        if (bytes.len == 0) return;
+        self.w.writeAll(bytes) catch return self.write_failed_error;
+        self.pos += @intCast(bytes.len);
+    }
+
+    pub fn flush(self: *StreamWriter) LoadError!void {
+        self.w.flush() catch return self.write_failed_error;
+    }
+
+    pub fn padToAlignment(self: *StreamWriter, alignment: u64) LoadError!void {
+        if (alignment <= 1) return;
+        const rem = self.pos % alignment;
+        if (rem == 0) return;
+        var remaining: usize = @intCast(alignment - rem);
+        const zeros: [64]u8 = @splat(0);
+        while (remaining > 0) {
+            const n = @min(remaining, zeros.len);
+            try self.writeAll(zeros[0..n]);
+            remaining -= n;
+        }
+    }
+
+    /// Pad to the 32-byte tensor alignment the format requires before
+    /// each tensor payload.
+    pub fn beginTensor(self: *StreamWriter) LoadError!void {
+        try self.padToAlignment(32);
+    }
+
+    pub fn writeU32Le(self: *StreamWriter, v: u32) LoadError!void {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .little);
+        try self.writeAll(&b);
+    }
+
+    pub fn writeU64Le(self: *StreamWriter, v: u64) LoadError!void {
+        var b: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b, v, .little);
+        try self.writeAll(&b);
+    }
+
+    pub fn writeStr(self: *StreamWriter, s: []const u8) LoadError!void {
+        try self.writeU64Le(@intCast(s.len));
+        try self.writeAll(s);
+    }
 };
 
 pub const MetaKV = struct { k: []const u8, v: i64 };
@@ -339,114 +439,283 @@ pub fn writeGguf(alloc: std.mem.Allocator, architecture: []const u8, extra_meta:
 }
 
 pub fn writeGgufMeta(alloc: std.mem.Allocator, architecture: []const u8, extra_meta: []const MetaKV, str_metas: []const MetaStr, str_arrays: []const MetaStrArray, entries: []const WriteEntry) LoadError![]u8 {
-    var out_list: std.ArrayList(u8) = .empty;
-    errdefer out_list.deinit(alloc);
-    const w = &out_list;
-    w.appendSlice(alloc, "GGUF") catch return error.OutOfMemory;
-    putU32(alloc, w, 3);
-    putU64(alloc, w, @intCast(entries.len));
-    putU64(alloc, w, @intCast(2 + extra_meta.len + str_metas.len + str_arrays.len));
-    putStr(alloc, w, "general.architecture");
-    putU32(alloc, w, 8);
-    putStr(alloc, w, architecture);
-    putStr(alloc, w, "general.alignment");
-    putU32(alloc, w, 4);
-    putU32(alloc, w, 32);
-    for (extra_meta) |m| {
-        putStr(alloc, w, m.k);
-        putU32(alloc, w, 5);
-        putU32(alloc, w, @bitCast(@as(i32, @intCast(m.v))));
-    }
-    for (str_metas) |m| {
-        putStr(alloc, w, m.k);
-        putU32(alloc, w, 8);
-        putStr(alloc, w, m.v);
-    }
-    for (str_arrays) |sa| {
-        putStr(alloc, w, sa.k);
-        putU32(alloc, w, 9);
-        putU32(alloc, w, 8);
-        putU64(alloc, w, @intCast(sa.values.len));
-        for (sa.values) |s| putStr(alloc, w, s);
-    }
-    var offset: u64 = 0;
-    const offsets = alloc.alloc(u64, entries.len) catch return error.OutOfMemory;
+    const headers = alloc.alloc(HeaderEntry, entries.len) catch return error.OutOfMemory;
+    defer alloc.free(headers);
+    for (entries, 0..) |e, idx| headers[idx] = HeaderEntry.fromWriteEntry(e);
+    const offsets = try computeOffsets(alloc, headers);
     defer alloc.free(offsets);
-    for (entries, 0..) |e, idx| {
-        offset = alignUp(offset, 32);
-        offsets[idx] = offset;
-        offset += entryBytes(e);
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    errdefer aw.deinit();
+    var sw = StreamWriter{ .w = &aw.writer, .write_failed_error = error.OutOfMemory };
+    try writeHeader(&sw, architecture, extra_meta, str_metas, str_arrays, headers, offsets);
+    for (entries) |e| {
+        try sw.beginTensor();
+        try writeWriteEntry(&sw, e);
     }
-    for (entries, 0..) |e, eidx| {
-        putStr(alloc, w, e.name);
-        putU32(alloc, w, @intCast(e.shape.len));
-        var i: usize = e.shape.len;
-        while (i > 0) {
-            i -= 1;
-            putU64(alloc, w, @intCast(e.shape[i]));
-        }
-        putU32(alloc, w, if (e.quantize_q8_0 and e.shape.len == 2) 8 else 0);
-        putU64(alloc, w, offsets[eidx]);
-    }
-    while (out_list.items.len % 32 != 0) w.append(alloc, 0) catch return error.OutOfMemory;
-    for (entries, 0..) |e, idx| {
-        while (out_list.items.len % 32 != 0 and idx > 0) w.append(alloc, 0) catch return error.OutOfMemory;
-        _ = offsets[idx];
-        if (e.quantize_q8_0 and e.shape.len == 2) {
-            writeQ8_0(alloc, w, e);
-        } else {
-            for (e.data) |v| {
-                var b: [4]u8 = undefined;
-                std.mem.writeInt(u32, &b, @bitCast(v), .little);
-                w.appendSlice(alloc, b[0..]) catch return error.OutOfMemory;
-            }
-        }
-    }
-    return w.toOwnedSlice(alloc) catch return error.OutOfMemory;
+    try sw.flush();
+    return aw.toOwnedSlice() catch return error.OutOfMemory;
 }
 
 fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) / a * a;
 }
-fn entryBytes(e: WriteEntry) u64 {
-    if (e.quantize_q8_0 and e.shape.len == 2) {
-        const n = e.data.len;
-        return @intCast((n / 32) * 34);
+
+/// Per-tensor payload offsets (relative to the aligned data start),
+/// computed from metadata alone using the format's 32-byte alignment.
+pub fn computeOffsets(alloc: std.mem.Allocator, entries: []const HeaderEntry) LoadError![]u64 {
+    const offsets = alloc.alloc(u64, entries.len) catch return error.OutOfMemory;
+    errdefer alloc.free(offsets);
+    var offset: u64 = 0;
+    for (entries, 0..) |e, idx| {
+        offset = alignUp(offset, 32);
+        offsets[idx] = offset;
+        const bl = try e.byteLen();
+        const r = @addWithOverflow(offset, bl);
+        if (r[1] != 0) return error.ShapeOverflow;
+        offset = r[0];
     }
-    return @intCast(e.data.len * 4);
+    return offsets;
 }
-fn putU32(alloc: std.mem.Allocator, w: *std.ArrayList(u8), v: u32) void {
-    var b: [4]u8 = undefined;
-    std.mem.writeInt(u32, &b, v, .little);
-    w.appendSlice(alloc, b[0..]) catch unreachable;
+
+/// Write magic, version, counts, metadata KV pairs and tensor infos,
+/// then pad with zeroes to the 32-byte data alignment. Byte-for-byte
+/// identical to the header the historical in-memory writer produced.
+pub fn writeHeader(s: *StreamWriter, architecture: []const u8, extra_meta: []const MetaKV, str_metas: []const MetaStr, str_arrays: []const MetaStrArray, entries: []const HeaderEntry, offsets: []const u64) LoadError!void {
+    if (offsets.len != entries.len) return error.DimensionMismatch;
+    try s.writeAll("GGUF");
+    try s.writeU32Le(3);
+    try s.writeU64Le(@intCast(entries.len));
+    try s.writeU64Le(@intCast(2 + extra_meta.len + str_metas.len + str_arrays.len));
+    try s.writeStr("general.architecture");
+    try s.writeU32Le(8);
+    try s.writeStr(architecture);
+    try s.writeStr("general.alignment");
+    try s.writeU32Le(4);
+    try s.writeU32Le(32);
+    for (extra_meta) |m| {
+        try s.writeStr(m.k);
+        try s.writeU32Le(5);
+        try s.writeU32Le(@bitCast(@as(i32, @intCast(m.v))));
+    }
+    for (str_metas) |m| {
+        try s.writeStr(m.k);
+        try s.writeU32Le(8);
+        try s.writeStr(m.v);
+    }
+    for (str_arrays) |sa| {
+        try s.writeStr(sa.k);
+        try s.writeU32Le(9);
+        try s.writeU32Le(8);
+        try s.writeU64Le(@intCast(sa.values.len));
+        for (sa.values) |v| try s.writeStr(v);
+    }
+    for (entries, 0..) |e, eidx| {
+        try s.writeStr(e.name);
+        try s.writeU32Le(@intCast(e.shape.len));
+        var i: usize = e.shape.len;
+        while (i > 0) {
+            i -= 1;
+            try s.writeU64Le(@intCast(e.shape[i]));
+        }
+        try s.writeU32Le(if (e.isQuantized()) 8 else 0);
+        try s.writeU64Le(offsets[eidx]);
+    }
+    try s.padToAlignment(32);
 }
-fn putU64(alloc: std.mem.Allocator, w: *std.ArrayList(u8), v: u64) void {
-    var b: [8]u8 = undefined;
-    std.mem.writeInt(u64, &b, v, .little);
-    w.appendSlice(alloc, b[0..]) catch unreachable;
-}
-fn putStr(alloc: std.mem.Allocator, w: *std.ArrayList(u8), s: []const u8) void {
-    putU64(alloc, w, @intCast(s.len));
-    w.appendSlice(alloc, s) catch unreachable;
-}
-fn writeQ8_0(alloc: std.mem.Allocator, w: *std.ArrayList(u8), e: WriteEntry) void {
+
+/// Write raw little-endian f32 values.
+pub fn writeF32Slice(s: *StreamWriter, data: []const f32) LoadError!void {
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        try s.writeAll(std.mem.sliceAsBytes(data));
+        return;
+    }
+    var buf: [4096]u8 = undefined;
     var i: usize = 0;
-    while (i < e.data.len) : (i += 32) {
+    while (i < data.len) {
+        const n = @min(data.len - i, buf.len / 4);
+        for (data[i..][0..n], 0..) |v, j| {
+            std.mem.writeInt(u32, buf[j * 4 ..][0..4], @bitCast(v), .little);
+        }
+        try s.writeAll(buf[0 .. n * 4]);
+        i += n;
+    }
+}
+
+/// Write q8_0 payload for an f32 slice whose length is a multiple of 32.
+/// Block semantics are identical to the historical quantizer: per
+/// 32-element block, fp16 scale = maxabs / 127 (0 when maxabs is 0),
+/// values are `round(v / scale)` clamped to [-128, 127].
+pub fn writeQ8_0Slice(s: *StreamWriter, data: []const f32) LoadError!void {
+    if (data.len % 32 != 0) return error.DimensionMismatch;
+    var outbuf: [34 * 256]u8 = undefined;
+    var outlen: usize = 0;
+    var i: usize = 0;
+    while (i < data.len) : (i += 32) {
+        const block = data[i..][0..32];
         var mx: f32 = 0;
-        for (e.data[i..][0..32]) |v| mx = @max(mx, @abs(v));
+        for (block) |v| mx = @max(mx, @abs(v));
         const scale: f32 = if (mx == 0) 0 else mx / 127.0;
         const sh = dt.f32ToF16(scale);
-        var b2: [2]u8 = undefined;
-        std.mem.writeInt(u16, &b2, sh, .little);
-        w.appendSlice(alloc, b2[0..]) catch unreachable;
-        for (e.data[i..][0..32]) |v| {
+        std.mem.writeInt(u16, outbuf[outlen..][0..2], sh, .little);
+        outlen += 2;
+        for (block) |v| {
             var q: i32 = 0;
             if (scale != 0) q = @intFromFloat(@round(v / scale));
             if (q > 127) q = 127;
             if (q < -128) q = -128;
-            w.append(alloc, @bitCast(@as(i8, @intCast(q)))) catch unreachable;
+            outbuf[outlen] = @bitCast(@as(i8, @intCast(q)));
+            outlen += 1;
+        }
+        if (outlen == outbuf.len) {
+            try s.writeAll(outbuf[0..outlen]);
+            outlen = 0;
         }
     }
+    if (outlen > 0) try s.writeAll(outbuf[0..outlen]);
+}
+
+pub fn writeWriteEntry(s: *StreamWriter, e: WriteEntry) LoadError!void {
+    if (e.isQuantized()) {
+        try writeQ8_0Slice(s, e.data);
+    } else {
+        try writeF32Slice(s, e.data);
+    }
+}
+
+/// Fill `dst` with the `materializeF32` values of `view` starting at
+/// element `start`. Returns the number of elements filled (less than
+/// `dst.len` only at the end of the tensor). This is the chunked
+/// equivalent of `TensorView.materializeF32`: f32/f16/bf16 are converted
+/// elementwise and blocked dtypes are dequantized block by block with
+/// the same `dequantBlock` calls, so the produced f32 values are
+/// bit-identical to materializing the whole tensor.
+pub fn fillF32Chunk(view: dt.TensorView, start: usize, dst: []f32) LoadError!usize {
+    const n_total = try view.numel();
+    if (start >= n_total or dst.len == 0) return 0;
+    const count = @min(dst.len, n_total - start);
+    switch (view.dtype) {
+        .f32 => {
+            const byte_start = @mulWithOverflow(start, @as(usize, 4));
+            const byte_count = @mulWithOverflow(count, @as(usize, 4));
+            if (byte_start[1] != 0 or byte_count[1] != 0) return error.ShapeOverflow;
+            if (byte_start[0] + byte_count[0] > view.bytes.len) return error.DimensionMismatch;
+            if (comptime builtin.cpu.arch.endian() == .little) {
+                @memcpy(std.mem.sliceAsBytes(dst[0..count]), view.bytes[byte_start[0]..][0..byte_count[0]]);
+            } else {
+                for (0..count) |i| dst[i] = @bitCast(dt.readU32(view.bytes[(start + i) * 4 ..]));
+            }
+        },
+        .f16 => {
+            const byte_start = @mulWithOverflow(start, @as(usize, 2));
+            const byte_count = @mulWithOverflow(count, @as(usize, 2));
+            if (byte_start[1] != 0 or byte_count[1] != 0) return error.ShapeOverflow;
+            if (byte_start[0] + byte_count[0] > view.bytes.len) return error.DimensionMismatch;
+            for (0..count) |i| dst[i] = dt.f16ToF32(dt.readU16(view.bytes[(start + i) * 2 ..]));
+        },
+        .bf16 => {
+            const byte_start = @mulWithOverflow(start, @as(usize, 2));
+            const byte_count = @mulWithOverflow(count, @as(usize, 2));
+            if (byte_start[1] != 0 or byte_count[1] != 0) return error.ShapeOverflow;
+            if (byte_start[0] + byte_count[0] > view.bytes.len) return error.DimensionMismatch;
+            for (0..count) |i| dst[i] = dt.bf16ToF32(dt.readU16(view.bytes[(start + i) * 2 ..]));
+        },
+        .q8_0, .q4_0, .q4_k => {
+            const bi = view.dtype.blockInfo().?;
+            var filled: usize = 0;
+            while (filled < count) {
+                const idx = start + filled;
+                const block_idx = idx / bi.elems;
+                const within = idx % bi.elems;
+                const byte_off = @mulWithOverflow(block_idx, bi.bytes);
+                if (byte_off[1] != 0) return error.ShapeOverflow;
+                if (byte_off[0] + bi.bytes > view.bytes.len) return error.DimensionMismatch;
+                var buf: [256]f32 = undefined;
+                dt.dequantBlock(view.dtype, view.bytes[byte_off[0]..][0..bi.bytes], buf[0..bi.elems]);
+                const take = @min(count - filled, bi.elems - within);
+                @memcpy(dst[filled..][0..take], buf[within..][0..take]);
+                filled += take;
+            }
+        },
+        .unknown => return error.UnsupportedDtype,
+    }
+    return count;
+}
+
+/// Stream one tensor payload from its source view, converting and
+/// quantizing in bounded chunks through the caller-owned `scratch`
+/// buffer (never a whole-tensor f32 copy). The caller must have padded
+/// to the tensor alignment (`StreamWriter.beginTensor`). Writes
+/// exactly `entry.byteLen()` bytes.
+pub fn writeTensorViewPayload(s: *StreamWriter, view: dt.TensorView, entry: HeaderEntry, scratch: []f32) LoadError!void {
+    const n_total = try view.numel();
+    if (n_total != entry.numel) return error.DimensionMismatch;
+    _ = try entry.byteLen();
+    if (entry.isQuantized()) {
+        if (scratch.len == 0 or scratch.len % 32 != 0) return error.DimensionMismatch;
+        var start: usize = 0;
+        while (start < n_total) {
+            const want = @min(scratch.len, n_total - start);
+            const got = try fillF32Chunk(view, start, scratch[0..want]);
+            if (got == 0) break;
+            try writeQ8_0Slice(s, scratch[0..got]);
+            start += got;
+        }
+        return;
+    }
+    if (view.dtype == .f32 and comptime builtin.cpu.arch.endian() == .little) {
+        const bc = @mulWithOverflow(n_total, @as(usize, 4));
+        if (bc[1] != 0) return error.ShapeOverflow;
+        if (bc[0] > view.bytes.len) return error.DimensionMismatch;
+        var off: usize = 0;
+        while (off < bc[0]) {
+            const end = @min(off + (1 << 20), bc[0]);
+            try s.writeAll(view.bytes[off..end]);
+            off = end;
+        }
+        return;
+    }
+    if (scratch.len == 0) return error.DimensionMismatch;
+    var start: usize = 0;
+    while (start < n_total) {
+        const want = @min(scratch.len, n_total - start);
+        const got = try fillF32Chunk(view, start, scratch[0..want]);
+        if (got == 0) break;
+        try writeF32Slice(s, scratch[0..got]);
+        start += got;
+    }
+}
+
+/// Bitwise equality of two views' `materializeF32` images, computed in
+/// bounded chunks through the caller-owned scratch buffers. Identical
+/// encoded bytes under the same dtype short-circuit to `true` (the same
+/// bytes dequantize/convert to the same f32 bits); otherwise the f32
+/// images are compared chunk by chunk, which also covers cross-dtype
+/// pairs whose materialized values are equal.
+pub fn tensorViewsEqualF32(a: dt.TensorView, b: dt.TensorView, scratch_a: []f32, scratch_b: []f32) LoadError!bool {
+    if (a.dtype == .unknown or b.dtype == .unknown) return error.UnsupportedDtype;
+    const na = try a.numel();
+    const nb = try b.numel();
+    if (na != nb) return false;
+    if (a.dtype == b.dtype and a.bytes.len == b.bytes.len and std.mem.eql(u8, a.bytes, b.bytes)) return true;
+    const chunk = @min(scratch_a.len, scratch_b.len);
+    if (chunk == 0) {
+        for (0..na) |i| {
+            const av: f32 = a.valueAtF32(i);
+            const bv: f32 = b.valueAtF32(i);
+            if (@as(u32, @bitCast(av)) != @as(u32, @bitCast(bv))) return false;
+        }
+        return true;
+    }
+    var start: usize = 0;
+    while (start < na) {
+        const want = @min(chunk, na - start);
+        const ga = try fillF32Chunk(a, start, scratch_a[0..want]);
+        const gb = try fillF32Chunk(b, start, scratch_b[0..want]);
+        if (ga != gb) return false;
+        if (!std.mem.eql(u8, std.mem.sliceAsBytes(scratch_a[0..ga]), std.mem.sliceAsBytes(scratch_b[0..gb]))) return false;
+        start += ga;
+    }
+    return true;
 }
 
 test "gguf roundtrip f32 and q8" {
@@ -514,4 +783,115 @@ test "gguf roundtrip f32 and q8" {
     var t3 = st.TensorTable.init(a);
     defer t3.deinit();
     try std.testing.expectError(error.InvalidHeader, loadGguf(a, bad, &t3, &p2));
+}
+
+test "gguf streaming writer matches in-memory writer" {
+    const a = std.testing.allocator;
+    // Odd sizes exercise the alignment padding between tensors.
+    const d1 = [_]f32{ 1, 2, 3 };
+    const d2data = try a.alloc(f32, 96);
+    defer a.free(d2data);
+    for (d2data, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 48)) * 0.25;
+    const e_mixed = [_]WriteEntry{
+        .{ .name = "odd", .shape = &[_]usize{3}, .data = d1[0..], .quantize_q8_0 = false },
+        .{ .name = "w", .shape = &[_]usize{ 3, 32 }, .data = d2data, .quantize_q8_0 = true },
+        .{ .name = "scalarish", .shape = &[_]usize{1}, .data = d1[0..1], .quantize_q8_0 = true },
+    };
+    const metas = [_]MetaKV{.{ .k = "zstt.x", .v = -7 }};
+    const expected = try writeGgufMeta(a, "whisper", metas[0..], &.{}, &.{.{ .k = "zstt.s", .values = &.{ "a", "bb" } }}, e_mixed[0..]);
+    defer a.free(expected);
+
+    const headers = try a.alloc(HeaderEntry, e_mixed.len);
+    defer a.free(headers);
+    for (e_mixed, 0..) |e, idx| headers[idx] = HeaderEntry.fromWriteEntry(e);
+    const offsets = try computeOffsets(a, headers[0..]);
+    defer a.free(offsets);
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    var sw = StreamWriter{ .w = &aw.writer };
+    try writeHeader(&sw, "whisper", metas[0..], &.{}, &.{.{ .k = "zstt.s", .values = &.{ "a", "bb" } }}, headers[0..], offsets);
+    for (e_mixed) |e| {
+        try sw.beginTensor();
+        try writeWriteEntry(&sw, e);
+    }
+    try sw.flush();
+    try std.testing.expectEqualSlices(u8, expected, aw.written());
+}
+
+test "gguf streaming tensor-view payloads match materialized writes" {
+    const a = std.testing.allocator;
+    // bf16 source (2x32) quantized and written raw; f32 source (2x32)
+    // raw; both must match writing their materialized f32 images.
+    const vals = try a.alloc(f32, 64);
+    defer a.free(vals);
+    for (vals, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.5;
+    const bf16_bytes = try a.alloc(u8, vals.len * 2);
+    defer a.free(bf16_bytes);
+    for (vals, 0..) |v, i| std.mem.writeInt(u16, bf16_bytes[i * 2 ..][0..2], dt.f32ToBf16(v), .little);
+    const bf16_view = dt.TensorView{ .bytes = bf16_bytes, .dtype = .bf16, .shape = .{ 2, 32, 0, 0 }, .ndim = 2 };
+    const f32_view = dt.TensorView{ .bytes = std.mem.sliceAsBytes(vals), .dtype = .f32, .shape = .{ 2, 32, 0, 0 }, .ndim = 2 };
+    // Values survive bf16 exactly (multiples of 0.5 in [-4, 4]).
+    var scratch_a: [16]f32 = undefined;
+    var scratch_b: [16]f32 = undefined;
+    try std.testing.expect(try tensorViewsEqualF32(bf16_view, f32_view, scratch_a[0..], scratch_b[0..]));
+    const changed = try a.alloc(u8, bf16_bytes.len);
+    defer a.free(changed);
+    @memcpy(changed, bf16_bytes);
+    changed[0] ^= 0xff;
+    const changed_view = dt.TensorView{ .bytes = changed, .dtype = .bf16, .shape = .{ 2, 32, 0, 0 }, .ndim = 2 };
+    try std.testing.expect(!(try tensorViewsEqualF32(changed_view, f32_view, scratch_a[0..], scratch_b[0..])));
+
+    // Fill in odd-sized chunks (not block aligned) and compare against
+    // the full materialization, for bf16 and for a blocked q8_0 source.
+    const mat = try bf16_view.materializeF32(a);
+    defer a.free(mat);
+    var pos: usize = 0;
+    var one: [7]f32 = undefined;
+    while (pos < mat.len) {
+        const got = try fillF32Chunk(bf16_view, pos, one[0..]);
+        try std.testing.expectEqualSlices(f32, mat[pos..][0..got], one[0..got]);
+        pos += got;
+    }
+    // Blocked q8_0 source: scale 0.5 (f16 0x3800), values -16..15 twice.
+    var q8_bytes: [68]u8 = undefined;
+    for (0..2) |b| {
+        std.mem.writeInt(u16, q8_bytes[b * 34 ..][0..2], 0x3800, .little);
+        for (0..32) |i| q8_bytes[b * 34 + 2 + i] = @bitCast(@as(i8, @intCast(@as(i32, @intCast(i)) - 16)));
+    }
+    const q8_view = dt.TensorView{ .bytes = q8_bytes[0..], .dtype = .q8_0, .shape = .{ 2, 32, 0, 0 }, .ndim = 2 };
+    const qmat = try q8_view.materializeF32(a);
+    defer a.free(qmat);
+    pos = 0;
+    while (pos < qmat.len) {
+        const got = try fillF32Chunk(q8_view, pos, one[0..]);
+        try std.testing.expectEqualSlices(f32, qmat[pos..][0..got], one[0..got]);
+        pos += got;
+    }
+
+    const scratch = try a.alloc(f32, 32);
+    defer a.free(scratch);
+    const mk = struct {
+        fn payload(alloc: std.mem.Allocator, view: dt.TensorView, quant: bool, scr: []f32) ![]u8 {
+            const hdr = HeaderEntry{ .name = "w", .shape = &[_]usize{ 2, 32 }, .numel = 64, .quantize_q8_0 = quant };
+            const headers = try alloc.alloc(HeaderEntry, 1);
+            defer alloc.free(headers);
+            headers[0] = hdr;
+            const offsets = try computeOffsets(alloc, headers);
+            defer alloc.free(offsets);
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            defer aw.deinit();
+            var sw = StreamWriter{ .w = &aw.writer };
+            try writeHeader(&sw, "whisper", &.{}, &.{}, &.{}, headers, offsets);
+            try sw.beginTensor();
+            try writeTensorViewPayload(&sw, view, hdr, scr);
+            return aw.toOwnedSlice();
+        }
+    }.payload;
+    for ([_]bool{ false, true }) |quant| {
+        const want = try mk(a, f32_view, quant, scratch);
+        defer a.free(want);
+        const got = try mk(a, bf16_view, quant, scratch);
+        defer a.free(got);
+        try std.testing.expectEqualSlices(u8, want, got);
+    }
 }
