@@ -138,6 +138,24 @@ builds are CPU-only, since Zig's built-in ELF loader cannot resolve
   causal self-attention, cross-attention and a gated SiLU MLP
   (`fc1` 2× wide, first half up / second half gate). Greedy decoding from
   `<s>` to `</s>`; the LM head is tied to the token embedding.
+- **Moonshine Streaming / v2 (`moonshine_streaming`)**: 5 ms non-overlapping
+  raw-waveform frames at 16 kHz, per-frame CMVN, learned `asinh` compression,
+  linear projection + SiLU and two causal stride-2 convs (kernel 5) produce a
+  50 Hz encoder sequence. The encoder has no positional encoding; each layer
+  uses its configured asymmetric sliding attention window and GELU MLP.
+  Upstream encoder norms use unit-offset gamma, folded to ordinary LayerNorm
+  gains at load. The decoder adds learned absolute encoder positions in the
+  adapter, projects width when needed, and uses causal partial interleaved
+  RoPE plus a gated SiLU MLP. Batch inference implements the single-utterance
+  padding mask for the trailing partial frame. The streaming session is a
+  truly incremental pipeline: frontend frame carry-over and causal-conv rings,
+  per-layer K/V/input rings sized from the configured attention windows, and
+  absolute-position adapter/cross-K/V rows appended once. Frames become
+  decodable only after their cumulative right context arrives; finalize flushes
+  the tail. `zstt_stream_partial` intentionally redecodes from BOS because new
+  cross-attention memory can revise a prior hypothesis. The implementation
+  supports explicit head widths and grouped-query projections rather than
+  assuming `heads * head_dim == hidden_size`.
 - **Zipformer (icefall/k2)**: 80-dim Kaldi fbank (Povey window, per-frame DC
   removal + preemphasis, snip-edges=false with edge-repeating reflection) →
   Conv2dSubsampling (SwooshR, ConvNeXt with a streaming left pad, BiasNorm) →
@@ -209,7 +227,10 @@ ownership to the caller (`zstt_free_text`).
   reference, including the llama.cpp runtime's golden sample), and
   Moonshine tiny (token ids match a NumPy port of
   `MoonshineForConditionalGeneration` on the same audio; base produces the
-  same transcript on the validation clip). Zipformer2 CTC Chinese matches the
+  same transcript on the validation clip), and Moonshine Streaming tiny
+  (`moonshine-streaming-tiny` transcribes the Beckett clip exactly as the
+  Hugging Face reference; chunked streaming final output matches batch output
+  for chunk sizes from 1 sample through whole-file input). Zipformer2 CTC Chinese matches the
   sherpa-onnx ONNX streaming reference exactly (`好这是一个测试今天天很好`);
   the offline Zipformer2 CTC ONNX export (`x`/`x_lens`) matches the same
   reference through the interpreter's If-subgraph path.
