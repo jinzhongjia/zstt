@@ -685,6 +685,29 @@ fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed:
         applyGgufGenMetas(alloc, parsed, &cfg);
         return cfg;
     }
+    if (std.mem.eql(u8, arch, "funasr_nano") or std.mem.eql(u8, arch, "fun_asr_nano")) {
+        // Fun-ASR-Nano-2512: the model (`funasr_nano.load`) infers every
+        // tensor-shape-derivable dim itself, so only the frontend fields
+        // that shapes cannot expose need metas (mirroring the yaml parse
+        // in `parseFunAsrNanoYaml` and the sensevoice metas above).
+        var cfg = cfgmod.ModelConfig{ .family = .fun_asr_nano, .frontend = .{} };
+        cfg.fun_asr = .{
+            .input_size = if (getI(parsed, "zstt.input_size")) |v| @intCast(v) else 560,
+            .n_mels = if (getI(parsed, "zstt.n_mels")) |v| @intCast(v) else 80,
+            .lfr_m = if (getI(parsed, "zstt.lfr_m")) |v| @intCast(v) else 7,
+            .lfr_n = if (getI(parsed, "zstt.lfr_n")) |v| @intCast(v) else 6,
+            .win_length = if (getI(parsed, "zstt.win_length")) |v| @intCast(v) else 400,
+        };
+        cfg.frontend = .{
+            .sample_rate = @intCast(getI(parsed, "zstt.sample_rate") orelse 16000),
+            .n_fft = @intCast(getI(parsed, "zstt.n_fft") orelse 512),
+            .hop = @intCast(getI(parsed, "zstt.hop") orelse 160),
+            .n_mels = cfg.fun_asr.n_mels,
+        };
+        if (cfg.fun_asr.n_mels == 0 or cfg.fun_asr.lfr_m == 0 or cfg.fun_asr.lfr_n == 0 or cfg.fun_asr.win_length == 0) return error.UnsupportedFormat;
+        applyGgufGenMetas(alloc, parsed, &cfg);
+        return cfg;
+    }
     if (std.mem.eql(u8, arch, "moonshine")) {
         var cfg = cfgmod.ModelConfig{ .family = .moonshine, .frontend = .{} };
         cfg.moonshine = .{
@@ -1420,14 +1443,23 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     const cfg_path = try pathJoin(aalloc, in_dir, "config.json");
     var cfg_bytes = tryReadFile(io, aalloc, cfg_path);
     var native_sensevoice = false;
+    var native_funasr = false;
     if (cfg_bytes == null) {
         const yaml_path = try pathJoin(aalloc, in_dir, "config.yaml");
         const yb = tryReadFile(io, aalloc, yaml_path) orelse return error.InvalidHeader;
-        if (std.mem.indexOf(u8, yb, "FunASRNano") != null) return error.UnsupportedFormat;
         cfg_bytes = yb;
-        native_sensevoice = true;
+        if (std.mem.indexOf(u8, yb, "FunASRNano") != null) {
+            native_funasr = true;
+        } else {
+            native_sensevoice = true;
+        }
     }
-    var cfg = if (native_sensevoice) try cfgmod.parseSenseVoiceYaml(aalloc, cfg_bytes.?) else try cfgmod.parseConfig(aalloc, cfg_bytes.?);
+    var cfg = if (native_funasr)
+        try cfgmod.parseFunAsrNanoYaml(aalloc, cfg_bytes.?)
+    else if (native_sensevoice)
+        try cfgmod.parseSenseVoiceYaml(aalloc, cfg_bytes.?)
+    else
+        try cfgmod.parseConfig(aalloc, cfg_bytes.?);
     if (cfg.family == .nemotron_asr) {
         const proc_path = try pathJoin(aalloc, in_dir, "processor_config.json");
         if (tryReadFile(io, aalloc, proc_path)) |pb| {
@@ -1450,12 +1482,12 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         for (mapped.items) |*mm| mm.deinit(aalloc);
         mapped.deinit(aalloc);
     }
-    if (native_sensevoice) {
+    if (native_sensevoice or native_funasr) {
         const pt_path = try pathJoin(aalloc, in_dir, "model.pt");
         const pt_map = tryMapFile(io, aalloc, pt_path) orelse return error.InvalidHeader;
         try mapped.append(aalloc, pt_map);
         try torchzip.loadTorchZip(aalloc, mapped.items[mapped.items.len - 1].bytes, &table);
-        if (cfg.sensevoice.vocab_size == 0) {
+        if (native_sensevoice and cfg.sensevoice.vocab_size == 0) {
             if (try loadSentencePieceForDir(io, aalloc, in_dir)) |tok0| {
                 cfg.sensevoice.vocab_size = @intCast(tok0.vocabSize());
             }
@@ -1474,13 +1506,36 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         const do_q = quantize_q8 and v.ndim == 2 and v.dim(1) % 32 == 0;
         try entries.append(aalloc, .{ .name = e.key_ptr.*, .shape = shape, .data = data, .quantize_q8_0 = do_q });
     }
+    if (cfg.family == .fun_asr_nano) {
+        // `lm_head.weight` is tied to `embed_tokens.weight` in this
+        // checkpoint. Skip exporting it only when the materialized f32
+        // data is bit-identical (same shape, same bytes); the loader
+        // then falls back to embed_tokens for the logits projection
+        // (`lm_head orelse embed` in the LLM paths). An untied
+        // checkpoint keeps its distinct lm_head entry.
+        var lm_idx: ?usize = null;
+        var emb_idx: ?usize = null;
+        for (entries.items, 0..) |entry, idx| {
+            if (std.mem.endsWith(u8, entry.name, "lm_head.weight")) lm_idx = idx;
+            if (std.mem.endsWith(u8, entry.name, "embed_tokens.weight")) emb_idx = idx;
+        }
+        if (lm_idx != null and emb_idx != null) {
+            const lm = entries.items[lm_idx.?];
+            const emb = entries.items[emb_idx.?];
+            if (std.mem.eql(usize, lm.shape, emb.shape) and
+                std.mem.eql(u8, std.mem.sliceAsBytes(lm.data), std.mem.sliceAsBytes(emb.data)))
+            {
+                _ = entries.swapRemove(lm_idx.?);
+            }
+        }
+    }
     const arch_name: []const u8 = switch (cfg.family) {
         .whisper => "whisper",
         .cohere_asr_v2 => "cohere_asr_v2",
         .qwen3_asr => "qwen3_asr",
         .nemotron_asr => "nemotron_asr",
         .sensevoice => "sensevoice",
-        .fun_asr_nano => return error.UnsupportedFormat,
+        .fun_asr_nano => "funasr_nano",
         .moonshine => "moonshine",
         .zipformer => "zipformer",
         .xasr_onnx => return error.UnsupportedFormat,
@@ -1586,6 +1641,18 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.win_length", .v = cfg.sensevoice.win_length });
         try metas.append(aalloc, .{ .k = "zstt.textnorm_query", .v = cfg.sensevoice.textnorm_query });
     }
+    if (cfg.family == .fun_asr_nano) {
+        // Frontend-only metas: `funasr_nano.load` infers all other dims
+        // from tensor shapes (see `inferConfigFromGguf`).
+        try metas.append(aalloc, .{ .k = "zstt.input_size", .v = cfg.fun_asr.input_size });
+        try metas.append(aalloc, .{ .k = "zstt.n_mels", .v = cfg.fun_asr.n_mels });
+        try metas.append(aalloc, .{ .k = "zstt.lfr_m", .v = cfg.fun_asr.lfr_m });
+        try metas.append(aalloc, .{ .k = "zstt.lfr_n", .v = cfg.fun_asr.lfr_n });
+        try metas.append(aalloc, .{ .k = "zstt.win_length", .v = cfg.fun_asr.win_length });
+        try metas.append(aalloc, .{ .k = "zstt.sample_rate", .v = cfg.frontend.sample_rate });
+        try metas.append(aalloc, .{ .k = "zstt.n_fft", .v = cfg.frontend.n_fft });
+        try metas.append(aalloc, .{ .k = "zstt.hop", .v = cfg.frontend.hop });
+    }
     if (cfg.family == .moonshine) {
         try metas.append(aalloc, .{ .k = "zstt.d_model", .v = cfg.moonshine.d_model });
         try metas.append(aalloc, .{ .k = "zstt.encoder_layers", .v = cfg.moonshine.encoder_layers });
@@ -1634,7 +1701,14 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     try appendIdListStr(aalloc, &str_metas, "zstt.begin_suppress_ids", cfg.begin_suppress_ids);
     var str_arrays: std.ArrayList(gguf.MetaStrArray) = .empty;
     defer str_arrays.deinit(aalloc);
-    if (loadTokenizerForDir(io, aalloc, in_dir) catch null) |tok| {
+    // Fun-ASR-Nano ships its Qwen3 tokenizer under `Qwen3-0.6B/`, which
+    // the generic dir loader cannot find; use the Fun-specific loader
+    // for it (it writes the same tokens/merges + byte_level flags).
+    const tok_opt = if (cfg.family == .fun_asr_nano)
+        (loadFunAsrNanoTokenizer(io, aalloc, in_dir) catch null)
+    else
+        (loadTokenizerForDir(io, aalloc, in_dir) catch null);
+    if (tok_opt) |tok| {
         try metas.append(aalloc, .{ .k = "zstt.tokenizer_byte_level", .v = if (tok.byte_level) 1 else 0 });
         try metas.append(aalloc, .{ .k = "zstt.tokenizer_sentencepiece", .v = if (tok.sentencepiece) 1 else 0 });
         try metas.append(aalloc, .{ .k = "zstt.tokenizer_byte_bpe", .v = if (tok.byte_bpe) 1 else 0 });
@@ -1658,7 +1732,14 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     defer f.close(io);
     var wbuf: [8192]u8 = undefined;
     var fw = f.writer(io, &wbuf);
-    fw.interface.writeAll(bytes) catch return error.InvalidHeader;
+    // Write in bounded chunks: a single write of a multi-GB f32 export
+    // (>3GB for Fun-ASR-Nano) fails in the positional file writer.
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const end = @min(off + (16 << 20), bytes.len);
+        fw.interface.writeAll(bytes[off..end]) catch return error.InvalidHeader;
+        off = end;
+    }
     fw.interface.flush() catch return error.InvalidHeader;
 }
 
