@@ -127,25 +127,27 @@ tokenizer load measured at ~18 ms (not a bottleneck).
 
 ## Model matrix: Moonshine / Zipformer / X-ASR (Apple M5 Pro, macOS, 4 threads)
 
-ReleaseFast, median of 5 runs on an otherwise idle machine, CLI end-to-end
-for zstt (process start, model load and tokenizer included).
-RTF = wall time / audio duration, lower is better.
+ReleaseFast, median of 5 runs on an otherwise idle machine (one warmup run
+discarded), CLI end-to-end for zstt (process start, model load and tokenizer
+included). RTF = wall time / audio duration, lower is better.
 Chinese audio `zh_test.wav` (4.05 s), English `test.wav` (2.67 s).
-Chart: [`docs/perf.svg`](perf.svg). Numbers are after the optimization pass
-(GEMM fma/tile, ONNX no-transpose MatMul, register-blocked attention,
-Zipformer subsample convs routed to GEMM, sparse/packed mel frontend,
-persistent thread pool with spawn fallback for reentrant calls).
+Chart: [`docs/perf.svg`](perf.svg). Numbers are after the full optimization
+pass (GEMM fma/tile; ONNX load-time weight packing + graph pre-binding;
+register-blocked attention; Zipformer subsample convs routed to GEMM;
+sparse/packed mel frontend; q8 panel dequantization; Moonshine per-head KV
+packing + parallel decoder GEMVs; persistent thread pool with spawn fallback
+for reentrant calls).
 
 | Model / format | Audio | Time (s) | RTF |
 |---|---|---|---|
-| Moonshine Tiny (`.pt`) | en 2.67 s | 0.062 | 0.023 |
-| Moonshine Base (`.pt`) | en 2.67 s | 0.101 | 0.038 |
-| Zipformer CTC small zh (`.pt`) | zh 4.05 s | 0.061 | 0.015 |
-| Zipformer CTC small zh (q8 GGUF) | zh 4.05 s | 0.193 | 0.048 |
-| Zipformer CTC small zh (ONNX) | zh 4.05 s | 0.497 | 0.123 |
-| X-ASR transducer (`.pt`) | zh 4.05 s | 0.111 | 0.027 |
-| X-ASR transducer (q8 GGUF, 352 MB) | zh 4.05 s | 0.598 | 0.148 |
-| X-ASR transducer (ONNX) | zh 4.05 s | 1.459 | 0.361 |
+| Moonshine Tiny (`.pt`) | en 2.67 s | 0.057 | 0.021 |
+| Moonshine Base (`.pt`) | en 2.67 s | 0.090 | 0.034 |
+| Zipformer CTC small zh (`.pt`) | zh 4.05 s | 0.060 | 0.015 |
+| Zipformer CTC small zh (q8 GGUF) | zh 4.05 s | 0.058 | 0.014 |
+| Zipformer CTC small zh (ONNX) | zh 4.05 s | 0.169 | 0.042 |
+| X-ASR transducer (`.pt`) | zh 4.05 s | 0.111 | 0.028 |
+| X-ASR transducer (q8 GGUF, 352 MB) | zh 4.05 s | 0.107 | 0.026 |
+| X-ASR transducer (ONNX) | zh 4.05 s | 0.517 | 0.128 |
 
 sherpa-onnx reference on the same ONNX files and audio (Python API,
 recognizer creation + decode, 4 threads, same machine):
@@ -157,16 +159,21 @@ recognizer creation + decode, 4 threads, same machine):
 
 Reading:
 
-- The native `.pt` paths now beat sherpa-onnx's end-to-end total on the same
-  models: Zipformer CTC `.pt` 0.061 s vs 0.216 s (~3.5x), X-ASR `.pt` 0.111 s
-  vs 0.695 s (~6.3x). Even the q8 GGUF builds beat those totals
-  (0.193 s < 0.216 s; 0.598 s < 0.695 s), at ~3x smaller files than `.pt`.
-- The built-in ONNX interpreter is now ~2.3x (CTC) / ~2.1x (X-ASR) slower
-  than sherpa-onnx's totals on the same ONNX files (was 14x / 23x before the
-  optimization pass; the single biggest fix was computing MatMul against the
-  weight's native layout instead of transposing a copy per call). Decode-only,
-  sherpa-onnx's MLAS kernels (0.042 s / 0.284 s) are still ahead. The
-  interpreter's value is running ONNX-only checkpoints with no ONNX
-  dependency.
+- zstt now beats sherpa-onnx's end-to-end total on every row measured here,
+  including on the same ONNX files: Zipformer CTC `.pt` 0.060 s vs 0.216 s
+  (~3.6x), X-ASR `.pt` 0.111 s vs 0.695 s (~6.3x), CTC ONNX 0.169 s vs
+  0.216 s (~1.3x), X-ASR ONNX 0.517 s vs 0.695 s (~1.3x).
+- q8 GGUF is now at speed parity with `.pt` (0.058 s vs 0.060 s; 0.107 s vs
+  0.111 s) at roughly one third of the file size: weight panels are
+  dequantized once per GEMM instead of once per activation row (before this
+  the q8 paths were 3-5x slower than `.pt`).
+- The built-in ONNX interpreter packs constant weights into cache-blocked
+  panels once at load (extra RAM roughly the model size: +84 MiB for the
+  CTC encoder, +570 MiB for X-ASR, originals retained) and pre-binds graph
+  tensor names to slots, which took it from 14x/23x behind sherpa-onnx to
+  ahead on end-to-end totals. Decode-only, sherpa-onnx's MLAS kernels still
+  lead on the CTC encoder (0.042 s vs ~0.12 s of compute here) and are close
+  on X-ASR (0.284 s vs ~0.33 s). The interpreter's value remains running
+  ONNX-only checkpoints with no ONNX dependency.
 - sherpa-onnx numbers include CPython API overhead; a native sherpa binary
   would be faster still.
