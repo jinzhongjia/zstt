@@ -13,7 +13,7 @@
 
 - **Whisper** — validated with `whisper-tiny`; multilingual transcription with automatic language detection.
 - **Cohere Transcribe 2.0** — validated with `cohere-transcribe-2.0-nano`.
-- **Qwen3-ASR** — validated with `Qwen3-ASR-0.6B`.
+- **Qwen3-ASR** — validated with `Qwen3-ASR-0.6B` and `Qwen3-ASR-1.7B`; 30 languages plus Chinese dialect variants, with Q8 GGUF recommended for the larger checkpoint on CPU.
 - **Nemotron 3.5 ASR** — validated with `nemotron-3.5-asr-streaming-0.6b`; streaming FastConformer-RNNT architecture with language prompting.
 - **SenseVoiceSmall** — SAN-M encoder + CTC; validated on English, Chinese, Japanese, Korean, and Cantonese.
 - **Fun-ASR-Nano-2512** — SenseVoice encoder/adaptor + Qwen3-0.6B decoder; hotwords can be used as prompt context.

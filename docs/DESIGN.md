@@ -213,3 +213,7 @@ ownership to the caller (`zstt_free_text`).
   sherpa-onnx ONNX streaming reference exactly (`好这是一个测试今天天很好`);
   the offline Zipformer2 CTC ONNX export (`x`/`x_lens`) matches the same
   reference through the interpreter's If-subgraph path.
+  Qwen3-ASR-1.7B was additionally validated end-to-end with real native
+  BF16 weights and an exported Q8 GGUF; both formats produced the same
+  English transcript, and Q8 produced identical automatic/forced Chinese
+  transcripts on the validation sample.
