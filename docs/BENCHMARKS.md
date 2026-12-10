@@ -124,3 +124,41 @@ tokenizer load measured at ~18 ms (not a bottleneck).
 - whisper-tiny: English transcript exact (auto and `--lang en`); encoder/decoder match independent NumPy references layer by layer. Frontend matches torchaudio slaney at 2.4e-05 max.
 - cohere-transcribe-2.0-nano: English and Chinese transcripts exact; generated ids match transformers reference.
 - Qwen3-ASR-0.6B: English and Chinese transcripts exact (auto and forced language).
+
+## Model matrix: Moonshine / Zipformer / X-ASR (Apple M5 Pro, macOS, 4 threads)
+
+ReleaseFast, median of 3 runs, CLI end-to-end for zstt (process start, model
+load and tokenizer included). RTF = wall time / audio duration, lower is
+better. Chinese audio `zh_test.wav` (4.05 s), English `test.wav` (2.67 s).
+Chart: [`docs/perf.svg`](perf.svg).
+
+| Model / format | Audio | Time (s) | RTF |
+|---|---|---|---|
+| Moonshine Tiny (`.pt`) | en 2.67 s | 0.066 | 0.025 |
+| Moonshine Base (`.pt`) | en 2.67 s | 0.112 | 0.042 |
+| Zipformer CTC small zh (`.pt`) | zh 4.05 s | 0.295 | 0.073 |
+| Zipformer CTC small zh (q8 GGUF) | zh 4.05 s | 0.426 | 0.105 |
+| Zipformer CTC small zh (ONNX) | zh 4.05 s | 2.93 | 0.725 |
+| X-ASR transducer (`.pt`) | zh 4.05 s | 0.411 | 0.102 |
+| X-ASR transducer (q8 GGUF, 352 MB) | zh 4.05 s | 0.892 | 0.220 |
+| X-ASR transducer (ONNX) | zh 4.05 s | 16.6 | 4.11 |
+
+sherpa-onnx reference on the same ONNX files and audio (Python API,
+recognizer creation + decode, 4 threads):
+
+| Model | Create (s) | Decode (s) | Total (s) | RTF |
+|---|---|---|---|---|
+| Zipformer CTC small zh ONNX | 0.167 | 0.042 | 0.209 | 0.052 |
+| X-ASR transducer ONNX | 0.411 | 0.292 | 0.703 | 0.174 |
+
+Reading:
+
+- The native `.pt`/GGUF paths are the fast ones (RTF 0.02-0.22). q8 GGUF
+  trades ~2x speed for ~3x smaller files on these small models (dequantization
+  in the dot products).
+- The built-in ONNX interpreter is 14x (CTC) / 23x (X-ASR) slower than
+  sherpa-onnx's C++ ONNX runtime; it exists to run ONNX-only checkpoints
+  without a native ONNX dependency. Its cost is dominated by the small per-chunk
+  GEMMs (streaming chunk = 8-32 frames) re-streaming the full weight set.
+- sherpa-onnx numbers include CPython API overhead; a native sherpa binary
+  would be faster still.
