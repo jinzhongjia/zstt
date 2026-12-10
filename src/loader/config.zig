@@ -372,6 +372,17 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
                 cfg.no_repeat_ngram = @intCast(v);
             };
             cfg.qwen.chunk_frames = try uintAny(ac, &.{"n_window"}, 50) * 2;
+            // Encoder window attention spans n_window_infer raw frames,
+            // i.e. (post-CNN length of one full chunk) x (n_window_infer /
+            // chunk_frames) audio tokens: 13 x (800 / 100) = 104 for both
+            // Qwen3-ASR checkpoints. Deriving it keeps models with other
+            // window configurations correct.
+            const n_window_infer = try uintAny(ac, &.{"n_window_infer"}, 800);
+            if (cfg.qwen.chunk_frames > 0) {
+                var full: u32 = cfg.qwen.chunk_frames;
+                for (0..3) |_| full = (full - 1) / 2 + 1;
+                cfg.qwen.window_tokens = full * @max(1, n_window_infer / cfg.qwen.chunk_frames);
+            }
             cfg.frontend.n_mels = try uintAny(ac, &.{"num_mel_bins"}, 128);
         },
         .nemotron_asr => {
