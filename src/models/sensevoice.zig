@@ -128,6 +128,82 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
     };
 }
 
+/// Encoder-only view of a SenseVoice checkpoint (no query embeddings, no CTC
+/// head). Used by models that embed `SenseVoiceEncoderSmall` under a
+/// different prefix (e.g. Fun-ASR-Nano's `audio_encoder.`), where the encoder
+/// is fed raw LFR-speech frames with no prepended query tokens.
+pub const EncoderModel = struct {
+    cfg: Cfg,
+    first_layer: SanmLayer,
+    layers: []const SanmLayer,
+    after_norm_w: []const f32,
+    after_norm_b: []const f32,
+    tp_layers: []const SanmLayer,
+    tp_norm_w: []const f32,
+    tp_norm_b: []const f32,
+};
+
+/// Load an encoder-only model from tensors named `{prefix}encoders0.0.…`,
+/// `{prefix}encoders.{i}.…`, `{prefix}tp_encoders.{i}.…`,
+/// `{prefix}after_norm.…` and `{prefix}tp_norm.…`. `prefix` should end with
+/// a dot (e.g. `"audio_encoder."` or `"encoder."`); a leading checkpoint
+/// prefix such as `state_dict.` is tolerated via suffix lookup.
+pub fn loadEncoder(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg, prefix: []const u8) LoadError!EncoderModel {
+    if (cfg.num_blocks == 0) return error.InvalidConfig;
+    const first_prefix = try fmtAlloc(alloc, "{s}encoders0.0.", .{prefix});
+    const first = try loadSanmLayer(alloc, table, first_prefix);
+    const layers = try alloc.alloc(SanmLayer, cfg.num_blocks - 1);
+    for (0..cfg.num_blocks - 1) |i| {
+        const p = try fmtAlloc(alloc, "{s}encoders.{d}.", .{ prefix, i });
+        layers[i] = try loadSanmLayer(alloc, table, p);
+    }
+    const tp = try alloc.alloc(SanmLayer, cfg.tp_blocks);
+    for (0..cfg.tp_blocks) |i| {
+        const p = try fmtAlloc(alloc, "{s}tp_encoders.{d}.", .{ prefix, i });
+        tp[i] = try loadSanmLayer(alloc, table, p);
+    }
+    return .{
+        .cfg = cfg,
+        .first_layer = first,
+        .layers = layers,
+        .after_norm_w = try reqF32Prefixed(table, alloc, prefix, "after_norm.weight"),
+        .after_norm_b = try reqF32Prefixed(table, alloc, prefix, "after_norm.bias"),
+        .tp_layers = tp,
+        .tp_norm_w = try reqF32Prefixed(table, alloc, prefix, "tp_norm.weight"),
+        .tp_norm_b = try reqF32Prefixed(table, alloc, prefix, "tp_norm.bias"),
+    };
+}
+
+/// Run the SANM encoder on `mel` with no query tokens prepended: LFR
+/// stacking, `sqrt(output_size)` scaling and sinusoidal positions (matching
+/// `SenseVoiceEncoderSmall.forward`), the main blocks, `after_norm`, the
+/// tp blocks and the final `tp_norm`. Returns `frames × output_size`, where
+/// `frames` is the LFR frame count.
+pub fn encode(self: *const EncoderModel, alloc: std.mem.Allocator, mel: melmod.Mel, threads: u32) LoadError!struct { data: []const f32, frames: usize } {
+    const cfg = self.cfg;
+    const lfr = try lfrFrames(alloc, mel, cfg.lfr_m, cfg.lfr_n);
+    const in_dim: usize = cfg.input_size;
+    if (lfr.frames * in_dim != lfr.data.len) return error.DimensionMismatch;
+    var x = try alloc.alloc(f32, lfr.data.len);
+    @memcpy(x, lfr.data);
+    const scale: f32 = @floatCast(@sqrt(@as(f64, @floatFromInt(cfg.output_size))));
+    for (x) |*v| v.* *= scale;
+    addSinusoidal(x, lfr.frames, in_dim);
+    x = try sanmLayer(cfg, alloc, &self.first_layer, x, lfr.frames, in_dim, threads);
+    for (self.layers) |*layer| {
+        x = try sanmLayer(cfg, alloc, layer, x, lfr.frames, cfg.output_size, threads);
+    }
+    const h = try alloc.alloc(f32, lfr.frames * cfg.output_size);
+    dispatch.layerNormRows(h, x, self.after_norm_w, self.after_norm_b, 1e-5, cfg.output_size, threads);
+    @memcpy(x, h);
+    for (self.tp_layers) |*layer| {
+        x = try sanmLayer(cfg, alloc, layer, x, lfr.frames, cfg.output_size, threads);
+    }
+    const out = try alloc.alloc(f32, lfr.frames * cfg.output_size);
+    dispatch.layerNormRows(out, x, self.tp_norm_w, self.tp_norm_b, 1e-5, cfg.output_size, threads);
+    return .{ .data = out, .frames = lfr.frames };
+}
+
 pub fn langQueryIndex(lang: []const u8) u32 {
     if (std.mem.eql(u8, lang, "zh")) return 3;
     if (std.mem.eql(u8, lang, "en")) return 4;
@@ -178,7 +254,7 @@ fn addSinusoidal(x: []f32, tokens: usize, depth: usize) void {
 }
 
 fn sanmLayer(
-    self: *const SenseVoiceModel,
+    cfg_in: Cfg,
     alloc: std.mem.Allocator,
     layer: *const SanmLayer,
     x_in: []const f32,
@@ -186,7 +262,7 @@ fn sanmLayer(
     in_dim: usize,
     threads: u32,
 ) LoadError![]f32 {
-    const cfg = self.cfg;
+    const cfg = cfg_in;
     const out_dim: usize = cfg.output_size;
     const eps: f32 = 1e-5;
     const h = try alloc.alloc(f32, tokens * in_dim);
@@ -259,15 +335,15 @@ pub fn transcribe(
     const scale: f32 = @floatCast(@sqrt(@as(f64, @floatFromInt(cfg.output_size))));
     for (x) |*v| v.* *= scale;
     addSinusoidal(x, tokens, in_dim);
-    x = try sanmLayer(self, alloc, &self.first_layer, x, tokens, in_dim, threads);
+    x = try sanmLayer(cfg, alloc, &self.first_layer, x, tokens, in_dim, threads);
     for (self.layers) |*layer| {
-        x = try sanmLayer(self, alloc, layer, x, tokens, cfg.output_size, threads);
+        x = try sanmLayer(cfg, alloc, layer, x, tokens, cfg.output_size, threads);
     }
     const h = try alloc.alloc(f32, tokens * cfg.output_size);
     dispatch.layerNormRows(h, x, self.after_norm_w, self.after_norm_b, 1e-5, cfg.output_size, threads);
     @memcpy(x, h);
     for (self.tp_layers) |*layer| {
-        x = try sanmLayer(self, alloc, layer, x, tokens, cfg.output_size, threads);
+        x = try sanmLayer(cfg, alloc, layer, x, tokens, cfg.output_size, threads);
     }
     dispatch.layerNormRows(h, x, self.tp_norm_w, self.tp_norm_b, 1e-5, cfg.output_size, threads);
     const vocab: usize = self.ctc_w.dim(0);

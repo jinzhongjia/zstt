@@ -193,6 +193,65 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
     };
 }
 
+/// Load only the Qwen3 text decoder (layers, final norm, embeddings) from a
+/// checkpoint whose LLM tensors are named e.g. `llm.model.layers.{i}.…`,
+/// `llm.model.embed_tokens.weight`, `llm.model.norm.weight` and
+/// `llm.lm_head.weight`. The returned model has empty audio-tower fields;
+/// it is valid input to `llmPrefill`/`llmStep`/`newState` only (models such
+/// as Fun-ASR-Nano supply their own audio embeddings). Name resolution
+/// mirrors `load`, with an `llm.`-prefixed spelling tried first.
+pub fn loadLlmOnly(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError!QwenModel {
+    const llm = try alloc.alloc(LlmLayer, cfg.text_layers);
+    for (0..cfg.text_layers) |i| {
+        const exact = try fmtAlloc(alloc, "thinker.model.layers.{d}.", .{i});
+        const pfx1 = try fmtAlloc(alloc, ".model.layers.{d}.", .{i});
+        const pfx2 = try fmtAlloc(alloc, ".layers.{d}.", .{i});
+        const base = if (table.get(try fmtAlloc(alloc, "{s}self_attn.q_proj.weight", .{exact})) != null) exact else if (optSuffix(table, try fmtAlloc(alloc, "{s}self_attn.q_proj.weight", .{pfx1})) != null) pfx1 else pfx2;
+        llm[i] = .{
+            .input_ln_w = try loadF32Suffix(table, alloc, try fmtAlloc(alloc, "{s}input_layernorm.weight", .{base})),
+            .q_w = try reqSuffix(table, try fmtAlloc(alloc, "{s}self_attn.q_proj.weight", .{base})),
+            .k_w = try reqSuffix(table, try fmtAlloc(alloc, "{s}self_attn.k_proj.weight", .{base})),
+            .v_w = try reqSuffix(table, try fmtAlloc(alloc, "{s}self_attn.v_proj.weight", .{base})),
+            .o_w = try reqSuffix(table, try fmtAlloc(alloc, "{s}self_attn.o_proj.weight", .{base})),
+            .q_norm_w = try loadF32Suffix(table, alloc, try fmtAlloc(alloc, "{s}self_attn.q_norm.weight", .{base})),
+            .k_norm_w = try loadF32Suffix(table, alloc, try fmtAlloc(alloc, "{s}self_attn.k_norm.weight", .{base})),
+            .post_ln_w = try loadF32Suffix(table, alloc, try fmtAlloc(alloc, "{s}post_attention_layernorm.weight", .{base})),
+            .gate_w = try reqSuffix(table, try fmtAlloc(alloc, "{s}mlp.gate_proj.weight", .{base})),
+            .up_w = try reqSuffix(table, try fmtAlloc(alloc, "{s}mlp.up_proj.weight", .{base})),
+            .down_w = try reqSuffix(table, try fmtAlloc(alloc, "{s}mlp.down_proj.weight", .{base})),
+        };
+    }
+    const dummy_view = dt.TensorView{ .bytes = &.{}, .dtype = .f32, .shape = .{ 0, 0, 0, 0 }, .ndim = 2 };
+    return .{
+        .cfg = cfg,
+        .conv_w = .{ &.{}, &.{}, &.{} },
+        .conv_b = .{ &.{}, &.{}, &.{} },
+        .conv_in_channels = .{ 1, 0, 0 },
+        .conv_out_channels = .{ 0, 0, 0 },
+        .conv_out_w = dummy_view,
+        .enc_layers = &.{},
+        .ln_post_w = &.{},
+        .ln_post_b = &.{},
+        .proj1_w = dummy_view,
+        .proj1_b = null,
+        .proj2_w = dummy_view,
+        .proj2_b = null,
+        .llm_layers = llm,
+        .llm_final_w = blk: {
+            if (table.get("llm.model.norm.weight")) |v| break :blk try v.materializeF32(alloc);
+            if (optSuffix(table, "llm.model.norm.weight")) |v| break :blk try v.materializeF32(alloc);
+            if (table.get("thinker.model.norm.weight")) |v| break :blk try v.materializeF32(alloc);
+            if (optSuffix(table, "language_model.norm.weight")) |v| break :blk try v.materializeF32(alloc);
+            break :blk try loadF32Suffix(table, alloc, ".norm.weight");
+        },
+        .embed = blk: {
+            if (table.get("llm.model.embed_tokens.weight")) |v| break :blk v;
+            break :blk try reqSuffix(table, "embed_tokens.weight");
+        },
+        .lm_head = table.get("llm.lm_head.weight") orelse optSuffix(table, "lm_head.weight"),
+    };
+}
+
 fn sinusoidAdd(dst: []f32, d: usize, pos_in_chunk: usize) void {
     const half = d / 2;
     for (0..half) |j| {
