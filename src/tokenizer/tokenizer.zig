@@ -21,6 +21,7 @@ pub const Tokenizer = struct {
     byte_decoder: std.AutoHashMap(u21, u8),
     byte_level: bool = false,
     sentencepiece: bool = false,
+    byte_bpe: bool = false,
 
     pub fn deinit(self: *Tokenizer) void {
         self.vocab.deinit();
@@ -63,6 +64,41 @@ pub const Tokenizer = struct {
             const ids = try self.encodeChunk(chunk);
             defer self.alloc.free(ids);
             try out.appendSlice(self.alloc, ids);
+        }
+        return out.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+    }
+
+    /// Greedy longest-match tokenization over the vocabulary. Used for
+    /// hotwords and for token tables without merge rules (tokens.txt).
+    pub fn encodeGreedy(self: *Tokenizer, text: []const u8) LoadError![]const u32 {
+        var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(self.alloc);
+        var pos: usize = 0;
+        while (pos < text.len) {
+            var best_len: usize = 0;
+            var best_id: ?u32 = null;
+            for (self.tokens_by_id, 0..) |maybe_tok, id| {
+                const tok = maybe_tok orelse continue;
+                if (tok.len == 0) continue;
+                if (tok[0] == '<' and tok[tok.len - 1] == '>') continue;
+                var cand: []const u8 = tok;
+                if (std.mem.startsWith(u8, tok, "\u{2581}")) {
+                    const at_word_start = pos == 0 or text[pos - 1] == ' ';
+                    if (!at_word_start) continue;
+                    cand = tok[3..];
+                }
+                if (cand.len == 0 or cand.len > text.len - pos) continue;
+                if (cand.len > best_len and std.mem.eql(u8, text[pos..][0..cand.len], cand)) {
+                    best_len = cand.len;
+                    best_id = @intCast(id);
+                }
+            }
+            if (best_id) |id| {
+                out.append(self.alloc, id) catch return error.OutOfMemory;
+                pos += best_len;
+            } else {
+                pos += @min(utf8Len(text[pos]), text.len - pos);
+            }
         }
         return out.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
     }
@@ -132,6 +168,7 @@ pub const Tokenizer = struct {
     }
 
     pub fn decode(self: *Tokenizer, ids: []const u32) LoadError![]u8 {
+        if (self.byte_bpe) return self.decodeByteBpe(ids);
         if (self.sentencepiece) return self.decodeSentencePiece(ids);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.alloc);
@@ -202,7 +239,72 @@ pub const Tokenizer = struct {
         }
         return replaceInvalidUtf8(self.alloc, items) catch return error.OutOfMemory;
     }
+
+    fn decodeByteBpe(self: *Tokenizer, ids: []const u32) LoadError![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.alloc);
+        for (ids) |id| {
+            const tok = self.tokenOf(id) orelse return error.MissingSpecialToken;
+            var i: usize = 0;
+            while (i < tok.len) {
+                const l = @min(utf8Len(tok[i]), tok.len - i);
+                const cp = std.unicode.utf8Decode(tok[i..][0..l]) catch {
+                    out.append(self.alloc, tok[i]) catch return error.OutOfMemory;
+                    i += 1;
+                    continue;
+                };
+                i += l;
+                if (cp == 0x2581) {
+                    if (out.items.len > 0) {
+                        const last = out.items[out.items.len - 1];
+                        if (last != ' ' and last >= 32 and last < 127) out.append(self.alloc, ' ') catch return error.OutOfMemory;
+                    }
+                } else if (cp == 0x2047) {
+                    out.append(self.alloc, ' ') catch return error.OutOfMemory;
+                } else if (cp < byte_bpe_map.len and byte_bpe_map[cp] != null) {
+                    out.append(self.alloc, byte_bpe_map[cp].?) catch return error.OutOfMemory;
+                } else if (cp >= 32 and cp < 127) {
+                    out.append(self.alloc, @intCast(cp)) catch return error.OutOfMemory;
+                }
+            }
+        }
+        const items = out.items;
+        if (std.unicode.utf8ValidateSlice(items)) {
+            return self.alloc.dupe(u8, items) catch return error.OutOfMemory;
+        }
+        return replaceInvalidUtf8(self.alloc, items) catch return error.OutOfMemory;
+    }
 };
+
+/// icefall byte_utils.BYTE_TO_BCHAR alphabet (index = byte value).
+const byte_bpe_alphabet =
+    "ĀāĂăĄąĆćĈĉĊċČčĎďĐđĒēĔĕĖėĘęĚěĜĝĞğ" ++
+    " !\"#$%&'()*+,-./0123456789:;<=>?@" ++
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`" ++
+    "abcdefghijklmnopqrstuvwxyz{|}~" ++
+    "ĠġĢģĤĥĦħĨĩĪīĬĭĮįİıĴĵĶķĸĹĺĻļĽľŁłŃńŅņŇňŊŋŌōŎŏŐőŒœŔŕŖŗŘřŚśŜŝŞşŠšŢţŤťŦŧŨũŪūŬŭŮůŰűŲųŴŵŶŷŸŹźŻżŽžƀƁƂƃƄƅƆƇƈƉƊƋƌƍƎƏƐƑƒƓƔƕƖƗƘƙƚƛƜƝƞƟƠơƢƣƤƥƦ";
+
+const byte_bpe_map: [0x200]?u8 = blk: {
+    @setEvalBranchQuota(20000);
+    var map: [0x200]?u8 = @splat(null);
+    var b: usize = 0;
+    var i: usize = 0;
+    while (i < byte_bpe_alphabet.len) : (b += 1) {
+        const l = utf8Len(byte_bpe_alphabet[i]);
+        const cp = std.unicode.utf8Decode(byte_bpe_alphabet[i..][0..l]) catch unreachable;
+        map[cp] = @intCast(b);
+        i += l;
+    }
+    break :blk map;
+};
+
+/// Matches sherpa-onnx SymbolTable::IsByteBPE for one token string.
+pub fn isByteBpeToken(t: []const u8) bool {
+    var s = t;
+    while (std.mem.startsWith(u8, s, "\u{2581}")) s = s[3..];
+    for (s) |b| if (b > 0xC6) return false;
+    return true;
+}
 
 /// Matches Nemotron/Parakeet language-tag tokens such as `<en-US>`, `<zh-CN>`.
 pub fn isLangTagToken(t: []const u8) bool {
@@ -272,7 +374,6 @@ pub fn utf8Len(first: u8) usize {
     return 1;
 }
 
-
 fn buildByteEncoder(alloc: std.mem.Allocator) LoadError![256][]const u8 {
     var encoder: [256][]const u8 = undefined;
     var direct: [256]u21 = undefined;
@@ -293,7 +394,6 @@ fn buildByteEncoder(alloc: std.mem.Allocator) LoadError![256][]const u8 {
     }
     return encoder;
 }
-
 
 const CharKind = enum { letter, digit, space, other };
 
@@ -376,7 +476,6 @@ pub fn pretokenize(alloc: std.mem.Allocator, text: []const u8) LoadError![][]u8 
     }
     return chunks.toOwnedSlice(alloc) catch return error.OutOfMemory;
 }
-
 
 fn emptyTokenizer(alloc: std.mem.Allocator) LoadError!Tokenizer {
     const enc = try buildByteEncoder(alloc);
@@ -515,6 +614,48 @@ pub fn loadTokenizerJson(alloc: std.mem.Allocator, src: []const u8) LoadError!To
         }
     }
     try finishByIdTable(alloc, &tok, tok.vocab);
+    return tok;
+}
+
+pub fn loadTokensTxt(alloc: std.mem.Allocator, bytes: []const u8) LoadError!Tokenizer {
+    var max_id: usize = 0;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        const sp = std.mem.lastIndexOfScalar(u8, line, ' ') orelse continue;
+        const id = std.fmt.parseInt(u32, line[sp + 1 ..], 10) catch continue;
+        if (id + 1 > max_id) max_id = id + 1;
+    }
+    if (max_id == 0) return error.InvalidHeader;
+    const tokens = alloc.alloc([]const u8, max_id) catch return error.OutOfMemory;
+    for (tokens) |*t| t.* = "";
+    lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        const sp = std.mem.lastIndexOfScalar(u8, line, ' ') orelse continue;
+        const id = std.fmt.parseInt(u32, line[sp + 1 ..], 10) catch continue;
+        tokens[id] = line[0..sp];
+    }
+    var tok = try fromTokenList(alloc, tokens, &.{});
+    tok.byte_level = false;
+    tok.sentencepiece = true;
+    var all_byte_bpe = true;
+    for (tokens) |t| {
+        if (t.len == 0) continue;
+        if (!isByteBpeToken(t)) {
+            all_byte_bpe = false;
+            break;
+        }
+    }
+    tok.byte_bpe = all_byte_bpe;
+    for (tokens) |t| {
+        if (t.len >= 2 and t[0] == '<' and t[t.len - 1] == '>') {
+            const id = tok.vocab.get(t) orelse continue;
+            tok.specials.put(t, id) catch return error.OutOfMemory;
+        }
+    }
     return tok;
 }
 
@@ -778,4 +919,16 @@ test "sentencepiece protobuf load and decode" {
     try std.testing.expectEqualStrings("hello world", dec);
     const dec_sp = try tok.decode(&[_]u32{ 3, 1 });
     try std.testing.expectEqualStrings("<|en|> hello", dec_sp);
+}
+
+test "greedy tokenization for hotwords" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const tok = try fromTokenList(alloc, &.{ "▁天", "气", "▁天气", "很" }, &.{});
+    var t = tok;
+    const ids = try t.encodeGreedy("天气很好");
+    try std.testing.expectEqual(@as(usize, 2), ids.len);
+    try std.testing.expectEqual(@as(u32, 2), ids[0]); // ▁天气 wins (longest)
+    try std.testing.expectEqual(@as(u32, 3), ids[1]); // 很
 }

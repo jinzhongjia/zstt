@@ -35,6 +35,16 @@ validated at load; malformed files return errors, never panic.
   resolved by name at load. Tokenizer decode also handles Metaspace
   (`▁` word markers, Parakeet/Nemotron) and SentencePiece piece tables
   (SenseVoice `.bpe.model`, parsed as protobuf).
+- ONNX is also a first-class weight format for models that are only
+  published there: `loader/onnx.zig` parses the ONNX protobuf (nodes,
+  attributes, initializers, input shapes, metadata) and `loader/onnx_run.zig`
+  executes the graph with runtime shape inference over f32/i64 tensors
+  (34 op types: broadcast elementwise, Shape/Gather/Slice/Concat/Reshape/
+  Transpose/Expand/Tile/Where, MatMul/Gemm/Conv/Softmax, ...). The X-ASR
+  encoder/decoder/joiner ONNX exports run directly this way; the first
+  encoder chunk matches onnxruntime to 2e-6. It is slower than the native
+  `.pt`/GGUF paths but supports ONNX-only checkpoints (X-ASR punctuation
+  deployment).
 
 Tensor views are `{bytes, dtype, shape[4], ndim}` into the mapping. Small
 tensors (norms/biases) are materialized to f32 in an arena at load; large
@@ -113,6 +123,36 @@ builds are CPU-only, since Zig's built-in ELF loader cannot resolve
   ReLU FFNs, and a CTC head decoded greedily (argmax → collapse → drop
   blank → SentencePiece pieces, `<|...|>` tags stripped). Audio over
   30 s is split at low-energy points like the other families.
+- **Moonshine (tiny/base)**: raw-waveform conv frontend (127/64 →
+  GroupNorm over channels+time → 7/3 → 3/2, GELU between), no mel and no
+  positional embedding table; transformer encoder with partial
+  interleaved RoPE (GPT-J pair layout), then a KV-cached decoder with
+  causal self-attention, cross-attention and a gated SiLU MLP
+  (`fc1` 2× wide, first half up / second half gate). Greedy decoding from
+  `<s>` to `</s>`; the LM head is tied to the token embedding.
+- **Zipformer (icefall/k2)**: 80-dim Kaldi fbank (Povey window, per-frame DC
+  removal + preemphasis, snip-edges=false with edge-repeating reflection) →
+  Conv2dSubsampling (SwooshR, ConvNeXt with a streaming left pad, BiasNorm) →
+  6 stacks with downsampling factors (1, 2, 4, 8, 4, 2): per stack
+  zero-pad/truncate channels, learned weighted-sum downsample, Zipformer2 layers,
+  repeat upsample and a learnable bypass combiner. Each layer follows icefall's
+  order: shared relative-position attention weights (q/k/p with an as_strided
+  relative gather and no 1/sqrt(d) scaling), FF1, NonlinAttention, SelfAttention1,
+  ChunkCausal conv1, FF2, bypass-mid, SelfAttention2, conv2, FF3, BiasNorm,
+  bypass. Attention is chunk-limited (bidirectional within a chunk, bounded left
+  context) and the convolutions are chunk-causal, so one offline pass matches the
+  streaming export. Final full-dimension concat, /2 downsample, then either a CTC
+  head or the RNNT decoder (grouped Conv1d + ReLU, context 2) and tanh joiner.
+  The HF X-ASR checkpoint loads through the extended torchzip reader; X-ASR's
+  public `pretrained.pt` uses the `lang_5000` (no-punctuation) BPE table, while
+  the deployment ONNX bundle ships a separate, punctuation-finetuned checkpoint
+  with its own `tokens.txt` - use the token table that matches the checkpoint
+  (the `.pt` transcribes zh/en test audio correctly with `lang_5000` tokens).
+  Hotwords are supported at decode time (`--hotword`, `--hotword-boost`): the
+  hotword text is greedily tokenized against the token table, a token trie is
+  built, and the logits of tokens continuing the longest matched prefix are
+  boosted before greedy argmax - no weight changes. Zipformer models also
+  export to and load from GGUF (f32 or q8_0), including the transducer head.
 
 ## Memory
 
@@ -131,4 +171,8 @@ ownership to the caller (`zstt_free_text`).
   nemotron-3.5-asr-streaming-0.6b (encoder/enc640/joint logits and en/zh
   transcripts match `Nemotron3_5AsrForRNNT` to float precision), and
   SenseVoiceSmall (en/zh/ja/ko/yue transcripts reproduce the FunASR
-  reference, including the llama.cpp runtime's golden sample).
+  reference, including the llama.cpp runtime's golden sample), and
+  Moonshine tiny (token ids match a NumPy port of
+  `MoonshineForConditionalGeneration` on the same audio; base produces the
+  same transcript on the validation clip). Zipformer2 CTC Chinese matches the
+  sherpa-onnx ONNX streaming reference exactly (`好这是一个测试今天天很好`).

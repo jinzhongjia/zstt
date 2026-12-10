@@ -38,10 +38,11 @@ pub fn main(init: std.process.Init) !void {
 
 fn printHelp(out: *std.Io.Writer) !void {
     try out.writeAll(
-        \\zstt - pure-Zig offline speech-to-text (Whisper / Cohere Transcribe 2.0 / Qwen3-ASR / Nemotron 3.5 ASR / SenseVoice)
+        \\zstt - pure-Zig offline speech-to-text (Whisper / Cohere Transcribe 2.0 / Qwen3-ASR / Nemotron 3.5 ASR / SenseVoice / Moonshine / Zipformer)
         \\
         \\Usage:
-        \\  zstt transcribe --model <HF-dir|.gguf> --audio <wav> [--lang auto|xx] [--threads N] [--max-tokens N]
+        \\  zstt transcribe --model <HF-dir|.gguf|ONNX-dir> --audio <wav> [--lang auto|xx] [--threads N] [--max-tokens N]
+        \\                     [--hotword <text>]... [--hotword-boost N]
         \\  zstt <wav> --model <dir>            same (subcommand optional)
         \\  zstt inspect --model <HF-dir|.gguf>
         \\  zstt quantize --model <HF-dir> --out <out.gguf> [--f32]   Q8_0 unless --f32
@@ -67,9 +68,12 @@ const Opts = struct {
     cohere: bool = false,
     nemotron: bool = false,
     sensevoice: bool = false,
+    zipformer: bool = false,
     full_padding: bool = false,
     trim_padding: bool = false,
     no_gpu: bool = false,
+    hotwords: std.ArrayList([]const u8) = .empty,
+    hotword_boost: f32 = 2.0,
     positional: std.ArrayList([]const u8) = .empty,
 };
 
@@ -79,23 +83,37 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--model") and i + 1 < args.len) {
-            i += 1; o.model = args[i];
+            i += 1;
+            o.model = args[i];
         } else if (std.mem.eql(u8, a, "--audio") and i + 1 < args.len) {
-            i += 1; o.audio = args[i];
+            i += 1;
+            o.audio = args[i];
         } else if (std.mem.eql(u8, a, "--lang") and i + 1 < args.len) {
-            i += 1; o.lang = args[i];
+            i += 1;
+            o.lang = args[i];
         } else if (std.mem.eql(u8, a, "--threads") and i + 1 < args.len) {
-            i += 1; o.threads = std.fmt.parseInt(u32, args[i], 10) catch 0;
+            i += 1;
+            o.threads = std.fmt.parseInt(u32, args[i], 10) catch 0;
         } else if (std.mem.eql(u8, a, "--max-tokens") and i + 1 < args.len) {
-            i += 1; o.max_tokens = std.fmt.parseInt(i32, args[i], 10) catch 0;
+            i += 1;
+            o.max_tokens = std.fmt.parseInt(i32, args[i], 10) catch 0;
         } else if (std.mem.eql(u8, a, "--out") and i + 1 < args.len) {
-            i += 1; o.out_path = args[i];
+            i += 1;
+            o.out_path = args[i];
         } else if (std.mem.eql(u8, a, "--n-mels") and i + 1 < args.len) {
-            i += 1; o.n_mels = std.fmt.parseInt(u32, args[i], 10) catch 80;
+            i += 1;
+            o.n_mels = std.fmt.parseInt(u32, args[i], 10) catch 80;
         } else if (std.mem.eql(u8, a, "--expect-frames") and i + 1 < args.len) {
-            i += 1; o.expect_frames = std.fmt.parseInt(u32, args[i], 10) catch 0;
+            i += 1;
+            o.expect_frames = std.fmt.parseInt(u32, args[i], 10) catch 0;
         } else if (std.mem.eql(u8, a, "--no-gpu")) {
             o.no_gpu = true;
+        } else if (std.mem.eql(u8, a, "--hotword") and i + 1 < args.len) {
+            i += 1;
+            try o.hotwords.append(gpa, args[i]);
+        } else if (std.mem.eql(u8, a, "--hotword-boost") and i + 1 < args.len) {
+            i += 1;
+            o.hotword_boost = std.fmt.parseFloat(f32, args[i]) catch 2.0;
         } else if (std.mem.eql(u8, a, "--full-padding")) {
             o.full_padding = true;
         } else if (std.mem.eql(u8, a, "--trim-padding")) {
@@ -106,6 +124,8 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
             o.nemotron = true;
         } else if (std.mem.eql(u8, a, "--sensevoice")) {
             o.sensevoice = true;
+        } else if (std.mem.eql(u8, a, "--zipformer")) {
+            o.zipformer = true;
         } else if (std.mem.eql(u8, a, "--no-normalize")) {
             o.no_normalize = true;
         } else if (std.mem.eql(u8, a, "--debug")) {
@@ -150,6 +170,8 @@ fn transcribeFile(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, wav_p
         .debug_dump = opts.debug,
         .trim_padding = opts.trim_padding and !opts.full_padding,
         .use_gpu = !opts.no_gpu,
+        .hotwords = opts.hotwords.items,
+        .hotword_boost = if (opts.hotwords.items.len > 0) opts.hotword_boost else 0,
     });
     const wav_bytes = try readWholeFile(io, gpa, wav_path);
     defer gpa.free(wav_bytes);
@@ -238,7 +260,7 @@ fn cmdMelDump(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
         .preemphasis = 0.97,
         .remove_dc_frame = true,
         .snip_edges = true,
-        .input_scale = 32768.0,
+        .input_scale = 1.0,
         .log_kind = .ln_clamp,
         .normalize = false,
         .pad_mode = .zero,
@@ -253,6 +275,24 @@ fn cmdMelDump(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
         .normalize = false,
         .drop_last_frame = true,
         .pad_mode = .zero,
+        .target_frames = opts.expect_frames,
+    } else if (opts.zipformer) .{
+        .n_mels = 80,
+        .n_fft = 512,
+        .hop = 160,
+        .win_length = 400,
+        .window_periodic = false,
+        .window_povey = true,
+        .kaldi_mel = true,
+        .fmin = 20,
+        .fmax = 7600,
+        .preemphasis = 0.97,
+        .remove_dc_frame = true,
+        .snip_edges = false,
+        .input_scale = 1.0,
+        .log_kind = .ln_clamp,
+        .normalize = false,
+        .pad_mode = .reflect_both,
         .target_frames = opts.expect_frames,
     } else if (opts.cohere) .{
         .n_mels = 128,

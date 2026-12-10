@@ -2,10 +2,13 @@
 
 Pure-Zig offline speech-to-text engine. No third-party inference dependencies.
 Supports Whisper, Cohere Transcribe 2.0, Qwen3-ASR, Nemotron 3.5 ASR
-Streaming (FastConformer-RNNT with language prompting) and SenseVoiceSmall
-(SAN-M encoder + CTC) from native Hugging Face directories
-(`.safetensors` + `config.json` / `processor_config.json` + tokenizer) or
-GGUF (zstt's own, plus the llama.cpp SenseVoice GGUF and the
+Streaming (FastConformer-RNNT with language prompting), SenseVoiceSmall
+(SAN-M encoder + CTC), Moonshine (conv frontend + RoPE encoder-decoder) and
+Zipformer (icefall/k2 encoder with CTC or RNNT transducer heads)
+from native Hugging Face directories
+(`.safetensors` + `config.json` / `processor_config.json` + tokenizer),
+GGUF, or ONNX (X-ASR encoder/decoder/joiner through a built-in ONNX-subset
+interpreter) (zstt's own, plus the llama.cpp SenseVoice GGUF and the
 NeMo-Speech.cpp Nemotron GGUF layouts). SenseVoice also loads natively
 from its FunASR directory (`model.pt` + `config.yaml` +
 SentencePiece `.bpe.model`); `tools/convert_sensevoice.py` converts it to
@@ -13,9 +16,12 @@ the safetensors layout.
 Cross-compiles to Windows, macOS, Linux (musl static), and WebAssembly.
 
 Validated on real weights: whisper-tiny, cohere-transcribe-2.0-nano,
-Qwen3-ASR-0.6B, nemotron-3.5-asr-streaming-0.6b and SenseVoiceSmall produce
-exact transcripts (en/zh/ja/ko/yue as applicable) matching transformers /
-FunASR-family references.
+Qwen3-ASR-0.6B, nemotron-3.5-asr-streaming-0.6b, SenseVoiceSmall,
+Moonshine tiny/base and streaming Zipformer2 CTC Chinese produce exact
+transcripts (en/zh/ja/ko/yue as applicable) matching transformers /
+FunASR-family / sherpa-onnx references. The X-ASR Zipformer transducer
+checkpoint transcribes zh/en test audio correctly when paired with its
+matching `lang_5000` token table.
 See `docs/BENCHMARKS.md` for the sherpa-onnx comparison.
 
 ## Build
@@ -32,7 +38,7 @@ Targets: `x86_64-windows-gnu`, `aarch64-macos`, `x86_64-macos`,
 `x86_64-linux-musl`, `aarch64-linux-musl`, `wasm32-freestanding`, `wasm32-wasi`.
 
 Options: `-Doptimize`, `-Dbuild-lib`, `-Denable-avxvnni`, `-Denable-vulkan`,
-`-Dwasm-threads`. CLI: `--threads N`, `--lang auto|xx`, `--max-tokens N`,
+`-Dwasm-threads`. CLI: `--threads N`, `--lang auto|xx`, `--max-tokens N`, `--hotword <text>` (repeatable, transducer models), `--hotword-boost N`,
 `--trim-padding` (Whisper: encode only the real audio frames; faster but
 prone to repetition, default is standard 30 s padding), `--no-gpu`, `--debug`.
 

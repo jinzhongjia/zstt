@@ -21,6 +21,7 @@ pub const Params = struct {
     per_bin_normalize: bool = false,
     kaldi_mel: bool = false,
     window_hamming: bool = false,
+    window_povey: bool = false,
     snip_edges: bool = false,
     remove_dc_frame: bool = false,
     input_scale: f32 = 1.0,
@@ -34,6 +35,17 @@ fn reflectIndex(idx: i64, len: usize) usize {
     var m = @mod(idx, period);
     if (m < 0) m += period;
     if (m >= @as(i64, @intCast(len))) m = period - m;
+    return @intCast(m);
+}
+
+/// Kaldi's snip_edges=false padding repeats the edge sample (index -1 -> 0),
+/// unlike torch-style reflection (index -1 -> 1).
+fn kaldiReflectIndex(idx: i64, len: usize) usize {
+    if (len <= 1) return 0;
+    const period: i64 = @intCast(2 * len);
+    var m = @mod(idx, period);
+    if (m < 0) m += period;
+    if (m >= @as(i64, @intCast(len))) m = period - 1 - m;
     return @intCast(m);
 }
 
@@ -124,6 +136,12 @@ pub fn naturalFrames(sample_count: usize, p: Params) usize {
     return 1 + sample_count / @as(usize, p.hop);
 }
 
+fn poveyWindow(i: usize, n: usize) f32 {
+    const denom: f32 = @floatFromInt(@max(n - 1, 1));
+    const hann = 0.5 - 0.5 * @cos(2.0 * std.math.pi * @as(f32, @floatFromInt(i)) / denom);
+    return std.math.pow(f32, hann, 0.85);
+}
+
 pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) error{OutOfMemory}!Mel {
     const n_fft: usize = p.n_fft;
     const hop: usize = p.hop;
@@ -131,6 +149,9 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
     var frames = naturalFrames(samples.len, p);
     if (p.snip_edges) {
         frames = if (samples.len >= win_len0) 1 + (samples.len - win_len0) / hop else 1;
+    } else if (p.kaldi_mel) {
+        // Kaldi flushes: num_frames = (num_samples + frame_shift/2) / frame_shift.
+        frames = (samples.len + hop / 2) / hop;
     }
     if (p.drop_last_frame and frames > 1) frames -= 1;
     if (p.target_frames > 0) frames = p.target_frames;
@@ -166,7 +187,9 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
     const win = try alloc.alloc(f32, win_len);
     defer alloc.free(win);
     for (0..win_len) |i| {
-        if (p.window_hamming) {
+        if (p.window_povey) {
+            win[i] = poveyWindow(i, win_len);
+        } else if (p.window_hamming) {
             const denom: f32 = @floatFromInt(@max(win_len - 1, 1));
             win[i] = 0.54 - 0.46 * @cos(2.0 * std.math.pi * @as(f32, @floatFromInt(i)) / denom);
         } else {
@@ -190,7 +213,12 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
     const frame_buf = try alloc.alloc(f32, win_len);
     defer alloc.free(frame_buf);
     for (0..frames) |t| {
-        const win_start: i64 = if (p.snip_edges) @as(i64, @intCast(t * hop)) else @as(i64, @intCast(t * hop)) - @as(i64, @intCast(half_win));
+        const win_start: i64 = if (p.snip_edges)
+            @intCast(t * hop)
+        else if (p.kaldi_mel)
+            @as(i64, @intCast(t * hop + hop / 2)) - @as(i64, @intCast(half_win))
+        else
+            @as(i64, @intCast(t * hop)) - @as(i64, @intCast(half_win));
         const win_end: i64 = win_start + @as(i64, @intCast(win_len));
         const fully_outside = (win_end <= 0 or win_start >= len_i64);
         const can_skip = fully_outside and (p.pad_mode == .zero or (p.pad_mode == .reflect_start and win_start >= len_i64));
@@ -205,13 +233,14 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
             if (src_signed >= 0 and src_signed < len_i64) {
                 v = src_samples[@intCast(src_signed)];
             } else if (src_samples.len > 0) {
+                const reflectFn: *const fn (i64, usize) usize = if (p.kaldi_mel) &kaldiReflectIndex else &reflectIndex;
                 switch (p.pad_mode) {
                     .zero => {},
                     .reflect_start => if (src_signed < 0) {
-                        v = src_samples[reflectIndex(src_signed, src_samples.len)];
+                        v = src_samples[reflectFn(src_signed, src_samples.len)];
                     },
                     .reflect_both => {
-                        v = src_samples[reflectIndex(src_signed, src_samples.len)];
+                        v = src_samples[reflectFn(src_signed, src_samples.len)];
                     },
                 }
             }
@@ -307,7 +336,10 @@ test "mel frames and filterbank" {
         var best: f32 = -1;
         for (0..n_freqs) |k| {
             const v = fb[m * n_freqs + k];
-            if (v > best) { best = v; peak = k; }
+            if (v > best) {
+                best = v;
+                peak = k;
+            }
         }
         if (peak < prev_peak) ok = false;
         prev_peak = peak;
@@ -328,4 +360,31 @@ test "mel frames and filterbank" {
     const q = try computeLogMel(a, samples, .{ .n_mels = 128, .drop_last_frame = true });
     defer a.free(q.data);
     try std.testing.expectEqual(@as(usize, 100), q.frames);
+}
+
+test "povey window" {
+    const n = 400;
+    try std.testing.expectApproxEqAbs(@as(f32, 0), poveyWindow(0, n), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), poveyWindow(199, n), 1e-3);
+    for (1..n / 2) |i| {
+        try std.testing.expectApproxEqAbs(poveyWindow(i, n), poveyWindow(n - 1 - i, n), 1e-6);
+    }
+
+    const a = std.testing.allocator;
+    const samples = try a.alloc(f32, 16000);
+    defer a.free(samples);
+    for (samples, 0..) |*s, i| s.* = 0.5 * @sin(2.0 * std.math.pi * 440.0 * @as(f32, @floatFromInt(i)) / 16000.0);
+    const hann = try computeLogMel(a, samples, .{ .n_mels = 80, .normalize = false, .window_periodic = false });
+    defer a.free(hann.data);
+    const povey = try computeLogMel(a, samples, .{ .n_mels = 80, .normalize = false, .window_povey = true });
+    defer a.free(povey.data);
+    const both = try computeLogMel(a, samples, .{ .n_mels = 80, .normalize = false, .window_povey = true, .window_hamming = true });
+    defer a.free(both.data);
+    try std.testing.expectEqual(hann.data.len, povey.data.len);
+    var differs = false;
+    for (hann.data, povey.data) |h, v| {
+        if (@abs(h - v) > 1e-3) differs = true;
+    }
+    try std.testing.expect(differs);
+    for (povey.data, both.data) |v, b| try std.testing.expectApproxEqAbs(v, b, 1e-6);
 }
