@@ -2555,6 +2555,46 @@ fn convOp(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
     const ph: usize = if (rank == 4) (if (pads) |pp| @intCast(pp[0]) else 0) else 0;
     const pw: usize = if (pads) |pp| (if (rank == 4) @intCast(pp[1]) else @intCast(pp[0])) else 0;
     _ = in_spatial;
+
+    // Group-1 conv with an initializer weight: im2col + the packed
+    // pointwise kernel (W treated as [c_out, c_in*kernel] and packed
+    // transposed over c_out). Covers the big subsample convs; the
+    // packed copy is built once and reused every chunk.
+    if (group == 1 and n_batch == 1 and s.slotIsInit(bnd.ins[1])) {
+        const k_eff = c_in * kernel_numel;
+        const work = @as(u128, c_out) * out_spatial * k_eff;
+        if (work >= (1 << 20)) {
+            const key = PackKey{ .name = s.slotName(bnd.ins[1]), .k = k_eff, .n = c_out, .batch = 1, .transposed = true };
+            const pwgt = try s.getOrPackPacked(key, wv);
+            const cols = try alloc.alloc(f32, k_eff * out_spatial);
+            defer alloc.free(cols);
+            for (0..c_in) |ci| {
+                for (0..kh) |kti| {
+                    for (0..kw) |kfi| {
+                        const r = (ci * kh + kti) * kw + kfi;
+                        const crow = cols[r * out_spatial ..][0..out_spatial];
+                        for (0..oh) |ti| {
+                            const src_h = @as(i64, @intCast(ti * sh + kti)) - @as(i64, @intCast(ph));
+                            const orow = crow[ti * ow ..][0..ow];
+                            if (src_h < 0 or src_h >= @as(i64, @intCast(in_h))) {
+                                @memset(orow, 0);
+                                continue;
+                            }
+                            const xrow = xv[((ci * in_h) + @as(usize, @intCast(src_h))) * in_w ..];
+                            for (0..ow) |fi| {
+                                const src_w = @as(i64, @intCast(fi * sw + kfi)) - @as(i64, @intCast(pw));
+                                orow[fi] = if (src_w < 0 or src_w >= @as(i64, @intCast(in_w))) 0 else xrow[@intCast(src_w)];
+                            }
+                        }
+                    }
+                }
+            }
+            const bias_slice: ?[]const f32 = if (bias) |bb| bb.kind.f32 else null;
+            packedConv1x1(cols, pwgt.batchSlice(0), ov, k_eff, c_out, out_spatial, bias_slice);
+            s.putAt(bnd.outs, 0, out);
+            return;
+        }
+    }
     for (0..n_batch) |bn| {
         for (0..c_out) |co| {
             const g = co / group_out;
