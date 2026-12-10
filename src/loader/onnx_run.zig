@@ -1690,8 +1690,8 @@ test "onnx interpreter runs a small matmul graph" {
 
 fn onnxDir() ?[]const u8 {
     if (comptime @import("builtin").os.tag == .freestanding) return null;
-    const v = std.c.getenv("ZSTT_ONNX_DIR") orelse return null;
-    return std.mem.span(v);
+    // Test-only helper: small leak is fine (page allocator, few calls).
+    return std.process.getEnvVarOwned(std.heap.page_allocator, "ZSTT_ONNX_DIR") catch null;
 }
 
 test "decoder onnx parity" {
