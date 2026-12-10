@@ -41,7 +41,7 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\zstt - pure-Zig offline speech-to-text (Whisper / Cohere Transcribe 2.0 / Qwen3-ASR / Nemotron 3.5 ASR / SenseVoice / Moonshine / Zipformer)
         \\
         \\Usage:
-        \\  zstt transcribe --model <HF-dir|.gguf|ONNX-dir> --audio <wav> [--lang auto|xx] [--threads N] [--max-tokens N]
+        \\  zstt transcribe --model <HF-dir|.gguf|ONNX-dir> --audio <wav> [--lang auto|xx] [--mode verbatim|clean] [--threads N] [--max-tokens N]
         \\                     [--hotword <text>]... [--hotword-boost N]
         \\  zstt <wav> --model <dir>            same (subcommand optional)
         \\  zstt inspect --model <HF-dir|.gguf>
@@ -57,6 +57,7 @@ const Opts = struct {
     model: ?[]const u8 = null,
     audio: ?[]const u8 = null,
     lang: []const u8 = "auto",
+    mode: []const u8 = "verbatim",
     threads: u32 = 0,
     max_tokens: i32 = 0,
     out_path: ?[]const u8 = null,
@@ -91,6 +92,9 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         } else if (std.mem.eql(u8, a, "--lang") and i + 1 < args.len) {
             i += 1;
             o.lang = args[i];
+        } else if (std.mem.eql(u8, a, "--mode") and i + 1 < args.len) {
+            i += 1;
+            o.mode = args[i];
         } else if (std.mem.eql(u8, a, "--threads") and i + 1 < args.len) {
             i += 1;
             o.threads = std.fmt.parseInt(u32, args[i], 10) catch 0;
@@ -170,6 +174,7 @@ fn transcribeFile(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, wav_p
         .debug_dump = opts.debug,
         .trim_padding = opts.trim_padding and !opts.full_padding,
         .use_gpu = !opts.no_gpu,
+        .cohere_mode = opts.mode,
         .hotwords = opts.hotwords.items,
         .hotword_boost = if (opts.hotwords.items.len > 0) opts.hotword_boost else 0,
     });

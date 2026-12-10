@@ -35,6 +35,7 @@ pub const Options = struct {
     debug_dump: bool = false,
     trim_padding: bool = false,
     use_gpu: bool = true,
+    cohere_mode: []const u8 = "verbatim",
 };
 
 pub const COptions = extern struct {
@@ -679,6 +680,7 @@ fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed:
             .n_mels = if (ggufInt(parsed, "zstt.n_mels")) |v| @intCast(v) else 128,
             .vocab_size = ui(parsed, "zstt.vocab_size"),
             .rope_theta = ggufFloat(parsed, "zstt.rope_theta") orelse 10000,
+            .max_position_embeddings = if (ggufInt(parsed, "zstt.max_position_embeddings")) |v| @intCast(v) else 4096,
             .enc_eps = ggufFloat(parsed, "zstt.enc_eps") orelse 1e-6,
             .dec_eps = ggufFloat(parsed, "zstt.dec_eps") orelse 1e-6,
         };
@@ -1139,6 +1141,7 @@ fn decodeParamsFor(self: *Engine, alloc: std.mem.Allocator, tok: *tokenizer_mod.
         .no_repeat_ngram = self.config.no_repeat_ngram,
         .repetition_penalty = self.options.repetition_penalty,
         .threads = self.options.threads,
+        .cohere_mode = self.options.cohere_mode,
         .debug_dump = self.options.debug_dump,
         .io = self.io,
     };
@@ -2103,6 +2106,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.subsample_channels", .v = cfg.cohere.subsample_channels });
         try metas.append(aalloc, .{ .k = "zstt.n_mels", .v = cfg.cohere.n_mels });
         try metas.append(aalloc, .{ .k = "zstt.vocab_size", .v = cfg.cohere.vocab_size });
+        try metas.append(aalloc, .{ .k = "zstt.max_position_embeddings", .v = cfg.cohere.max_position_embeddings });
         try appendFloatStr(aalloc, &str_metas, "zstt.rope_theta", cfg.cohere.rope_theta);
         try appendFloatStr(aalloc, &str_metas, "zstt.enc_eps", cfg.cohere.enc_eps);
         try appendFloatStr(aalloc, &str_metas, "zstt.dec_eps", cfg.cohere.dec_eps);
