@@ -15,6 +15,10 @@ const QwenCfg = cfgmod.QwenCfg;
 
 /// Fun-ASR-Nano-2512 defaults, from the checkpoint's `config.yaml`
 /// (`audio_encoder_conf` / `frontend_conf`) and Qwen3-0.6B `config.json`.
+/// `load` overrides every shape-derivable field via `inferDims`; the
+/// remaining fields here are frontend constants not exposed by tensor
+/// shapes (`n_mels`, `lfr_m`/`lfr_n`, `win_length`, `textnorm_query`,
+/// `vocab_size`/`blank_id` unused by the encoder-only path).
 pub const sense_cfg_default = SenseCfg{
     .input_size = 560,
     .output_size = 512,
@@ -32,6 +36,13 @@ pub const sense_cfg_default = SenseCfg{
     .textnorm_query = 15,
 };
 
+/// Qwen3-0.6B defaults. `load` overrides `hidden_size`, `vocab_size` and
+/// `text_layers` from tensor shapes via `inferDims`. `text_heads` (16),
+/// `text_kv_heads` (8) and `head_dim` (128) cannot be uniquely derived
+/// from shapes alone, so they stay as validated constants (checked
+/// against `layers.0` q/k/v/o projection shapes in `inferDims`);
+/// `rope_theta`/`rms_eps` come from Qwen3-0.6B `config.json` and are not
+/// present in tensor shapes. Audio-tower fields are unused (`loadLlmOnly`).
 pub const qwen_cfg_default = QwenCfg{
     .audio_d_model = 0,
     .audio_layers = 0,
@@ -143,7 +154,7 @@ fn loadAdaptorLayer(alloc: std.mem.Allocator, table: st.TensorTable, idx: usize)
     };
 }
 
-fn loadAdaptor(alloc: std.mem.Allocator, table: st.TensorTable) LoadError!AudioAdaptor {
+fn loadAdaptor(alloc: std.mem.Allocator, table: st.TensorTable, n_blocks: usize, heads: usize) LoadError!AudioAdaptor {
     const linear1_w = try reqSuffix(table, "audio_adaptor.linear1.weight");
     const linear2_w = try reqSuffix(table, "audio_adaptor.linear2.weight");
     if (linear1_w.ndim != 2 or linear2_w.ndim != 2) return error.DimensionMismatch;
@@ -151,11 +162,12 @@ fn loadAdaptor(alloc: std.mem.Allocator, table: st.TensorTable) LoadError!AudioA
     const encoder_dim = linear1_w.dim(1);
     const llm_dim = linear2_w.dim(0);
     if (linear2_w.dim(1) != ffn_dim) return error.DimensionMismatch;
-    // FunASR defaults: attention_heads = 8 when unset in the adaptor conf.
-    const heads: usize = 8;
-    if (llm_dim % heads != 0) return error.DimensionMismatch;
-    const blocks = try alloc.alloc(AdaptorLayer, 2);
-    for (0..2) |i| blocks[i] = try loadAdaptorLayer(alloc, table, i);
+    // `heads`/`n_blocks` come from `inferDims` (llm_dim / 128 and a probe
+    // count of `audio_adaptor.blocks.{i}.`); re-validate here.
+    if (heads == 0 or llm_dim % heads != 0) return error.DimensionMismatch;
+    if (n_blocks == 0) return error.MissingTensor;
+    const blocks = try alloc.alloc(AdaptorLayer, n_blocks);
+    for (0..n_blocks) |i| blocks[i] = try loadAdaptorLayer(alloc, table, i);
     for (blocks) |*b| {
         if (b.q_w.dim(0) != llm_dim or b.q_w.dim(1) != llm_dim) return error.DimensionMismatch;
         if (b.ff2_w.dim(0) != llm_dim) return error.DimensionMismatch;
@@ -231,16 +243,210 @@ pub const FunAsrNanoModel = struct {
     llm: qwen.QwenModel,
 };
 
+/// Dimensions inferred from tensor shapes in `inferDims`. On the real
+/// Fun-ASR-Nano-2512 checkpoint these equal: encoder 50 + 20 blocks,
+/// output 512, linear 2048, heads 4, input 560, kernel 11; adaptor
+/// 2 blocks, ffn 2048, llm 1024, encoder 512, heads 8; LLM hidden 1024,
+/// vocab 151936, 28 layers, intermediate 3072, q/kv heads 16/8, head_dim 128.
+pub const InferredDims = struct {
+    enc_num_blocks: usize,
+    enc_tp_blocks: usize,
+    enc_input_size: usize,
+    enc_output_size: usize,
+    enc_linear_units: usize,
+    enc_attention_heads: usize,
+    enc_kernel_size: usize,
+    adaptor_blocks: usize,
+    adaptor_ffn_dim: usize,
+    adaptor_llm_dim: usize,
+    adaptor_encoder_dim: usize,
+    adaptor_heads: usize,
+    llm_hidden: usize,
+    llm_vocab: usize,
+    llm_layers: usize,
+    llm_intermediate: usize,
+    llm_q_heads: usize,
+    llm_kv_heads: usize,
+    llm_head_dim: usize,
+};
+
+fn countProbe(table: st.TensorTable, alloc: std.mem.Allocator, comptime fmt: []const u8) LoadError!usize {
+    var i: usize = 0;
+    while (true) {
+        const name = try fmtAlloc(alloc, fmt, .{i});
+        if (table.getBySuffix(name) == null) break;
+        i += 1;
+    }
+    return i;
+}
+
+fn dimsU32(v: usize) LoadError!u32 {
+    return std.math.cast(u32, v) orelse return error.DimensionMismatch;
+}
+
+/// Infer all shape-derivable dimensions of a Fun-ASR-Nano checkpoint from
+/// tensor shapes/key probes, validating cross-shape consistency
+/// (`MissingTensor`/`DimensionMismatch` on inconsistency). Lookup is by
+/// suffix, so a leading `state_dict.` prefix is tolerated. Probes use
+/// fully-qualified suffixes (`audio_encoder.encoders.{i}.…`, not bare
+/// `encoders.{i}.…`, which would also match `tp_encoders.…`).
+///
+/// Remaining constants, not derivable from shapes alone: encoder SANM
+/// `head_dim = 128` (so `attention_heads = output_size / 128`, validated
+/// against `linear_q_k_v` rows `== 3 * output_size`); adaptor
+/// `downsample_rate = 1` (hence `encoder_dim = linear1` cols) and
+/// `heads = llm_dim / 128` (validated by `linear_q` rows `== llm_dim`);
+/// LLM Qwen3-0.6B `q_heads/kv_heads/head_dim = 16/8/128` (validated
+/// against layer-0 q/k/v/o projection rows/cols). Encoder `kernel_size`
+/// is read from the first block's FSMN conv shape when exposed
+/// (PyTorch layout `[D,1,K]` -> `K`; GGUF `[K,D]` -> `K`), otherwise the
+/// validated constant 11 is kept.
+pub fn inferDims(alloc: std.mem.Allocator, table: st.TensorTable) LoadError!InferredDims {
+    // ---- LLM head constants (Qwen3-0.6B), validated below ----
+    const llm_q_heads: usize = qwen_cfg_default.text_heads;
+    const llm_kv_heads: usize = qwen_cfg_default.text_kv_heads;
+    const llm_head_dim: usize = qwen_cfg_default.head_dim;
+
+    // ---- Encoder ----
+    const after_norm = try reqSuffix(table, "audio_encoder.after_norm.weight");
+    if (after_norm.ndim != 1 or after_norm.dim(0) == 0) return error.DimensionMismatch;
+    const enc_output_size = after_norm.dim(0);
+    const tp_norm = try reqSuffix(table, "audio_encoder.tp_norm.weight");
+    if (tp_norm.ndim != 1 or tp_norm.dim(0) != enc_output_size) return error.DimensionMismatch;
+
+    const first_qkv = try reqSuffix(table, "audio_encoder.encoders0.0.self_attn.linear_q_k_v.weight");
+    if (first_qkv.ndim != 2) return error.DimensionMismatch;
+    const enc_input_size = first_qkv.dim(1);
+    if (enc_input_size == 0) return error.DimensionMismatch;
+    const first_norm1 = try reqSuffix(table, "audio_encoder.encoders0.0.norm1.weight");
+    if (first_norm1.ndim != 1 or first_norm1.dim(0) != enc_input_size) return error.DimensionMismatch;
+
+    // SANM head_dim convention: heads = output_size / 128.
+    const sanm_head_dim: usize = 128;
+    if (enc_output_size % sanm_head_dim != 0) return error.DimensionMismatch;
+    const enc_attention_heads = enc_output_size / sanm_head_dim;
+    if (first_qkv.dim(0) != 3 * enc_attention_heads * sanm_head_dim) return error.DimensionMismatch;
+
+    const enc_num_blocks = 1 + try countProbe(table, alloc, "audio_encoder.encoders.{d}.self_attn.linear_q_k_v.weight");
+    const enc_tp_blocks = try countProbe(table, alloc, "audio_encoder.tp_encoders.{d}.self_attn.linear_q_k_v.weight");
+
+    const first_ff1 = try reqSuffix(table, "audio_encoder.encoders0.0.feed_forward.w_1.weight");
+    if (first_ff1.ndim != 2 or first_ff1.dim(0) == 0) return error.DimensionMismatch;
+    const enc_linear_units = first_ff1.dim(0);
+    const first_ff2 = try reqSuffix(table, "audio_encoder.encoders0.0.feed_forward.w_2.weight");
+    if (first_ff2.ndim != 2 or first_ff2.dim(0) != enc_output_size or first_ff2.dim(1) != enc_linear_units) return error.DimensionMismatch;
+
+    // Kernel size from the FSMN depthwise conv shape if it exposes one.
+    var enc_kernel_size: usize = 11; // validated constant fallback (config.yaml kernel_size: 11)
+    const fsmn = try reqSuffix(table, "audio_encoder.encoders0.0.self_attn.fsmn_block.weight");
+    if (fsmn.ndim == 3) {
+        if (fsmn.dim(0) != enc_output_size or fsmn.dim(1) != 1 or fsmn.dim(2) == 0) return error.DimensionMismatch;
+        enc_kernel_size = fsmn.dim(2);
+    } else if (fsmn.ndim == 2) {
+        if (fsmn.dim(1) != enc_output_size or fsmn.dim(0) == 0) return error.DimensionMismatch;
+        enc_kernel_size = fsmn.dim(0);
+    }
+
+    // ---- Adaptor ----
+    const linear1 = try reqSuffix(table, "audio_adaptor.linear1.weight");
+    const linear2 = try reqSuffix(table, "audio_adaptor.linear2.weight");
+    if (linear1.ndim != 2 or linear2.ndim != 2) return error.DimensionMismatch;
+    const adaptor_ffn_dim = linear1.dim(0);
+    const adaptor_encoder_dim = linear1.dim(1); // downsample_rate = 1 (validated constant)
+    const adaptor_llm_dim = linear2.dim(0);
+    if (adaptor_ffn_dim == 0 or adaptor_encoder_dim == 0 or adaptor_llm_dim == 0) return error.DimensionMismatch;
+    if (linear2.dim(1) != adaptor_ffn_dim) return error.DimensionMismatch;
+    if (adaptor_encoder_dim != enc_output_size) return error.DimensionMismatch;
+    const adaptor_head_dim: usize = 128;
+    if (adaptor_llm_dim % adaptor_head_dim != 0) return error.DimensionMismatch;
+    const adaptor_heads = adaptor_llm_dim / adaptor_head_dim;
+    const adaptor_blocks = try countProbe(table, alloc, "audio_adaptor.blocks.{d}.self_attn.linear_q.weight");
+    if (adaptor_blocks == 0) return error.MissingTensor;
+    const adaptor_q0 = try reqSuffix(table, "audio_adaptor.blocks.0.self_attn.linear_q.weight");
+    if (adaptor_q0.ndim != 2 or adaptor_q0.dim(0) != adaptor_llm_dim or adaptor_q0.dim(1) != adaptor_llm_dim) return error.DimensionMismatch;
+
+    // ---- LLM ----
+    const embed = try reqSuffix(table, "embed_tokens.weight");
+    if (embed.ndim != 2 or embed.dim(0) == 0 or embed.dim(1) == 0) return error.DimensionMismatch;
+    const llm_vocab = embed.dim(0);
+    const llm_hidden = embed.dim(1);
+    if (llm_hidden != adaptor_llm_dim) return error.DimensionMismatch;
+
+    const llm_layers = try countProbe(table, alloc, "model.layers.{d}.self_attn.q_proj.weight");
+    if (llm_layers == 0) return error.MissingTensor;
+
+    const gate0 = try reqSuffix(table, "model.layers.0.mlp.gate_proj.weight");
+    if (gate0.ndim != 2 or gate0.dim(0) == 0 or gate0.dim(1) != llm_hidden) return error.DimensionMismatch;
+    const llm_intermediate = gate0.dim(0);
+    const up0 = try reqSuffix(table, "model.layers.0.mlp.up_proj.weight");
+    if (up0.ndim != 2 or up0.dim(0) != llm_intermediate or up0.dim(1) != llm_hidden) return error.DimensionMismatch;
+    const down0 = try reqSuffix(table, "model.layers.0.mlp.down_proj.weight");
+    if (down0.ndim != 2 or down0.dim(0) != llm_hidden or down0.dim(1) != llm_intermediate) return error.DimensionMismatch;
+
+    const q0 = try reqSuffix(table, "model.layers.0.self_attn.q_proj.weight");
+    if (q0.ndim != 2 or q0.dim(0) != llm_q_heads * llm_head_dim or q0.dim(1) != llm_hidden) return error.DimensionMismatch;
+    const k0 = try reqSuffix(table, "model.layers.0.self_attn.k_proj.weight");
+    if (k0.ndim != 2 or k0.dim(0) != llm_kv_heads * llm_head_dim or k0.dim(1) != llm_hidden) return error.DimensionMismatch;
+    const v0 = try reqSuffix(table, "model.layers.0.self_attn.v_proj.weight");
+    if (v0.ndim != 2 or v0.dim(0) != llm_kv_heads * llm_head_dim or v0.dim(1) != llm_hidden) return error.DimensionMismatch;
+    const o0 = try reqSuffix(table, "model.layers.0.self_attn.o_proj.weight");
+    if (o0.ndim != 2 or o0.dim(0) != llm_hidden or o0.dim(1) != llm_q_heads * llm_head_dim) return error.DimensionMismatch;
+    if (table.getBySuffix("model.layers.0.self_attn.q_norm.weight")) |qn| {
+        if (qn.ndim != 1 or qn.dim(0) != llm_head_dim) return error.DimensionMismatch;
+    }
+    if (table.getBySuffix("model.layers.0.self_attn.k_norm.weight")) |kn| {
+        if (kn.ndim != 1 or kn.dim(0) != llm_head_dim) return error.DimensionMismatch;
+    }
+
+    return .{
+        .enc_num_blocks = enc_num_blocks,
+        .enc_tp_blocks = enc_tp_blocks,
+        .enc_input_size = enc_input_size,
+        .enc_output_size = enc_output_size,
+        .enc_linear_units = enc_linear_units,
+        .enc_attention_heads = enc_attention_heads,
+        .enc_kernel_size = enc_kernel_size,
+        .adaptor_blocks = adaptor_blocks,
+        .adaptor_ffn_dim = adaptor_ffn_dim,
+        .adaptor_llm_dim = adaptor_llm_dim,
+        .adaptor_encoder_dim = adaptor_encoder_dim,
+        .adaptor_heads = adaptor_heads,
+        .llm_hidden = llm_hidden,
+        .llm_vocab = llm_vocab,
+        .llm_layers = llm_layers,
+        .llm_intermediate = llm_intermediate,
+        .llm_q_heads = llm_q_heads,
+        .llm_kv_heads = llm_kv_heads,
+        .llm_head_dim = llm_head_dim,
+    };
+}
+
 /// Load a Fun-ASR-Nano-2512 checkpoint from a tensor table (e.g. produced
 /// by `loader/torchzip.zig` on `model.pt`, whose keys carry a `state_dict.`
 /// prefix). Tensor lookup is by suffix, so both prefixed and bare names
 /// (`audio_encoder.…`, `llm.…`, `audio_adaptor.…`) work. The checkpoint's
-/// `ctc_decoder.*` tensors, when present, are ignored.
+/// `ctc_decoder.*` tensors, when present, are ignored. Dimensions are
+/// inferred from tensor shapes via `inferDims`; `sense_cfg_default` /
+/// `qwen_cfg_default` supply only the fields shapes cannot expose.
 pub fn load(alloc: std.mem.Allocator, table: st.TensorTable) LoadError!FunAsrNanoModel {
-    const encoder = try sensevoice.loadEncoder(alloc, table, sense_cfg_default, "audio_encoder.");
-    const adaptor = try loadAdaptor(alloc, table);
-    if (adaptor.encoder_dim != sense_cfg_default.output_size) return error.DimensionMismatch;
-    const llm = try qwen.loadLlmOnly(alloc, table, qwen_cfg_default);
+    const dims = try inferDims(alloc, table);
+    var sense_cfg = sense_cfg_default;
+    sense_cfg.input_size = try dimsU32(dims.enc_input_size);
+    sense_cfg.output_size = try dimsU32(dims.enc_output_size);
+    sense_cfg.attention_heads = try dimsU32(dims.enc_attention_heads);
+    sense_cfg.linear_units = try dimsU32(dims.enc_linear_units);
+    sense_cfg.num_blocks = try dimsU32(dims.enc_num_blocks);
+    sense_cfg.tp_blocks = try dimsU32(dims.enc_tp_blocks);
+    sense_cfg.kernel_size = try dimsU32(dims.enc_kernel_size);
+    const encoder = try sensevoice.loadEncoder(alloc, table, sense_cfg, "audio_encoder.");
+    const adaptor = try loadAdaptor(alloc, table, dims.adaptor_blocks, dims.adaptor_heads);
+    if (adaptor.encoder_dim != dims.enc_output_size) return error.DimensionMismatch;
+    if (adaptor.ffn_dim != dims.adaptor_ffn_dim or adaptor.llm_dim != dims.adaptor_llm_dim) return error.DimensionMismatch;
+    var llm_cfg = qwen_cfg_default;
+    llm_cfg.hidden_size = try dimsU32(dims.llm_hidden);
+    llm_cfg.text_layers = try dimsU32(dims.llm_layers);
+    llm_cfg.vocab_size = try dimsU32(dims.llm_vocab);
+    const llm = try qwen.loadLlmOnly(alloc, table, llm_cfg);
     if (llm.embed.ndim != 2 or llm.embed.dim(1) != adaptor.llm_dim) return error.DimensionMismatch;
     if (llm.cfg.hidden_size != adaptor.llm_dim) return error.DimensionMismatch;
     if (llm.llm_final_w.len != adaptor.llm_dim) return error.DimensionMismatch;
@@ -334,14 +540,26 @@ fn mappedLanguage(lang: []const u8) ?[]const u8 {
     return null;
 }
 
-/// FunASR `get_prompt` with no hotwords: `语音转写：` when no language is
-/// given, else `语音转写成{lang}：` (fullwidth colon).
-fn promptText(alloc: std.mem.Allocator, lang: []const u8) LoadError![]const u8 {
+/// FunASR `get_prompt(hotwords, language, itn)`: with hotwords, the
+/// prompt is prefixed by
+/// `请结合上下文信息，更加准确地完成语音转写任务。如果没有相关信息，我们会留空。\n\n\n**上下文信息：**\n\n\n热词列表：[{hotwords joined with ", "}]\n`
+/// followed by `语音转写：` when no language is given, else
+/// `语音转写成{lang}：` (fullwidth colon).
+fn promptText(alloc: std.mem.Allocator, lang: []const u8, hotwords: []const []const u8) LoadError![]const u8 {
+    var prefix: []const u8 = "";
+    var prefix_owned: ?[]const u8 = null;
+    if (hotwords.len > 0) {
+        const joined = try std.mem.join(alloc, ", ", hotwords);
+        defer alloc.free(joined);
+        prefix_owned = try fmtAlloc(alloc, "请结合上下文信息，更加准确地完成语音转写任务。如果没有相关信息，我们会留空。\n\n\n**上下文信息：**\n\n\n热词列表：[{s}]\n", .{joined});
+        prefix = prefix_owned.?;
+    }
+    defer if (prefix_owned) |p| alloc.free(p);
     if (lang.len == 0 or std.ascii.eqlIgnoreCase(lang, "auto")) {
-        return alloc.dupe(u8, "语音转写：") catch return error.OutOfMemory;
+        return fmtAlloc(alloc, "{s}语音转写：", .{prefix});
     }
     const name = mappedLanguage(lang) orelse lang;
-    return fmtAlloc(alloc, "语音转写成{s}：", .{name});
+    return fmtAlloc(alloc, "{s}语音转写成{s}：", .{ prefix, name });
 }
 
 const PromptSeq = struct {
@@ -370,7 +588,7 @@ fn appendSpecial(alloc: std.mem.Allocator, list: *std.ArrayList(u32), tok: *toke
 /// Text pieces are tokenized with `tok.encode`; the `<|im_start|>` /
 /// `<|im_end|>` specials are inserted as single special ids. The audio
 /// embeddings are spliced between `pre` and `post` by the caller.
-fn buildPrompt(alloc: std.mem.Allocator, tok: *tokenizer_mod.Tokenizer, lang: []const u8) LoadError!PromptSeq {
+fn buildPrompt(alloc: std.mem.Allocator, tok: *tokenizer_mod.Tokenizer, lang: []const u8, hotwords: []const []const u8) LoadError!PromptSeq {
     var pre: std.ArrayList(u32) = .empty;
     errdefer pre.deinit(alloc);
     var post: std.ArrayList(u32) = .empty;
@@ -382,7 +600,7 @@ fn buildPrompt(alloc: std.mem.Allocator, tok: *tokenizer_mod.Tokenizer, lang: []
     try appendText(alloc, &pre, tok, "\n");
     try appendSpecial(alloc, &pre, tok, "<|im_start|>");
     try appendText(alloc, &pre, tok, "user\n");
-    const prompt = try promptText(alloc, lang);
+    const prompt = try promptText(alloc, lang, hotwords);
     defer alloc.free(prompt);
     try appendText(alloc, &pre, tok, prompt);
     try appendSpecial(alloc, &post, tok, "<|im_end|>");
@@ -432,8 +650,11 @@ pub fn cleanText(alloc: std.mem.Allocator, text: []const u8) LoadError![]u8 {
 /// audio adaptor → splice adaptor embeddings into the ChatML prompt →
 /// greedy Qwen3 generation until `<|im_end|>` / `<|endoftext|>` or
 /// `max_new_tokens` tokens. Returns cleaned decoded text allocated with
-/// `alloc`.
-pub fn transcribe(self: *const FunAsrNanoModel, alloc: std.mem.Allocator, mel: melmod.Mel, tok: *tokenizer_mod.Tokenizer, lang: []const u8, threads: u32) LoadError![]u8 {
+/// `alloc`. `hotwords` are inserted into the prompt verbatim (FunASR
+/// `get_prompt` semantics); `hotword_boost` is intentionally ignored for
+/// this LLM-prompt model — there is no logit biasing, the hotwords act
+/// purely as prompt context.
+pub fn transcribe(self: *const FunAsrNanoModel, alloc: std.mem.Allocator, mel: melmod.Mel, tok: *tokenizer_mod.Tokenizer, lang: []const u8, hotwords: []const []const u8, threads: u32) LoadError![]u8 {
     if (self.llm.cfg.hidden_size != self.adaptor.llm_dim) return error.DimensionMismatch;
     const hidden: usize = self.llm.cfg.hidden_size;
 
@@ -441,7 +662,7 @@ pub fn transcribe(self: *const FunAsrNanoModel, alloc: std.mem.Allocator, mel: m
     const audio_emb = try adaptorForward(&self.adaptor, alloc, enc.data, enc.frames, threads);
     const audio_tokens = audio_emb.len / self.adaptor.llm_dim;
 
-    const seq = try buildPrompt(alloc, tok, lang);
+    const seq = try buildPrompt(alloc, tok, lang, hotwords);
     const total = seq.pre.len + audio_tokens + seq.post.len;
 
     const max_pos: usize = total + max_new_tokens + 16;
@@ -546,18 +767,22 @@ fn decodeGenerated(tok: *tokenizer_mod.Tokenizer, ids: []const u32) LoadError![]
 
 test "funasr-nano prompt text" {
     const a = std.testing.allocator;
-    const cases = [_]struct { lang: []const u8, want: []const u8 }{
-        .{ .lang = "", .want = "语音转写：" },
-        .{ .lang = "auto", .want = "语音转写：" },
-        .{ .lang = "zh", .want = "语音转写成中文：" },
-        .{ .lang = "zh-CN", .want = "语音转写成中文：" },
-        .{ .lang = "en", .want = "语音转写成英文：" },
-        .{ .lang = "ja", .want = "语音转写成日文：" },
-        .{ .lang = "中文", .want = "语音转写成中文：" },
-        .{ .lang = "Chinese", .want = "语音转写成中文：" },
+    const cases = [_]struct { lang: []const u8, hotwords: []const []const u8, want: []const u8 }{
+        .{ .lang = "", .hotwords = &.{}, .want = "语音转写：" },
+        .{ .lang = "auto", .hotwords = &.{}, .want = "语音转写：" },
+        .{ .lang = "zh", .hotwords = &.{}, .want = "语音转写成中文：" },
+        .{ .lang = "zh-CN", .hotwords = &.{}, .want = "语音转写成中文：" },
+        .{ .lang = "en", .hotwords = &.{}, .want = "语音转写成英文：" },
+        .{ .lang = "ja", .hotwords = &.{}, .want = "语音转写成日文：" },
+        .{ .lang = "中文", .hotwords = &.{}, .want = "语音转写成中文：" },
+        .{ .lang = "Chinese", .hotwords = &.{}, .want = "语音转写成中文：" },
+        .{ .lang = "", .hotwords = &.{"天气"}, .want = "请结合上下文信息，更加准确地完成语音转写任务。如果没有相关信息，我们会留空。\n\n\n**上下文信息：**\n\n\n热词列表：[天气]\n语音转写：" },
+        .{ .lang = "zh", .hotwords = &.{"天气"}, .want = "请结合上下文信息，更加准确地完成语音转写任务。如果没有相关信息，我们会留空。\n\n\n**上下文信息：**\n\n\n热词列表：[天气]\n语音转写成中文：" },
+        .{ .lang = "en", .hotwords = &.{"tribal chieftain"}, .want = "请结合上下文信息，更加准确地完成语音转写任务。如果没有相关信息，我们会留空。\n\n\n**上下文信息：**\n\n\n热词列表：[tribal chieftain]\n语音转写成英文：" },
+        .{ .lang = "auto", .hotwords = &.{ "天气", "tribal chieftain" }, .want = "请结合上下文信息，更加准确地完成语音转写任务。如果没有相关信息，我们会留空。\n\n\n**上下文信息：**\n\n\n热词列表：[天气, tribal chieftain]\n语音转写：" },
     };
     for (cases) |c| {
-        const got = try promptText(a, c.lang);
+        const got = try promptText(a, c.lang, c.hotwords);
         defer a.free(got);
         try std.testing.expectEqualStrings(c.want, got);
     }
@@ -846,7 +1071,7 @@ test "funasr-nano prompt assembly placeholder position" {
     const alloc = arena.allocator();
     var tok = try fakeTokenizer(alloc);
 
-    const seq = try buildPrompt(alloc, &tok, "auto");
+    const seq = try buildPrompt(alloc, &tok, "auto", &.{});
     // Pre-audio part: <|im_start|> system\n You are... <|im_end|> \n
     // <|im_start|> user\n 语音转写：
     try std.testing.expectEqual(@as(u32, 256), seq.pre[0]);
@@ -877,13 +1102,23 @@ test "funasr-nano prompt assembly placeholder position" {
     try std.testing.expectEqual(seq.pre.len + audio_len + seq.post.len, seq.pre.len + audio_len + seq.post.len);
 
     // Language variant changes only the prompt tail.
-    const seq_zh = try buildPrompt(alloc, &tok, "zh");
+    const seq_zh = try buildPrompt(alloc, &tok, "zh", &.{});
     const prompt_zh = "语音转写成中文：";
     try std.testing.expect(seq_zh.pre.len >= prompt_zh.len);
     for (prompt_zh, 0..) |b, i| {
         try std.testing.expectEqual(@as(u32, b), seq_zh.pre[seq_zh.pre.len - prompt_zh.len + i]);
     }
     try std.testing.expectEqual(seq.pre.len - prompt.len, seq_zh.pre.len - prompt_zh.len);
+
+    // Hotwords prepend the FunASR context prefix (exact bytes, incl.
+    // newlines) before 语音转写： in the pre-audio tail.
+    const seq_hw = try buildPrompt(alloc, &tok, "auto", &.{"天气"});
+    const prompt_hw = "请结合上下文信息，更加准确地完成语音转写任务。如果没有相关信息，我们会留空。\n\n\n**上下文信息：**\n\n\n热词列表：[天气]\n语音转写：";
+    try std.testing.expect(seq_hw.pre.len >= prompt_hw.len);
+    for (prompt_hw, 0..) |b, i| {
+        try std.testing.expectEqual(@as(u32, b), seq_hw.pre[seq_hw.pre.len - prompt_hw.len + i]);
+    }
+    try std.testing.expectEqual(seq.pre.len - prompt.len, seq_hw.pre.len - prompt_hw.len);
 }
 
 test "funasr-nano byte-level decode of generated ids" {
@@ -898,6 +1133,76 @@ test "funasr-nano byte-level decode of generated ids" {
     const ids = [_]u32{ 0xE4, 0xBD, 0xA0, 0xE5, 0xA5, 0xBD, 'a' };
     const decoded = try decodeGenerated(&tok, ids[0..]);
     try std.testing.expectEqualStrings("你好a", decoded);
+}
+
+fn putShape(table: *st.TensorTable, alloc: std.mem.Allocator, name: []const u8, shape: []const usize) LoadError!void {
+    var s: [4]usize = .{ 0, 0, 0, 0 };
+    for (shape, 0..) |d, i| s[i] = d;
+    try table.put(try alloc.dupe(u8, name), .{ .bytes = &.{}, .dtype = .f32, .shape = s, .ndim = @intCast(shape.len) });
+}
+
+/// Tiny synthetic tensor table (dims deliberately unlike 2512) for
+/// `inferDims`: encoder output 256 / input 100 / linear 384 / kernel 5 /
+/// 3+1 blocks; adaptor ffn 64 / llm 128 / 1 block; LLM hidden 128 /
+/// vocab 1000 / 2 layers / intermediate 512.
+fn fakeDimsTable(alloc: std.mem.Allocator, llm_q_rows: usize) LoadError!st.TensorTable {
+    var table = st.TensorTable.init(alloc);
+    try putShape(&table, alloc, "audio_encoder.after_norm.weight", &.{256});
+    try putShape(&table, alloc, "audio_encoder.tp_norm.weight", &.{256});
+    try putShape(&table, alloc, "audio_encoder.encoders0.0.self_attn.linear_q_k_v.weight", &.{ 768, 100 });
+    try putShape(&table, alloc, "audio_encoder.encoders0.0.norm1.weight", &.{100});
+    try putShape(&table, alloc, "audio_encoder.encoders.0.self_attn.linear_q_k_v.weight", &.{ 768, 256 });
+    try putShape(&table, alloc, "audio_encoder.encoders.1.self_attn.linear_q_k_v.weight", &.{ 768, 256 });
+    try putShape(&table, alloc, "audio_encoder.tp_encoders.0.self_attn.linear_q_k_v.weight", &.{ 768, 256 });
+    try putShape(&table, alloc, "audio_encoder.encoders0.0.feed_forward.w_1.weight", &.{ 384, 256 });
+    try putShape(&table, alloc, "audio_encoder.encoders0.0.feed_forward.w_2.weight", &.{ 256, 384 });
+    try putShape(&table, alloc, "audio_encoder.encoders0.0.self_attn.fsmn_block.weight", &.{ 256, 1, 5 });
+    try putShape(&table, alloc, "audio_adaptor.linear1.weight", &.{ 64, 256 });
+    try putShape(&table, alloc, "audio_adaptor.linear2.weight", &.{ 128, 64 });
+    try putShape(&table, alloc, "audio_adaptor.blocks.0.self_attn.linear_q.weight", &.{ 128, 128 });
+    try putShape(&table, alloc, "llm.model.embed_tokens.weight", &.{ 1000, 128 });
+    try putShape(&table, alloc, "llm.model.layers.0.self_attn.q_proj.weight", &.{ llm_q_rows, 128 });
+    try putShape(&table, alloc, "llm.model.layers.1.self_attn.q_proj.weight", &.{ 2048, 128 });
+    try putShape(&table, alloc, "llm.model.layers.0.self_attn.k_proj.weight", &.{ 1024, 128 });
+    try putShape(&table, alloc, "llm.model.layers.0.self_attn.v_proj.weight", &.{ 1024, 128 });
+    try putShape(&table, alloc, "llm.model.layers.0.self_attn.o_proj.weight", &.{ 128, 2048 });
+    try putShape(&table, alloc, "llm.model.layers.0.self_attn.q_norm.weight", &.{128});
+    try putShape(&table, alloc, "llm.model.layers.0.self_attn.k_norm.weight", &.{128});
+    try putShape(&table, alloc, "llm.model.layers.0.mlp.gate_proj.weight", &.{ 512, 128 });
+    try putShape(&table, alloc, "llm.model.layers.0.mlp.up_proj.weight", &.{ 512, 128 });
+    try putShape(&table, alloc, "llm.model.layers.0.mlp.down_proj.weight", &.{ 128, 512 });
+    return table;
+}
+
+test "funasr-nano inferDims from fake tiny table" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const table = try fakeDimsTable(alloc, 2048);
+    const d = try inferDims(alloc, table);
+    try std.testing.expectEqual(@as(usize, 3), d.enc_num_blocks);
+    try std.testing.expectEqual(@as(usize, 1), d.enc_tp_blocks);
+    try std.testing.expectEqual(@as(usize, 100), d.enc_input_size);
+    try std.testing.expectEqual(@as(usize, 256), d.enc_output_size);
+    try std.testing.expectEqual(@as(usize, 384), d.enc_linear_units);
+    try std.testing.expectEqual(@as(usize, 2), d.enc_attention_heads); // 256 / 128
+    try std.testing.expectEqual(@as(usize, 5), d.enc_kernel_size); // fsmn [D,1,K]
+    try std.testing.expectEqual(@as(usize, 1), d.adaptor_blocks);
+    try std.testing.expectEqual(@as(usize, 64), d.adaptor_ffn_dim);
+    try std.testing.expectEqual(@as(usize, 128), d.adaptor_llm_dim);
+    try std.testing.expectEqual(@as(usize, 256), d.adaptor_encoder_dim);
+    try std.testing.expectEqual(@as(usize, 1), d.adaptor_heads); // 128 / 128
+    try std.testing.expectEqual(@as(usize, 128), d.llm_hidden);
+    try std.testing.expectEqual(@as(usize, 1000), d.llm_vocab);
+    try std.testing.expectEqual(@as(usize, 2), d.llm_layers);
+    try std.testing.expectEqual(@as(usize, 512), d.llm_intermediate);
+    try std.testing.expectEqual(@as(usize, 16), d.llm_q_heads);
+    try std.testing.expectEqual(@as(usize, 8), d.llm_kv_heads);
+    try std.testing.expectEqual(@as(usize, 128), d.llm_head_dim);
+
+    // Inconsistent q_proj rows vs the validated Qwen3-0.6B constants fail.
+    const bad = try fakeDimsTable(alloc, 1024);
+    try std.testing.expectError(error.DimensionMismatch, inferDims(alloc, bad));
 }
 
 const fixture_model_dir = "/private/var/folders/18/56mh_8j53vj704f_cfjpwcvw0000gn/T/opencode/models/fun-asr-nano-2512";
@@ -951,13 +1256,35 @@ test "funasr-nano fixture end-to-end (skipped if absent)" {
     if (platform.readFileAlloc(io, alloc, try std.fmt.allocPrint(alloc, "{s}/Qwen3-0.6B/tokenizer_config.json", .{fixture_model_dir}))) |cbytes| {
         tokenizer_mod.mergeAddedTokens(&tok, cbytes) catch {};
     } else |_| {}
+    // Inferred dims must equal the known Fun-ASR-Nano-2512 values.
+    const dims = try inferDims(alloc, table);
+    try std.testing.expectEqual(@as(usize, 50), dims.enc_num_blocks);
+    try std.testing.expectEqual(@as(usize, 20), dims.enc_tp_blocks);
+    try std.testing.expectEqual(@as(usize, 560), dims.enc_input_size);
+    try std.testing.expectEqual(@as(usize, 512), dims.enc_output_size);
+    try std.testing.expectEqual(@as(usize, 2048), dims.enc_linear_units);
+    try std.testing.expectEqual(@as(usize, 4), dims.enc_attention_heads);
+    try std.testing.expectEqual(@as(usize, 11), dims.enc_kernel_size);
+    try std.testing.expectEqual(@as(usize, 2), dims.adaptor_blocks);
+    try std.testing.expectEqual(@as(usize, 2048), dims.adaptor_ffn_dim);
+    try std.testing.expectEqual(@as(usize, 1024), dims.adaptor_llm_dim);
+    try std.testing.expectEqual(@as(usize, 512), dims.adaptor_encoder_dim);
+    try std.testing.expectEqual(@as(usize, 8), dims.adaptor_heads);
+    try std.testing.expectEqual(@as(usize, 1024), dims.llm_hidden);
+    try std.testing.expectEqual(@as(usize, 151936), dims.llm_vocab);
+    try std.testing.expectEqual(@as(usize, 28), dims.llm_layers);
+    try std.testing.expectEqual(@as(usize, 3072), dims.llm_intermediate);
     const model = try load(alloc, table);
+    try std.testing.expectEqual(@as(u32, 50), model.encoder.cfg.num_blocks);
+    try std.testing.expectEqual(@as(u32, 20), model.encoder.cfg.tp_blocks);
+    try std.testing.expectEqual(@as(usize, 2), model.adaptor.blocks.len);
     const tok_t1 = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
     std.debug.print("[funasr-nano] load {d:.1}ms tensors={d}\n", .{ @as(f64, @floatFromInt(tok_t1 - tok_t0)) / 1e6, table.count() });
 
-    const Case = struct { wav: []const u8, lang: []const u8, want: []const u8 };
+    const Case = struct { wav: []const u8, lang: []const u8, hotwords: []const []const u8 = &.{}, want: []const u8 };
     // Expected transcripts are the sherpa-onnx oracle outputs (greedy,
-    // temperature=0) for these exact files.
+    // temperature=0) for these exact files. Hotword cases must not change
+    // the transcript for these utterances.
     const cases = [_]Case{
         .{ .wav = "zh_test.wav", .lang = "auto", .want = "你好，这是一个测试。今天天气很好。" },
         .{ .wav = "test.wav", .lang = "auto", .want = "The quick brown fox jumps over the lazy dog." },
@@ -965,6 +1292,8 @@ test "funasr-nano fixture end-to-end (skipped if absent)" {
         .{ .wav = "en.wav", .lang = "auto", .want = "The tribal chieftain called for the boy, and presented him with fifty pieces of gold." },
         .{ .wav = "zh_test.wav", .lang = "zh", .want = "你好，这是一个测试。今天天气很好。" },
         .{ .wav = "test.wav", .lang = "en", .want = "The quick brown fox jumps over the lazy dog." },
+        .{ .wav = "zh_test.wav", .lang = "auto", .hotwords = &.{"天气"}, .want = "你好，这是一个测试。今天天气很好。" },
+        .{ .wav = "en.wav", .lang = "auto", .hotwords = &.{"tribal chieftain"}, .want = "The tribal chieftain called for the boy, and presented him with fifty pieces of gold." },
     };
     for (cases) |c| {
         const wav_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ fixture_audio_dir, c.wav });
@@ -972,7 +1301,7 @@ test "funasr-nano fixture end-to-end (skipped if absent)" {
         const decoded = try wavmod.decodeWav(alloc, wav_bytes);
         const mel = try melmod.computeLogMel(alloc, decoded.samples, fixtureSenseMelParams());
         const t0 = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
-        const text = try transcribe(&model, alloc, mel, &tok, c.lang, 4);
+        const text = try transcribe(&model, alloc, mel, &tok, c.lang, c.hotwords, 4);
         const t1 = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
         std.debug.print("[funasr-nano] {s} lang={s} frames={d} {d:.1}ms transcript: {s}\n", .{ c.wav, c.lang, mel.frames, @as(f64, @floatFromInt(t1 - t0)) / 1e6, text });
         try std.testing.expectEqualStrings(c.want, text);

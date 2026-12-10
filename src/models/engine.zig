@@ -1174,7 +1174,9 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
         },
         .fun_asr_nano => {
             const m = &(self.fun_model orelse return error.UnsupportedFormat);
-            const text = try funasr_nano.transcribe(m, alloc, mel, &self.tokenizer, lang, params.threads);
+            // Hotwords act as LLM prompt context (FunASR get_prompt);
+            // hotword_boost is intentionally ignored for this model.
+            const text = try funasr_nano.transcribe(m, alloc, mel, &self.tokenizer, lang, self.options.hotwords, params.threads);
             return try trimText(result_alloc, text);
         },
         .moonshine => return error.UnsupportedFormat,
