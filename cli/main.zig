@@ -67,6 +67,7 @@ const Opts = struct {
     no_normalize: bool = false,
     cohere: bool = false,
     nemotron: bool = false,
+    parakeet: bool = false,
     sensevoice: bool = false,
     zipformer: bool = false,
     full_padding: bool = false,
@@ -122,6 +123,8 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
             o.cohere = true;
         } else if (std.mem.eql(u8, a, "--nemotron")) {
             o.nemotron = true;
+        } else if (std.mem.eql(u8, a, "--parakeet")) {
+            o.parakeet = true;
         } else if (std.mem.eql(u8, a, "--sensevoice")) {
             o.sensevoice = true;
         } else if (std.mem.eql(u8, a, "--zipformer")) {
@@ -273,6 +276,18 @@ fn cmdMelDump(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
         .preemphasis = 0.97,
         .log_kind = .ln,
         .normalize = false,
+        .drop_last_frame = true,
+        .pad_mode = .zero,
+        .target_frames = opts.expect_frames,
+    } else if (opts.parakeet) .{
+        .n_mels = 128,
+        .n_fft = 512,
+        .win_length = 400,
+        .window_periodic = false,
+        .preemphasis = 0.97,
+        .log_kind = .ln,
+        .normalize = false,
+        .per_bin_normalize = true,
         .drop_last_frame = true,
         .pad_mode = .zero,
         .target_frames = opts.expect_frames,
