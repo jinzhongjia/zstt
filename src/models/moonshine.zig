@@ -236,6 +236,55 @@ fn ropeHeads(x: []f32, t: usize, heads: usize, head_dim: usize, rot_dim: usize, 
     }
 }
 
+fn expVec8Moon(x: @Vector(8, f32)) @Vector(8, f32) {
+    const V = @Vector(8, f32);
+    const c87: V = @splat(87.0);
+    const xc = @min(@max(x, -c87), c87);
+    const log2e: V = @splat(1.4426950408889634);
+    const kf = @floor(xc * log2e + @as(V, @splat(0.5)));
+    const ln2: V = @splat(0.6931471805599453);
+    const r = xc - kf * ln2;
+    var p: V = @splat(1.0 / 720.0);
+    p = p * r + @as(V, @splat(1.0 / 120.0));
+    p = p * r + @as(V, @splat(1.0 / 24.0));
+    p = p * r + @as(V, @splat(1.0 / 6.0));
+    p = p * r + @as(V, @splat(0.5));
+    p = p * r + @as(V, @splat(1.0));
+    p = p * r + @as(V, @splat(1.0));
+    const Vi = @Vector(8, i32);
+    const ki: Vi = @intFromFloat(kf);
+    const bits: Vi = (ki + @as(Vi, @splat(127))) << @as(Vi, @splat(23));
+    const scale: V = @bitCast(bits);
+    return p * scale;
+}
+
+/// In-place tanh (vectorized via exp) fused with sum/sumsq accumulation
+/// in f64, for the encoder GroupNorm statistics.
+fn tanhInPlaceStats(x: []f32, sum: *f64, sumsq: *f64) void {
+    const V = @Vector(8, f32);
+    var i: usize = 0;
+    while (i + 8 <= x.len) : (i += 8) {
+        const v: V = x[i..][0..8].*;
+        const ax = @abs(v);
+        const e = expVec8Moon(@as(V, @splat(-2.0)) * ax);
+        const t = (@as(V, @splat(1.0)) - e) / (@as(V, @splat(1.0)) + e);
+        const signv: V = @select(f32, v < @as(V, @splat(0)), @as(V, @splat(-1.0)), @as(V, @splat(1.0)));
+        const outv = signv * t;
+        x[i..][0..8].* = outv;
+        inline for (0..8) |k| {
+            const fv: f64 = outv[k];
+            sum.* += fv;
+            sumsq.* += fv * fv;
+        }
+    }
+    while (i < x.len) : (i += 1) {
+        const fv: f64 = std.math.tanh(x[i]);
+        x[i] = @floatCast(fv);
+        sum.* += fv;
+        sumsq.* += fv * fv;
+    }
+}
+
 const EncOut = struct { data: []const f32, len: usize };
 
 fn encode(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []const f32, threads: u32) LoadError!EncOut {
@@ -255,18 +304,15 @@ fn encode(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []cons
     // conv1 (no bias) -> tanh -> GroupNorm(1 group, over channels and time)
     const c1 = alloc.alloc(f32, d * t1) catch return error.OutOfMemory;
     try dispatch.conv1dGEMM(alloc, c1, samples, self.conv1_w, 1, d, samples.len, 127, 64, 0, null, t1, th);
-    for (c1) |*v| v.* = std.math.tanh(v.*);
     {
-        const n: f64 = @floatFromInt(c1.len);
         var sum: f64 = 0;
-        for (c1) |v| sum += v;
-        const mean: f32 = @floatCast(sum / n);
-        var ss: f64 = 0;
-        for (c1) |v| {
-            const dv = v - mean;
-            ss += dv * dv;
-        }
-        const inv: f32 = @floatCast(1.0 / @sqrt(ss / n + cfg.enc_eps));
+        var sumsq: f64 = 0;
+        tanhInPlaceStats(c1, &sum, &sumsq);
+        const n: f64 = @floatFromInt(c1.len);
+        const mean64 = sum / n;
+        const mean: f32 = @floatCast(mean64);
+        const varr = @max(sumsq / n - mean64 * mean64, 0);
+        const inv: f32 = @floatCast(1.0 / @sqrt(varr + cfg.enc_eps));
         for (0..d) |c| {
             const scale = inv * self.gn_w[c];
             const shift = self.gn_b[c] - mean * scale;
@@ -327,13 +373,22 @@ fn encode(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []cons
                 }
             }
             const kview = dt.TensorView{ .bytes = std.mem.sliceAsBytes(kp), .dtype = .f32, .shape = .{ Tn, dhn, 0, 0 }, .ndim = 2 };
-            dispatch.matMulPar(qp, dhn, Tn, kview, null, sc, 1);
-            dispatch.softmaxRowsPar(sc, Tn, 1);
             for (0..Tn) |t| {
                 for (0..dhn) |j| vth[j * Tn + t] = vp[t * dhn + j];
             }
             const vview = dt.TensorView{ .bytes = std.mem.sliceAsBytes(vth), .dtype = .f32, .shape = .{ dhn, Tn, 0, 0 }, .ndim = 2 };
-            dispatch.matMulPar(sc, Tn, dhn, vview, null, oh, 1);
+            // Tile over queries so the [QT,T] scores block stays in L1/L2
+            // across softmax and the AV GEMM instead of round-tripping a
+            // full [T,T] scores matrix through L3.
+            const QT: usize = 32;
+            var q0: usize = 0;
+            while (q0 < Tn) : (q0 += QT) {
+                const qt = @min(QT, Tn - q0);
+                const sc_tile = sc[0..qt * Tn];
+                dispatch.matMulPar(qp[q0 * dhn ..][0..qt * dhn], dhn, Tn, kview, null, sc_tile, 1);
+                dispatch.softmaxRowsPar(sc_tile, Tn, 1);
+                dispatch.matMulPar(sc_tile, Tn, dhn, vview, null, oh[q0 * dhn ..][0..qt * dhn], 1);
+            }
             for (0..Tn) |t| {
                 for (0..dhn) |j| ctx.abuf[t * dn + h * dhn + j] = oh[t * dhn + j];
             }
@@ -377,6 +432,280 @@ fn encode(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []cons
     return .{ .data = ln_out, .len = T };
 }
 
+const AttnVec = @Vector(8, f32);
+
+fn loadVec8Pad(row: []const f32, off: usize, dh: usize) AttnVec {
+    if (off + 8 <= dh) return row[off..][0..8].*;
+    var v: AttnVec = @splat(0);
+    inline for (0..8) |i| {
+        if (off + i < dh) v[i] = row[off + i];
+    }
+    return v;
+}
+
+fn loadVec8C(row: []const f32, comptime off: usize, comptime DH: usize) AttnVec {
+    if (off + 8 <= DH) return row[off..][0..8].*;
+    var v: AttnVec = @splat(0);
+    inline for (0..8) |i| {
+        if (off + i < DH) v[i] = row[off + i];
+    }
+    return v;
+}
+
+fn storeVec8C(seg: []f32, comptime off: usize, comptime DH: usize, v: AttnVec) void {
+    if (off + 8 <= DH) {
+        seg[off..][0..8].* = v;
+        return;
+    }
+    inline for (0..8) |i| {
+        if (off + i < DH) seg[off + i] = v[i];
+    }
+}
+
+/// Comptime head-dim version (same unrolled register code as
+/// common.attentionDH, but over per-head-packed KV rows).
+fn attentionPackedDH(comptime DH: usize, out: []f32, q: []const f32, kk: []const f32, vv: []const f32, tk: usize, hstride: usize, heads: usize, scores: []f32) void {
+    const NV = (DH + 7) / 8;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(DH)));
+    for (0..heads) |h| {
+        const qseg = q[h * DH ..][0..DH];
+        const kh = kk[h * hstride * DH ..][0 .. tk * DH];
+        const vh = vv[h * hstride * DH ..][0 .. tk * DH];
+        var qv: [NV]AttnVec = undefined;
+        inline for (0..NV) |b| qv[b] = loadVec8C(qseg, b * 8, DH);
+        for (0..tk) |s| {
+            const krow = kh[s * DH ..][0..DH];
+            var accv: [NV]AttnVec = undefined;
+            inline for (&accv) |*a| a.* = @splat(0);
+            inline for (0..NV) |b| accv[b] = @mulAdd(AttnVec, qv[b], loadVec8C(krow, b * 8, DH), accv[b]);
+            var tot: AttnVec = accv[0];
+            inline for (1..NV) |b| tot += accv[b];
+            scores[s] = @reduce(.Add, tot) * scale;
+        }
+        dispatch.softmaxInPlace(scores[0..tk]);
+        var acc: [NV]AttnVec = undefined;
+        inline for (&acc) |*a| a.* = @splat(0);
+        for (0..tk) |s| {
+            const wv: AttnVec = @splat(scores[s]);
+            const vs = vh[s * DH ..][0..DH];
+            inline for (0..NV) |b| acc[b] = @mulAdd(AttnVec, wv, loadVec8C(vs, b * 8, DH), acc[b]);
+        }
+        const oseg = out[h * DH ..][0..DH];
+        inline for (0..NV) |b| storeVec8C(oseg, b * 8, DH, acc[b]);
+    }
+}
+
+/// Single-query attention over per-head-packed KV: kk/vv layout is
+/// [head][time][dh] (contiguous per head) instead of common.attention's
+/// [time][head*dh]. Same per-lane accumulation order as
+/// common.attentionDH, so scores/values match it bit-for-bit on the
+/// vector path; reads are sequential per head.
+fn attentionPacked(out: []f32, q: []const f32, kk: []const f32, vv: []const f32, tk: usize, hstride: usize, heads: usize, dh: usize, scores: []f32) void {
+    switch (dh) {
+        16 => { attentionPackedDH(16, out, q, kk, vv, tk, hstride, heads, scores); return; },
+        24 => { attentionPackedDH(24, out, q, kk, vv, tk, hstride, heads, scores); return; },
+        32 => { attentionPackedDH(32, out, q, kk, vv, tk, hstride, heads, scores); return; },
+        36 => { attentionPackedDH(36, out, q, kk, vv, tk, hstride, heads, scores); return; },
+        40 => { attentionPackedDH(40, out, q, kk, vv, tk, hstride, heads, scores); return; },
+        48 => { attentionPackedDH(48, out, q, kk, vv, tk, hstride, heads, scores); return; },
+        52 => { attentionPackedDH(52, out, q, kk, vv, tk, hstride, heads, scores); return; },
+        56 => { attentionPackedDH(56, out, q, kk, vv, tk, hstride, heads, scores); return; },
+        64 => { attentionPackedDH(64, out, q, kk, vv, tk, hstride, heads, scores); return; },
+        72 => { attentionPackedDH(72, out, q, kk, vv, tk, hstride, heads, scores); return; },
+        80 => { attentionPackedDH(80, out, q, kk, vv, tk, hstride, heads, scores); return; },
+        96 => { attentionPackedDH(96, out, q, kk, vv, tk, hstride, heads, scores); return; },
+        128 => { attentionPackedDH(128, out, q, kk, vv, tk, hstride, heads, scores); return; },
+        else => {},
+    }
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dh)));
+    if (dh > 128) {
+        for (0..heads) |h| {
+            const qseg = q[h * dh ..][0..dh];
+            const kh = kk[h * hstride * dh ..][0 .. tk * dh];
+            const vh = vv[h * hstride * dh ..][0 .. tk * dh];
+            for (0..tk) |s| {
+                var acc: f32 = 0;
+                for (0..dh) |j| acc += qseg[j] * kh[s * dh + j];
+                scores[s] = acc * scale;
+            }
+            dispatch.softmaxInPlace(scores[0..tk]);
+            const oseg = out[h * dh ..][0..dh];
+            @memset(oseg, 0);
+            for (0..tk) |s| {
+                const w = scores[s];
+                for (0..dh) |j| oseg[j] += w * vh[s * dh + j];
+            }
+        }
+        return;
+    }
+    const NV = (dh + 7) / 8;
+    for (0..heads) |h| {
+        const qseg = q[h * dh ..][0..dh];
+        const kh = kk[h * hstride * dh ..][0 .. tk * dh];
+        const vh = vv[h * hstride * dh ..][0 .. tk * dh];
+        var qv: [16]AttnVec = undefined;
+        for (0..NV) |b| qv[b] = loadVec8Pad(qseg, b * 8, dh);
+        for (0..tk) |s| {
+            const krow = kh[s * dh ..][0..dh];
+            var accv: [16]AttnVec = undefined;
+            for (0..NV) |b| accv[b] = @splat(0);
+            for (0..NV) |b| accv[b] = @mulAdd(AttnVec, qv[b], loadVec8Pad(krow, b * 8, dh), accv[b]);
+            var tot: AttnVec = accv[0];
+            for (1..NV) |b| tot += accv[b];
+            scores[s] = @reduce(.Add, tot) * scale;
+        }
+        dispatch.softmaxInPlace(scores[0..tk]);
+        var acc: [16]AttnVec = undefined;
+        for (0..NV) |b| acc[b] = @splat(0);
+        for (0..tk) |s| {
+            const wv: AttnVec = @splat(scores[s]);
+            const vs = vh[s * dh ..][0..dh];
+            for (0..NV) |b| acc[b] = @mulAdd(AttnVec, wv, loadVec8Pad(vs, b * 8, dh), acc[b]);
+        }
+        const oseg = out[h * dh ..][0..dh];
+        for (0..NV) |b| {
+            if (b * 8 + 8 <= dh) {
+                oseg[b * 8 ..][0..8].* = acc[b];
+            } else {
+                inline for (0..8) |i| {
+                    if (b * 8 + i < dh) oseg[b * 8 + i] = acc[b][i];
+                }
+            }
+        }
+    }
+}
+
+const MvCtx = struct {
+    w: []const f32,
+    cols: usize,
+    x: []const f32,
+    bias: ?[]const f32,
+    out: []f32,
+};
+
+fn mvRow(ctx: *MvCtx, row: usize) void {
+    var v = dispatch.dotF32(ctx.w[row * ctx.cols ..][0..ctx.cols], ctx.x);
+    if (ctx.bias) |b| v += b[row];
+    ctx.out[row] = v;
+}
+
+fn mvRange(w: []const f32, cols: usize, x: []const f32, bias: ?[]const f32, out: []f32, begin: usize, end: usize) void {
+    var ctx = MvCtx{ .w = w, .cols = cols, .x = x, .bias = bias, .out = out };
+    for (begin..end) |row| mvRow(&ctx, row);
+}
+
+/// Persistent single helper thread used to parallelize decoder GEMVs
+/// for 2-3-thread segments (the inner thread count the engine gives
+/// each parallel chunk of >30s audio). Inside a chunk worker,
+/// pool.parRows falls back to spawn-per-call, whose overhead exceeds
+/// the ~35us serial time of these small GEMVs (measured slower);
+/// one long-lived helper synchronized by atomics costs ~1-2us per
+/// call instead. Payload fields are written by the main thread
+/// before the release-store of job_gen and read by the helper after
+/// its acquire-load, so no locks are needed.
+const GemvHelper = struct {
+    job_gen: std.atomic.Value(u64) = .init(0),
+    job_done: std.atomic.Value(u64) = .init(0),
+    shutdown: std.atomic.Value(bool) = .init(false),
+    w: []const f32 = &.{},
+    cols: usize = 0,
+    x: []const f32 = &.{},
+    bias: ?[]const f32 = null,
+    out: []f32 = &.{},
+    row_begin: usize = 0,
+    row_end: usize = 0,
+
+    fn run(self: *GemvHelper) void {
+        var seen: u64 = 0;
+        var spins: usize = 0;
+        while (true) {
+            const gen = self.job_gen.load(.acquire);
+            if (gen == seen) {
+                if (self.shutdown.load(.acquire)) return;
+                std.atomic.spinLoopHint();
+                spins += 1;
+                if (spins >= 4096) {
+                    spins = 0;
+                    if (comptime pool.supports_threads) std.Thread.yield() catch {};
+                }
+                continue;
+            }
+            seen = gen;
+            var ctx = MvCtx{ .w = self.w, .cols = self.cols, .x = self.x, .bias = self.bias, .out = self.out };
+            for (self.row_begin..self.row_end) |row| mvRow(&ctx, row);
+            self.job_done.store(gen, .release);
+        }
+    }
+
+    fn begin(self: *GemvHelper, w: []const f32, cols: usize, x: []const f32, bias: ?[]const f32, out: []f32, row_begin: usize, row_end: usize) u64 {
+        self.w = w;
+        self.cols = cols;
+        self.x = x;
+        self.bias = bias;
+        self.out = out;
+        self.row_begin = row_begin;
+        self.row_end = row_end;
+        const gen = self.job_gen.load(.monotonic) + 1;
+        self.job_gen.store(gen, .release);
+        return gen;
+    }
+
+    fn wait(self: *GemvHelper, gen: u64) void {
+        var spins: usize = 0;
+        while (self.job_done.load(.acquire) < gen) {
+            std.atomic.spinLoopHint();
+            spins += 1;
+            if (spins >= 4096) {
+                spins = 0;
+                if (comptime pool.supports_threads) std.Thread.yield() catch {};
+            }
+        }
+    }
+
+    fn stop(self: *GemvHelper, handle: std.Thread) void {
+        self.shutdown.store(true, .release);
+        if (comptime pool.supports_threads) handle.join();
+    }
+};
+
+/// Decoder GEMV with explicit row parallelism. dispatch.matVec runs
+/// serially below 2^21 work, which covers every per-step projection
+/// except the logits; here rows split across threads whenever the
+/// work is large enough to amortize synchronization.
+/// Per-row dots use the same kernel/order as dispatch.matVecRowFn,
+/// so results are identical regardless of thread count.
+///
+/// >=4 threads/segment: pool.parRows over rows (persistent pool on
+/// the top-level thread). 2-3 threads: split rows between the
+/// caller and the persistent GemvHelper.
+fn matVecDec(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: []f32, threads: usize, helper: ?*GemvHelper) void {
+    if (threads <= 1 or w.dtype != .f32) {
+        dispatch.matVec(w, x, bias, out, threads);
+        return;
+    }
+    const rows = w.dim(0);
+    const cols = w.dim(1);
+    const work = @as(u128, rows) * @as(u128, cols);
+    if (work < (1 << 16) or rows < 2 or x.len < cols or @intFromPtr(w.bytes.ptr) % 4 != 0) {
+        dispatch.matVec(w, x, bias, out, threads);
+        return;
+    }
+    const wf: []const f32 = @alignCast(@ptrCast(w.bytes[0 .. rows * cols * 4]));
+    if (threads >= 4) {
+        var ctx = MvCtx{ .w = wf, .cols = cols, .x = x[0..cols], .bias = bias, .out = out };
+        pool.parRows(MvCtx, &ctx, rows, threads, mvRow);
+        return;
+    }
+    if (helper) |hp| {
+        const split = rows / 2;
+        const gen = hp.begin(wf, cols, x[0..cols], bias, out, split, rows);
+        mvRange(wf, cols, x[0..cols], bias, out, 0, split);
+        hp.wait(gen);
+        return;
+    }
+    dispatch.matVec(w, x, bias, out, threads);
+}
+
 const DecState = struct {
     self_k: []f32,
     self_v: []f32,
@@ -404,6 +733,7 @@ fn decStep(
     token: u32,
     logits: []f32,
     threads: u32,
+    helper: ?*GemvHelper,
 ) LoadError!void {
     const cfg = self.cfg;
     const d: usize = cfg.d_model;
@@ -425,38 +755,40 @@ fn decStep(
     dispatch.copyRow(x, self.embed, token);
     for (self.dec_layers, 0..) |*layer, li| {
         dispatch.layerNorm(h, x, layer.ln1_w, null, @floatCast(cfg.dec_eps));
-        dispatch.matVec(layer.self_attn.qkv_w, h, null, qkv, th);
+        matVecDec(layer.self_attn.qkv_w, h, null, qkv, th, helper);
         @memcpy(q, qkv[0..d]);
         ropeHeads(q, 1, H, dh, self.dec_rot_dim, self.dec_cos, self.dec_sin, pos);
         ropeHeads(qkv[d .. 2 * d], 1, H, dh, self.dec_rot_dim, self.dec_cos, self.dec_sin, pos);
-        @memcpy(stt.self_k[(li * max_pos + pos) * d ..][0..d], qkv[d .. 2 * d]);
-        @memcpy(stt.self_v[(li * max_pos + pos) * d ..][0..d], qkv[2 * d .. 3 * d]);
+        for (0..H) |hh| {
+            @memcpy(stt.self_k[((li * H + hh) * max_pos + pos) * dh ..][0..dh], qkv[d + hh * dh ..][0..dh]);
+            @memcpy(stt.self_v[((li * H + hh) * max_pos + pos) * dh ..][0..dh], qkv[2 * d + hh * dh ..][0..dh]);
+        }
         const tk = pos + 1;
-        const sk = stt.self_k[li * max_pos * d ..][0 .. tk * d];
-        const sv = stt.self_v[li * max_pos * d ..][0 .. tk * d];
-        common.attention(att, q, sk, sv, 1, tk, d, H, true, pos, scores);
-        dispatch.matVec(layer.self_attn.o_w, att, null, tmp, th);
+        const sk = stt.self_k[li * max_pos * d ..][0 .. H * max_pos * dh];
+        const sv = stt.self_v[li * max_pos * d ..][0 .. H * max_pos * dh];
+        attentionPacked(att, q, sk, sv, tk, max_pos, H, dh, scores);
+        matVecDec(layer.self_attn.o_w, att, null, tmp, th, helper);
         dispatch.addInPlace(x, tmp);
 
         dispatch.layerNorm(h, x, layer.ln2_w, null, @floatCast(cfg.dec_eps));
-        dispatch.matVec(layer.cross_attn.q_w, h, null, q, th);
+        matVecDec(layer.cross_attn.q_w, h, null, q, th, helper);
         const ck = stt.cross_k[li * enc_len * d ..][0 .. enc_len * d];
         const cv = stt.cross_v[li * enc_len * d ..][0 .. enc_len * d];
-        common.attention(att, q, ck, cv, 1, enc_len, d, H, false, 0, scores);
-        dispatch.matVec(layer.cross_attn.o_w, att, null, tmp, th);
+        attentionPacked(att, q, ck, cv, enc_len, enc_len, H, dh, scores);
+        matVecDec(layer.cross_attn.o_w, att, null, tmp, th, helper);
         dispatch.addInPlace(x, tmp);
 
         dispatch.layerNorm(h, x, layer.ln3_w, null, @floatCast(cfg.dec_eps));
-        dispatch.matVec(layer.fc1_w, h, layer.fc1_b, fbuf, th);
+        matVecDec(layer.fc1_w, h, layer.fc1_b, fbuf, th, helper);
         for (0..ff) |j| {
             const gate = fbuf[ff + j];
             fbuf[j] = (fbuf[j]) * (gate / (1.0 + @exp(-gate)));
         }
-        dispatch.matVec(layer.fc2_w, fbuf[0..ff], layer.fc2_b, tmp, th);
+        matVecDec(layer.fc2_w, fbuf[0..ff], layer.fc2_b, tmp, th, helper);
         dispatch.addInPlace(x, tmp);
     }
     dispatch.layerNorm(x, x, self.dec_ln_w, null, @floatCast(cfg.dec_eps));
-    dispatch.matVec(self.embed, x, null, logits, th);
+    matVecDec(self.embed, x, null, logits, th, helper);
     stt.pos = pos + 1;
 }
 
@@ -493,9 +825,13 @@ pub fn transcribe(
         dispatch.matMulPar(enc.data, d, 2 * d, layer.cross_attn.kv_w, null, kv, params.threads);
         const ck = stt.cross_k[li * enc.len * d ..][0 .. enc.len * d];
         const cv = stt.cross_v[li * enc.len * d ..][0 .. enc.len * d];
+        const dh2 = self.dec_head_dim;
+        const H2: usize = cfg.decoder_heads;
         for (0..enc.len) |t| {
-            @memcpy(ck[t * d ..][0..d], kv[t * 2 * d ..][0..d]);
-            @memcpy(cv[t * d ..][0..d], kv[t * 2 * d + d ..][0..d]);
+            for (0..H2) |hh| {
+                @memcpy(ck[(hh * enc.len + t) * dh2 ..][0..dh2], kv[t * 2 * d + hh * dh2 ..][0..dh2]);
+                @memcpy(cv[(hh * enc.len + t) * dh2 ..][0..dh2], kv[t * 2 * d + d + hh * dh2 ..][0..dh2]);
+            }
         }
     }
     const ws = DecWs{
@@ -510,6 +846,22 @@ pub fn transcribe(
     };
     const vocab: usize = cfg.vocab_size;
     const logits = alloc.alloc(f32, vocab) catch return error.OutOfMemory;
+    var helper_ptr: ?*GemvHelper = null;
+    var helper_thread: ?std.Thread = null;
+    defer {
+        if (helper_thread) |ht| helper_ptr.?.stop(ht);
+    }
+    if (comptime pool.supports_threads) {
+        if (params.threads >= 2 and params.threads < 4) {
+            if (alloc.create(GemvHelper)) |hp| {
+                hp.* = .{};
+                if (std.Thread.spawn(.{}, GemvHelper.run, .{hp})) |ht| {
+                    helper_ptr = hp;
+                    helper_thread = ht;
+                } else |_| {}
+            } else |_| {}
+        }
+    }
     var out_ids: std.ArrayList(u32) = .empty;
     errdefer out_ids.deinit(alloc);
 
@@ -517,7 +869,7 @@ pub fn transcribe(
     const limit: u32 = @min(params.max_new_tokens, @as(u32, @intCast(max_pos - 1)));
     var step: u32 = 0;
     while (step < limit) : (step += 1) {
-        try decStep(self, ws, &stt, enc.len, next, logits, params.threads);
+        try decStep(self, ws, &stt, enc.len, next, logits, params.threads, helper_ptr);
         common.applySuppress(logits, params, step == 0);
         next = common.argmaxPenalty(logits, out_ids.items, params.repetition_penalty);
         if (common.isEos(params.eos_ids, next) or next == cfg.eos_id) break;
