@@ -55,3 +55,32 @@ jobs:
         run: |
           cc -Iinclude examples/c/smoke.c -Lzig-out/lib -lzstt -Wl,-rpath,$PWD/zig-out/lib -o /tmp/zstt_c_smoke
           /tmp/zstt_c_smoke
+
+  windows-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig 0.17.1
+        shell: pwsh
+        run: |
+          $dir = "$env:TEMP\zig-x86_64-windows-0.17.1"
+          if (-not (Test-Path "$dir\zig.exe")) {
+            Invoke-WebRequest -Uri "https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip" -OutFile "$env:TEMP\zig.zip"
+            Expand-Archive -Path "$env:TEMP\zig.zip" -DestinationPath "$env:TEMP" -Force
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $dir
+          $env:PATH = "$dir;$env:PATH"
+          zig version
+      - name: Unit + integration tests
+        run: zig build test --summary all
+      - name: Native release build
+        run: zig build -Doptimize=ReleaseFast
+      - name: Parity scripts (stdlib only)
+        run: |
+          python tools/parity_loader.py
+          python tools/parity_mel.py
+      - name: C ABI smoke
+        shell: pwsh
+        run: |
+          zig cc -Iinclude examples/c/smoke.c zig-out/lib/zstt.lib -o zig-out/bin/zstt_c_smoke.exe
+          zig-out/bin/zstt_c_smoke.exe
