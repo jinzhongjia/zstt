@@ -533,6 +533,12 @@ pub fn matMulBlockQ8_0(a: []const f32, k: usize, n: usize, w: dt.TensorView, bia
         matMulQ8FusedRange(a, k, n, w, bias, out, row_begin, row_end, col_begin, col_end);
         return;
     }
+    if (k > q8PanelMaxElems) {
+        // Even one column would exceed the fixed-size panel; use the fused
+        // dequant+dot path rather than indexing past the stack buffer.
+        matMulQ8FusedRange(a, k, n, w, bias, out, row_begin, row_end, col_begin, col_end);
+        return;
+    }
     const blocks_per_row = k / 32;
     const panel_cols_max = q8PanelCols(k);
     var panel_buf: [q8PanelMaxElems]f32 = undefined;
@@ -1162,6 +1168,7 @@ test "q8 panel matmul matches scalar reference on subranges" {
         .{ .rows = 5, .k = 40, .n = 3 },
         .{ .rows = 2, .k = 64, .n = 1 },
         .{ .rows = 17, .k = 32, .n = 5 },
+        .{ .rows = 2, .k = 16416, .n = 2 },
     };
     for (shapes) |s| {
         const qbytes = try makeQ8(s.n, s.k);
