@@ -330,7 +330,7 @@ const DecState = struct {
 fn tryMetalDecoderStep(self: *const WhisperModel, alloc: std.mem.Allocator, stt: *DecState, enc: EncOut, x: []const f32, kk: []f32, vv: []f32, logits: []f32) bool {
     if (!metal.supported or self.dec_layers.len == 0) { metal.logFallback("whisper.decoder", "unsupported"); return false; }
     const d: usize = self.cfg.d_model;
-    const ff = self.dFF();
+    const ff = self.decoderFF();
     const heads: usize = self.cfg.decoder_heads;
     const max_pos: usize = self.cfg.max_target_positions;
     if (heads == 0 or d % heads != 0 or x.len != d or kk.len != d or vv.len != d) { metal.logFallback("whisper.decoder", "shape"); return false; }
