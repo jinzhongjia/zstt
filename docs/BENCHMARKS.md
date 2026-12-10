@@ -119,11 +119,32 @@ shader (K-tile 32), whisper default back to exact 3000-frame padding with
 chunked long audio in both modes. No regressions under equal settings;
 tokenizer load measured at ~18 ms (not a bottleneck).
 
+## Omnilingual ASR CTC 300M v2 (Apple M5 Pro, macOS, 8 threads)
+
+ReleaseFast CLI end-to-end timing, including model load. Audio is the public
+`OSR_us_000_0010_8k.wav` Harvard-sentences file, resampled to 16 kHz by the
+normal input path (33.6 s after resampling). RSS is `/usr/bin/time -l` maximum
+resident set size and includes mmap-resident weight pages. The FP32 comparison
+is the Transformers `OmniASRForCTC` reference run on the same machine.
+
+| Model / format | Time (s) | RTF | Peak RSS | Validation |
+|---|---:|---:|---:|---|
+| fp32 safetensors | 5.29 | 0.157 | ~1.9 GB | transcript byte-identical to Transformers |
+| Q8_0 GGUF export | 6.16 | 0.183 | ~869 MB | one-character insertion vs FP32/reference on this noisy 8 kHz-source sample |
+
+The official fairseq2 `omniASR-CTC-300M-v2.pt` plus
+`omniASR_tokenizer_written_v2.model` also loads directly without a Python
+conversion step; zstt infers the architecture from tensor shapes and folds the
+positional-convolution weight-normalization parametrization at load. Q8 is a
+memory trade-off in the current CPU kernels rather than a speed-up on this
+Apple silicon measurement.
+
 ## Real-weight validation
 
 - whisper-tiny: English transcript exact (auto and `--lang en`); encoder/decoder match independent NumPy references layer by layer. Frontend matches torchaudio slaney at 2.4e-05 max.
 - cohere-transcribe-2.0-nano: English and Chinese transcripts exact; generated ids match transformers reference.
 - Qwen3-ASR-0.6B: English and Chinese transcripts exact (auto and forced language).
+- Omnilingual ASR CTC 300M v2: English transcript byte-identical to the Transformers reference for both the HF safetensors conversion and the official fairseq2 `.pt` checkpoint path.
 
 ## Model matrix: Moonshine / Zipformer / X-ASR (Apple M5 Pro, macOS, 4 threads)
 

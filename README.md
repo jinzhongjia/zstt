@@ -19,6 +19,7 @@
 - **Fun-ASR-Nano-2512** — SenseVoice encoder/adaptor + Qwen3-0.6B decoder; hotwords can be used as prompt context.
 - **Moonshine** — validated with tiny and base checkpoints; raw-waveform convolutional frontend.
 - **Zipformer / X-ASR** — icefall/k2 Zipformer2 CTC and RNNT transducer checkpoints, including X-ASR ONNX deployment graphs; decode-time hotword boosting. Use the token table that matches each checkpoint.
+- **Meta Omnilingual ASR CTC** — native support for the practical CTC checkpoints (validated with 300M v2); both the Transformers-style safetensors layout and the official fairseq2 `.pt` checkpoint/tokenizer are loaded directly. LLM variants are not supported.
 
 Real-weight validation compares transcripts (and, where available, intermediate tensors) against transformers, FunASR-family, or sherpa-onnx references. See [docs/DESIGN.md](docs/DESIGN.md) for model-specific implementation notes.
 
@@ -39,6 +40,8 @@ Representative end-to-end measurements from [docs/BENCHMARKS.md](docs/BENCHMARKS
 | Zipformer2 CTC small zh (`.pt`) | zh 4.05 s | 0.060 s (RTF 0.015) | 0.216 s (RTF 0.053) | ~3.6x |
 | X-ASR transducer (`.pt`) | zh 4.05 s | 0.111 s (RTF 0.028) | 0.695 s (RTF 0.172) | ~6.3x |
 | Fun-ASR-Nano-2512 (q8 GGUF) | zh 4.05 s | 0.593 s (RTF 0.147) | 1.768 s (RTF 0.437) | ~3.0x |
+
+Separately, Omnilingual ASR CTC 300M v2 transcribed a 33.6 s English test file in 5.29 s (RTF 0.157, fp32 safetensors, 8 threads) with output byte-identical to the Transformers reference. Q8 GGUF used less than half the RSS at 6.16 s in this build. See the benchmark notes for the exact methodology and caveats.
 
 zstt rows are CLI totals including model load; sherpa-onnx rows use its Python API and include recognizer/session creation, so a native sherpa binary would narrow the gap. The Whisper row uses `--trim-padding` to match the sherpa comparison; zstt's default is exact 30-second padding. Full methodology, CPU/GPU measurements, memory usage, and additional models are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md); the RTF chart is in [docs/perf.svg](docs/perf.svg).
 
