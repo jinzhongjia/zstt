@@ -1788,6 +1788,7 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
     try history.appendSlice(alloc, seq.items);
     var out_ids: std.ArrayList(u32) = .empty;
     errdefer out_ids.deinit(alloc);
+    const xbuf = try alloc.alloc(f32, hidden);
     var step: u32 = 0;
     while (step < params.max_new_tokens) : (step += 1) {
         common.applySuppress(logits, params, step == 0);
@@ -1797,10 +1798,8 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
         try out_ids.append(alloc, next);
         try history.append(alloc, next);
         if (common.isDegenerateLoop(history.items)) break;
-        var xbuf: [2048]f32 = undefined;
-        if (hidden > xbuf.len) return error.DimensionMismatch;
-        dispatch.copyRow(xbuf[0..hidden], m.embed, next);
-        try qwen.llmStep(m, alloc, &stt, xbuf[0..hidden], logits, params.threads);
+        dispatch.copyRow(xbuf, m.embed, next);
+        try qwen.llmStep(m, alloc, &stt, xbuf, logits, params.threads);
         if (params.debug_dump and params.io != null and step < 8) {
             const tn = nowNs(params.io.?);
             common.dbgPrint("[timing] qwen step{d} {d:.2}ms\n", .{ step, @as(f64, @floatFromInt(tn - t_prev)) / 1e6 });
