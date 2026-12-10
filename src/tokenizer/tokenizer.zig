@@ -544,9 +544,13 @@ fn isByteLevelPreTokenizer(v: json.Value) bool {
     if (v.get("type")) |t| {
         if (t.asString()) |s| if (std.mem.eql(u8, s, "ByteLevel")) return true;
     }
-    if (v.get("pre_tokenizers")) |arr| {
-        if (arr.* == .array) {
-            for (arr.array) |el| if (isByteLevelPreTokenizer(el)) return true;
+    // HF Sequence pre-tokenizers spell the inner key "pretokenizers"
+    // (Qwen3 tokenizer.json); some exporters use "pre_tokenizers".
+    for ([_][]const u8{ "pre_tokenizers", "pretokenizers" }) |key| {
+        if (v.get(key)) |arr| {
+            if (arr.* == .array) {
+                for (arr.array) |el| if (isByteLevelPreTokenizer(el)) return true;
+            }
         }
     }
     return false;
@@ -824,6 +828,38 @@ pub fn mergeAddedTokens(self: *Tokenizer, config_src: []const u8) LoadError!void
             while (sit.next()) |e| self.tokens_by_id[e.value_ptr.*] = e.key_ptr.*;
         }
     }
+}
+
+test "tokenizer.json Sequence ByteLevel pretokenizer sets byte_level" {
+    // Qwen3 tokenizer.json wraps ByteLevel in a Sequence whose inner key
+    // is spelled "pretokenizers" (no underscore). Arena allocator: the
+    // byte-encoder tables built by emptyTokenizer are arena-owned.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const src =
+        \\{"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split"},{"type":"ByteLevel"}]},
+        \\ "model":{"type":"BPE","vocab":{"a":0,"b":1}}}
+    ;
+    var tok = try loadTokenizerJson(alloc, src);
+    defer tok.deinit();
+    try std.testing.expect(tok.byte_level);
+
+    const direct =
+        \\{"pre_tokenizer":{"type":"ByteLevel"},
+        \\ "model":{"type":"BPE","vocab":{"a":0,"b":1}}}
+    ;
+    var tok2 = try loadTokenizerJson(alloc, direct);
+    defer tok2.deinit();
+    try std.testing.expect(tok2.byte_level);
+
+    const spaced =
+        \\{"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"WhitespaceSplit"}]},
+        \\ "model":{"type":"BPE","vocab":{"a":0,"b":1}}}
+    ;
+    var tok3 = try loadTokenizerJson(alloc, spaced);
+    defer tok3.deinit();
+    try std.testing.expect(!tok3.byte_level);
 }
 
 test "bpe byte roundtrip" {
