@@ -50,6 +50,65 @@ fn dupeShape(alloc: std.mem.Allocator, shape: []const usize) LoadError![]usize {
     return alloc.dupe(usize, shape) catch return error.OutOfMemory;
 }
 
+/// Op-kind resolved once per node at bind time; runNode dispatches on
+/// this enum instead of re-comparing the op string for every node/run.
+pub const OpKind = enum {
+    constant,
+    add, sub, mul, div, pow, max,
+    neg, abs, exp, log, sigmoid, tanh, relu, sqrt,
+    cast, shape, gather, concat, unsqueeze, squeeze, reshape,
+    transpose, softmax, log_softmax, matmul, gemm, slice, range,
+    expand, constant_of_shape, tile, where,
+    equal, less_or_equal, greater_or_equal,
+    reduce_mean, reduce_sum, conv, gather_elements, clip,
+    other,
+};
+
+fn opKindOf(op: []const u8) OpKind {
+    if (std.mem.eql(u8, op, "Constant")) return .constant;
+    if (std.mem.eql(u8, op, "Add")) return .add;
+    if (std.mem.eql(u8, op, "Sub")) return .sub;
+    if (std.mem.eql(u8, op, "Mul")) return .mul;
+    if (std.mem.eql(u8, op, "Div")) return .div;
+    if (std.mem.eql(u8, op, "Pow")) return .pow;
+    if (std.mem.eql(u8, op, "Max")) return .max;
+    if (std.mem.eql(u8, op, "Neg")) return .neg;
+    if (std.mem.eql(u8, op, "Abs")) return .abs;
+    if (std.mem.eql(u8, op, "Exp")) return .exp;
+    if (std.mem.eql(u8, op, "Log")) return .log;
+    if (std.mem.eql(u8, op, "Sigmoid")) return .sigmoid;
+    if (std.mem.eql(u8, op, "Tanh")) return .tanh;
+    if (std.mem.eql(u8, op, "Relu")) return .relu;
+    if (std.mem.eql(u8, op, "Sqrt")) return .sqrt;
+    if (std.mem.eql(u8, op, "Cast")) return .cast;
+    if (std.mem.eql(u8, op, "Shape")) return .shape;
+    if (std.mem.eql(u8, op, "Gather")) return .gather;
+    if (std.mem.eql(u8, op, "Concat")) return .concat;
+    if (std.mem.eql(u8, op, "Unsqueeze")) return .unsqueeze;
+    if (std.mem.eql(u8, op, "Squeeze")) return .squeeze;
+    if (std.mem.eql(u8, op, "Reshape")) return .reshape;
+    if (std.mem.eql(u8, op, "Transpose")) return .transpose;
+    if (std.mem.eql(u8, op, "Softmax")) return .softmax;
+    if (std.mem.eql(u8, op, "LogSoftmax")) return .log_softmax;
+    if (std.mem.eql(u8, op, "MatMul")) return .matmul;
+    if (std.mem.eql(u8, op, "Gemm")) return .gemm;
+    if (std.mem.eql(u8, op, "Slice")) return .slice;
+    if (std.mem.eql(u8, op, "Range")) return .range;
+    if (std.mem.eql(u8, op, "Expand")) return .expand;
+    if (std.mem.eql(u8, op, "ConstantOfShape")) return .constant_of_shape;
+    if (std.mem.eql(u8, op, "Tile")) return .tile;
+    if (std.mem.eql(u8, op, "Where")) return .where;
+    if (std.mem.eql(u8, op, "Equal")) return .equal;
+    if (std.mem.eql(u8, op, "LessOrEqual")) return .less_or_equal;
+    if (std.mem.eql(u8, op, "GreaterOrEqual")) return .greater_or_equal;
+    if (std.mem.eql(u8, op, "ReduceMean")) return .reduce_mean;
+    if (std.mem.eql(u8, op, "ReduceSum")) return .reduce_sum;
+    if (std.mem.eql(u8, op, "Conv")) return .conv;
+    if (std.mem.eql(u8, op, "GatherElements")) return .gather_elements;
+    if (std.mem.eql(u8, op, "Clip")) return .clip;
+    return .other;
+}
+
 /// Load-time packed copy of a constant weight matrix: column panels of
 /// `panel_cols` along N, K-major inside a panel (`[batch][panel][k][32]`,
 /// zero-padded past N). Built once in `start` (or lazily on first use) and
@@ -129,6 +188,7 @@ pub const Session = struct {
     };
 
     pub const BoundNode = struct {
+        op: OpKind,
         ins: []const i32,
         outs: []const i32,
     };
@@ -263,7 +323,7 @@ pub const Session = struct {
                 bound_outs[oi] = if (out.len == 0) -1 else @intCast(self.slot_index.get(out) orelse return error.MissingTensor);
                 oi += 1;
             }
-            bound_nodes[ni] = .{ .ins = bound_ins[in0..ii], .outs = bound_outs[out0..oi] };
+            bound_nodes[ni] = .{ .op = opKindOf(node.op), .ins = bound_ins[in0..ii], .outs = bound_outs[out0..oi] };
         }
         self.bound_nodes = bound_nodes;
         self.bound_ins = bound_ins;
@@ -655,8 +715,7 @@ fn binaryI64(alloc: std.mem.Allocator, a: Tensor, b: Tensor, op: BinOp) LoadErro
 
 fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void {
     const alloc = s.alloc;
-    const op = node.op;
-    if (std.mem.eql(u8, op, "Constant")) {
+    if (bnd.op == .constant) {
         if (node.attrs.get("value")) |a| {
             switch (a) {
                 .t => |tp| s.putAt(bnd.outs, 0, try tensorFromProto(alloc, tp)),
@@ -690,10 +749,10 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         }
         return error.InvalidHeader;
     }
-    if (std.mem.eql(u8, op, "Add") or std.mem.eql(u8, op, "Sub") or std.mem.eql(u8, op, "Mul") or std.mem.eql(u8, op, "Div") or std.mem.eql(u8, op, "Pow") or std.mem.eql(u8, op, "Max")) {
+    if (bnd.op == .add or bnd.op == .sub or bnd.op == .mul or bnd.op == .div or bnd.op == .pow or bnd.op == .max) {
         const a = try s.inAt(bnd.ins, 0);
         const b = try s.inAt(bnd.ins, 1);
-        const bop: BinOp = if (std.mem.eql(u8, op, "Add")) .add else if (std.mem.eql(u8, op, "Sub")) .sub else if (std.mem.eql(u8, op, "Mul")) .mul else if (std.mem.eql(u8, op, "Div")) .div else if (std.mem.eql(u8, op, "Pow")) .pow else .max;
+        const bop: BinOp = if (bnd.op == .add) .add else if (bnd.op == .sub) .sub else if (bnd.op == .mul) .mul else if (bnd.op == .div) .div else if (bnd.op == .pow) .pow else .max;
         const out = switch (a.kind) {
             .f32 => try binaryF32(alloc, a, b, bop),
             .i64 => try binaryI64(alloc, a, b, bop),
@@ -701,27 +760,27 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         s.putAt(bnd.outs, 0, out);
         return;
     }
-    if (std.mem.eql(u8, op, "Neg") or std.mem.eql(u8, op, "Abs") or std.mem.eql(u8, op, "Exp") or std.mem.eql(u8, op, "Log") or std.mem.eql(u8, op, "Sigmoid") or std.mem.eql(u8, op, "Tanh") or std.mem.eql(u8, op, "Relu") or std.mem.eql(u8, op, "Sqrt")) {
+    if (bnd.op == .neg or bnd.op == .abs or bnd.op == .exp or bnd.op == .log or bnd.op == .sigmoid or bnd.op == .tanh or bnd.op == .relu or bnd.op == .sqrt) {
         const a = try s.inAt(bnd.ins, 0);
         switch (a.kind) {
             .f32 => |v| {
                 const out = try newF32(alloc, a.shape);
                 const o = out.kind.f32;
                 for (v, o) |x, *y| {
-                    y.* = if (std.mem.eql(u8, op, "Neg")) -x else if (std.mem.eql(u8, op, "Abs")) @abs(x) else if (std.mem.eql(u8, op, "Exp")) @exp(x) else if (std.mem.eql(u8, op, "Log")) @log(x) else if (std.mem.eql(u8, op, "Sigmoid")) 1.0 / (1.0 + @exp(-x)) else if (std.mem.eql(u8, op, "Tanh")) std.math.tanh(x) else if (std.mem.eql(u8, op, "Relu")) @max(x, 0) else @sqrt(x);
+                    y.* = if (bnd.op == .neg) -x else if (bnd.op == .abs) @abs(x) else if (bnd.op == .exp) @exp(x) else if (bnd.op == .log) @log(x) else if (bnd.op == .sigmoid) 1.0 / (1.0 + @exp(-x)) else if (bnd.op == .tanh) std.math.tanh(x) else if (bnd.op == .relu) @max(x, 0) else @sqrt(x);
                 }
                 s.putAt(bnd.outs, 0, out);
             },
             .i64 => |v| {
                 const out = try newI64(alloc, a.shape);
                 const o = out.kind.i64;
-                for (v, o) |x, *y| y.* = if (std.mem.eql(u8, op, "Neg")) -x else if (std.mem.eql(u8, op, "Abs")) @intCast(@abs(x)) else return error.UnsupportedFormat;
+                for (v, o) |x, *y| y.* = if (bnd.op == .neg) -x else if (bnd.op == .abs) @intCast(@abs(x)) else return error.UnsupportedFormat;
                 s.putAt(bnd.outs, 0, out);
             },
         }
         return;
     }
-    if (std.mem.eql(u8, op, "Cast")) {
+    if (bnd.op == .cast) {
         const a = try s.inAt(bnd.ins, 0);
         const to = attrInt(node, "to", 1);
         if (to == 1) {
@@ -769,7 +828,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         } else return error.UnsupportedFormat;
         return;
     }
-    if (std.mem.eql(u8, op, "Shape")) {
+    if (bnd.op == .shape) {
         const a = try s.inAt(bnd.ins, 0);
         const rank = a.shape.len;
         var start = attrInt(node, "start", 0);
@@ -784,7 +843,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         s.putAt(bnd.outs, 0, out);
         return;
     }
-    if (std.mem.eql(u8, op, "Gather")) {
+    if (bnd.op == .gather) {
         const a = try s.inAt(bnd.ins, 0);
         const idx = try s.inAt(bnd.ins, 1);
         const axis_i = attrInt(node, "axis", 0);
@@ -833,7 +892,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         }
         return;
     }
-    if (std.mem.eql(u8, op, "Concat")) {
+    if (bnd.op == .concat) {
         const axis_i = attrInt(node, "axis", 0);
         var rank: usize = 0;
         var n_in: usize = 0;
@@ -888,7 +947,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         }
         return;
     }
-    if (std.mem.eql(u8, op, "Unsqueeze") or std.mem.eql(u8, op, "Squeeze")) {
+    if (bnd.op == .unsqueeze or bnd.op == .squeeze) {
         const a = try s.inAt(bnd.ins, 0);
         var axes: []const i64 = &.{};
         if (attrInts(node, "axes")) |v| {
@@ -896,7 +955,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         } else if (node.inputs.len > 1 and node.inputs[1].len > 0) {
             axes = (try s.inAt(bnd.ins, 1)).kind.i64;
         }
-        if (std.mem.eql(u8, op, "Unsqueeze")) {
+        if (bnd.op == .unsqueeze) {
             const out_shape = alloc.alloc(usize, a.shape.len + axes.len) catch return error.OutOfMemory;
             defer alloc.free(out_shape);
             @memcpy(out_shape[0..a.shape.len], a.shape);
@@ -945,7 +1004,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         }
         return;
     }
-    if (std.mem.eql(u8, op, "Reshape")) {
+    if (bnd.op == .reshape) {
         const a = try s.inAt(bnd.ins, 0);
         const shp = try s.inAt(bnd.ins, 1);
         const target = alloc.alloc(usize, shp.numel()) catch return error.OutOfMemory;
@@ -974,7 +1033,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         s.putAt(bnd.outs, 0, try reshapeTensor(alloc, a, target));
         return;
     }
-    if (std.mem.eql(u8, op, "Transpose")) {
+    if (bnd.op == .transpose) {
         const a = try s.inAt(bnd.ins, 0);
         const rank = a.shape.len;
         var perm: []const i64 = undefined;
@@ -1024,8 +1083,8 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         s.putAt(bnd.outs, 0, out);
         return;
     }
-    if (std.mem.eql(u8, op, "Softmax") or std.mem.eql(u8, op, "LogSoftmax")) {
-        const is_log = std.mem.eql(u8, op, "LogSoftmax");
+    if (bnd.op == .softmax or bnd.op == .log_softmax) {
+        const is_log = bnd.op == .log_softmax;
         const a = try s.inAt(bnd.ins, 0);
         const axis_i = attrInt(node, "axis", -1);
         const rank = a.shape.len;
@@ -1060,13 +1119,13 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         s.putAt(bnd.outs, 0, out);
         return;
     }
-    if (std.mem.eql(u8, op, "MatMul")) {
+    if (bnd.op == .matmul) {
         const a = try s.inAt(bnd.ins, 0);
         const b = try s.inAt(bnd.ins, 1);
         try matmul(s, node, bnd, a, b);
         return;
     }
-    if (std.mem.eql(u8, op, "Gemm")) {
+    if (bnd.op == .gemm) {
         const a = try s.inAt(bnd.ins, 0);
         const b = try s.inAt(bnd.ins, 1);
         const alpha: f32 = blk: {
@@ -1165,11 +1224,11 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         s.putAt(bnd.outs, 0, out);
         return;
     }
-    if (std.mem.eql(u8, op, "Slice")) {
+    if (bnd.op == .slice) {
         try sliceOp(s, node, bnd);
         return;
     }
-    if (std.mem.eql(u8, op, "Range")) {
+    if (bnd.op == .range) {
         const start = try s.inAt(bnd.ins, 0);
         const limit = try s.inAt(bnd.ins, 1);
         const delta = try s.inAt(bnd.ins, 2);
@@ -1188,7 +1247,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         s.putAt(bnd.outs, 0, out);
         return;
     }
-    if (std.mem.eql(u8, op, "Expand")) {
+    if (bnd.op == .expand) {
         const a = try s.inAt(bnd.ins, 0);
         const shp = try s.inAt(bnd.ins, 1);
         const target = alloc.alloc(usize, shp.numel()) catch return error.OutOfMemory;
@@ -1225,7 +1284,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         s.putAt(bnd.outs, 0, out);
         return;
     }
-    if (std.mem.eql(u8, op, "ConstantOfShape")) {
+    if (bnd.op == .constant_of_shape) {
         const shp = try s.inAt(bnd.ins, 0);
         const target = alloc.alloc(usize, shp.numel()) catch return error.OutOfMemory;
         defer alloc.free(target);
@@ -1260,7 +1319,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         }
         return;
     }
-    if (std.mem.eql(u8, op, "Tile")) {
+    if (bnd.op == .tile) {
         const a = try s.inAt(bnd.ins, 0);
         const reps = try s.inAt(bnd.ins, 1);
         const rank = @max(a.shape.len, reps.numel());
@@ -1311,7 +1370,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         s.putAt(bnd.outs, 0, out);
         return;
     }
-    if (std.mem.eql(u8, op, "Where")) {
+    if (bnd.op == .where) {
         const cond = try s.inAt(bnd.ins, 0);
         const a = try s.inAt(bnd.ins, 1);
         const b = try s.inAt(bnd.ins, 2);
@@ -1380,7 +1439,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         }
         return;
     }
-    if (std.mem.eql(u8, op, "Equal") or std.mem.eql(u8, op, "LessOrEqual") or std.mem.eql(u8, op, "GreaterOrEqual")) {
+    if (bnd.op == .equal or bnd.op == .less_or_equal or bnd.op == .greater_or_equal) {
         const a = try s.inAt(bnd.ins, 0);
         const b = try s.inAt(bnd.ins, 1);
         const out_shape = try broadcastShape(alloc, a.shape, b.shape);
@@ -1396,8 +1455,8 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         const n = out.numel();
         var ao: usize = 0;
         var bo: usize = 0;
-        const is_eq = std.mem.eql(u8, op, "Equal");
-        const is_le = std.mem.eql(u8, op, "LessOrEqual");
+        const is_eq = bnd.op == .equal;
+        const is_le = bnd.op == .less_or_equal;
         switch (a.kind) {
             .f32 => {
                 const av = a.kind.f32;
@@ -1425,7 +1484,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         s.putAt(bnd.outs, 0, out);
         return;
     }
-    if (std.mem.eql(u8, op, "ReduceMean") or std.mem.eql(u8, op, "ReduceSum")) {
+    if (bnd.op == .reduce_mean or bnd.op == .reduce_sum) {
         const a = try s.inAt(bnd.ins, 0);
         var axes: []const i64 = &.{};
         if (attrInts(node, "axes")) |v| {
@@ -1488,7 +1547,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
                 idx[q] = 0;
             }
         }
-        if (std.mem.eql(u8, op, "ReduceMean")) {
+        if (bnd.op == .reduce_mean) {
             var denom: usize = 1;
             for (0..a.shape.len) |i| if (mask_buf[i]) {
                 denom *= a.shape[i];
@@ -1498,11 +1557,11 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         s.putAt(bnd.outs, 0, out);
         return;
     }
-    if (std.mem.eql(u8, op, "Conv")) {
+    if (bnd.op == .conv) {
         try convOp(s, node, bnd);
         return;
     }
-    if (std.mem.eql(u8, op, "GatherElements")) {
+    if (bnd.op == .gather_elements) {
         const a = try s.inAt(bnd.ins, 0);
         const idx = try s.inAt(bnd.ins, 1);
         const axis_i = attrInt(node, "axis", 0);
@@ -1557,7 +1616,7 @@ fn runNode(s: *Session, node: onnx.Node, bnd: Session.BoundNode) LoadError!void 
         s.putAt(bnd.outs, 0, out);
         return;
     }
-    if (std.mem.eql(u8, op, "Clip")) {
+    if (bnd.op == .clip) {
         const a = try s.inAt(bnd.ins, 0);
         var lo: f32 = -std.math.inf(f32);
         var hi: f32 = std.math.inf(f32);
