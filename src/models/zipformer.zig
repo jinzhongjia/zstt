@@ -111,6 +111,50 @@ fn swooshL(x: f32) f32 {
     return logaddexp(0.0, x - 4.0) - 0.08 * x - 0.035;
 }
 
+/// Vector exp via range reduction (same polynomial as kernels.expVec8,
+/// used there for softmax/silu). @exp/@log on @Vector(8,f32) scalarize to
+/// per-lane libm calls in this codegen, which made swoosh the top serial
+/// cost after the GEMM routing; max rel err ~1e-6 over [-87,87].
+fn expVec8(x: @Vector(8, f32)) @Vector(8, f32) {
+    const V = @Vector(8, f32);
+    const c87: V = @splat(87.0);
+    const xc = @min(@max(x, -c87), c87);
+    const log2e: V = @splat(1.4426950408889634);
+    const kf = @floor(xc * log2e + @as(V, @splat(0.5)));
+    const ln2: V = @splat(0.6931471805599453);
+    const r = xc - kf * ln2;
+    var p: V = @splat(1.0 / 720.0);
+    p = p * r + @as(V, @splat(1.0 / 120.0));
+    p = p * r + @as(V, @splat(1.0 / 24.0));
+    p = p * r + @as(V, @splat(1.0 / 6.0));
+    p = p * r + @as(V, @splat(0.5));
+    p = p * r + @as(V, @splat(1.0));
+    p = p * r + @as(V, @splat(1.0));
+    const Vi = @Vector(8, i32);
+    const ki: Vi = @intFromFloat(kf);
+    const bits: Vi = (ki + @as(Vi, @splat(127))) << @as(Vi, @splat(23));
+    const scale: V = @bitCast(bits);
+    return p * scale;
+}
+
+/// log(1+u) for u in [0,1] via atanh series: z=u/(2+u) in [0,1/3],
+/// log(1+u) = 2z(1 + z^2/3 + z^4/5 + ... + z^16/17). Abs err ~1e-7.
+fn log1pVec8(u: @Vector(8, f32)) @Vector(8, f32) {
+    const V = @Vector(8, f32);
+    const z = u / (@as(V, @splat(2.0)) + u);
+    const z2 = z * z;
+    var p: V = @splat(1.0 / 17.0);
+    p = p * z2 + @as(V, @splat(1.0 / 15.0));
+    p = p * z2 + @as(V, @splat(1.0 / 13.0));
+    p = p * z2 + @as(V, @splat(1.0 / 11.0));
+    p = p * z2 + @as(V, @splat(1.0 / 9.0));
+    p = p * z2 + @as(V, @splat(1.0 / 7.0));
+    p = p * z2 + @as(V, @splat(1.0 / 5.0));
+    p = p * z2 + @as(V, @splat(1.0 / 3.0));
+    p = p * z2 + @as(V, @splat(1.0));
+    return @as(V, @splat(2.0)) * z * p;
+}
+
 fn applySwooshR(x: []f32) void {
     const V = @Vector(8, f32);
     const one: V = @splat(1.0);
@@ -120,22 +164,21 @@ fn applySwooshR(x: []f32) void {
         const v: V = x[i..][0..8].*;
         const q = v - one;
         const m = @max(q, zero);
-        x[i..][0..8].* = m + @log(one + @exp(-@abs(q))) - v * @as(V, @splat(0.08)) - @as(V, @splat(0.313261687));
+        x[i..][0..8].* = m + log1pVec8(expVec8(-@abs(q))) - v * @as(V, @splat(0.08)) - @as(V, @splat(0.313261687));
     }
     while (i < x.len) : (i += 1) x[i] = swooshR(x[i]);
 }
 
 fn applySwooshL(x: []f32) void {
     const V = @Vector(8, f32);
-    const one: V = @splat(1.0);
-    const zero: V = @splat(0.0);
     const four: V = @splat(4.0);
+    const zero: V = @splat(0.0);
     var i: usize = 0;
     while (i + 8 <= x.len) : (i += 8) {
         const v: V = x[i..][0..8].*;
         const q = v - four;
         const m = @max(q, zero);
-        x[i..][0..8].* = m + @log(one + @exp(-@abs(q))) - v * @as(V, @splat(0.08)) - @as(V, @splat(0.035));
+        x[i..][0..8].* = m + log1pVec8(expVec8(-@abs(q))) - v * @as(V, @splat(0.08)) - @as(V, @splat(0.035));
     }
     while (i < x.len) : (i += 1) x[i] = swooshL(x[i]);
 }
@@ -148,14 +191,29 @@ fn biasNorm(x: []f32, bias: []const f32, log_scale: f32, dim: usize, threads: us
         dim: usize,
         fn row(ctx: *@This(), r: usize) void {
             const v = ctx.x[r * ctx.dim ..][0..ctx.dim];
-            var mean: f32 = 0;
-            for (v, ctx.bias) |a, b| {
-                const dv = a - b;
+            const V = @Vector(8, f32);
+            var vacc: V = @splat(0.0);
+            var j: usize = 0;
+            while (j + 8 <= ctx.dim) : (j += 8) {
+                const va: V = v[j..][0..8].*;
+                const vb: V = ctx.bias[j..][0..8].*;
+                const dv: V = va - vb;
+                vacc += dv * dv;
+            }
+            var mean: f32 = @reduce(.Add, vacc);
+            while (j < ctx.dim) : (j += 1) {
+                const dv = v[j] - ctx.bias[j];
                 mean += dv * dv;
             }
             mean /= @as(f32, @floatFromInt(ctx.dim));
             const scale = 1.0 / @sqrt(mean + 1e-20) * @exp(ctx.log_scale);
-            for (v) |*a| a.* *= scale;
+            const sv: V = @splat(scale);
+            j = 0;
+            while (j + 8 <= ctx.dim) : (j += 8) {
+                const vv: V = v[j..][0..8].*;
+                v[j..][0..8].* = vv * sv;
+            }
+            while (j < ctx.dim) : (j += 1) v[j] *= scale;
         }
     };
     var ctx = Ctx{ .x = x, .bias = bias, .log_scale = log_scale, .dim = dim };
@@ -163,9 +221,17 @@ fn biasNorm(x: []f32, bias: []const f32, log_scale: f32, dim: usize, threads: us
 }
 
 fn glu(x: []f32, t: usize, c: usize) void {
+    const V = @Vector(8, f32);
+    const one: V = @splat(1.0);
     for (0..t) |i| {
         const row = x[i * 2 * c ..][0 .. 2 * c];
-        for (0..c) |j| {
+        var j: usize = 0;
+        while (j + 8 <= c) : (j += 8) {
+            const a: V = row[j..][0..8].*;
+            const g: V = row[c + j ..][0..8].*;
+            row[j..][0..8].* = a / (one + expVec8(-g));
+        }
+        while (j < c) : (j += 1) {
             const a = row[j];
             const g = row[c + j];
             row[j] = a / (1.0 + @exp(-g));
@@ -385,7 +451,41 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
 // Conv2d helpers (batch 1, layouts [cin][h][w] -> [cout][ho][wo])
 // ---------------------------------------------------------------------------
 
+/// Blocked [chans][hw] -> [hw][chans] transpose (32x32 tiles keep both
+/// sides cache-resident; naive strided loops thrash on the pw convs).
+fn transposeCMToRows(out: []f32, inp: []const f32, chans: usize, hw: usize) void {
+    const B: usize = 32;
+    var pb: usize = 0;
+    while (pb < hw) : (pb += B) {
+        const pend = @min(pb + B, hw);
+        var cb: usize = 0;
+        while (cb < chans) : (cb += B) {
+            const cend = @min(cb + B, chans);
+            for (pb..pend) |p| {
+                for (cb..cend) |c| out[p * chans + c] = inp[c * hw + p];
+            }
+        }
+    }
+}
+
+/// Blocked [rows][cols] -> [cols][rows] transpose.
+fn transposeRowsToCM(out: []f32, inp: []const f32, rows: usize, cols: usize) void {
+    const B: usize = 32;
+    var pb: usize = 0;
+    while (pb < rows) : (pb += B) {
+        const pend = @min(pb + B, rows);
+        var cb: usize = 0;
+        while (cb < cols) : (cb += B) {
+            const cend = @min(cb + B, cols);
+            for (pb..pend) |p| {
+                for (cb..cend) |c| out[c * rows + p] = inp[p * cols + c];
+            }
+        }
+    }
+}
+
 fn conv2dInPlace(
+    alloc: std.mem.Allocator,
     out: []f32,
     inp: []const f32,
     w: []const f32,
@@ -402,59 +502,144 @@ fn conv2dInPlace(
     pf: usize,
     ho: usize,
     wo: usize,
-) void {
-    for (0..cout) |co| {
-        for (0..ho) |to| {
-            for (0..wo) |fo| {
-                var acc: f32 = if (b) |bb| bb[co] else 0;
-                for (0..cin) |ci| {
-                    for (0..kt) |kti| {
-                        const ti = @as(i64, @intCast(to * stride_t + kti)) - @as(i64, @intCast(pt));
-                        if (ti < 0 or ti >= @as(i64, @intCast(h))) continue;
-                        for (0..kf) |kfi| {
-                            const fi = @as(i64, @intCast(fo * sf + kfi)) - @as(i64, @intCast(pf));
-                            if (fi < 0 or fi >= @as(i64, @intCast(wd))) continue;
-                            const wv = w[((co * cin + ci) * kt + kti) * kf + kfi];
-                            acc += wv * inp[(ci * h + @as(usize, @intCast(ti))) * wd + @as(usize, @intCast(fi))];
+    threads: usize,
+) LoadError!void {
+    const pos = ho * wo;
+    const kk = cin * kt * kf;
+    const work = @as(u128, pos) * @as(u128, cout) * @as(u128, kk);
+    if (work < (1 << 23)) {
+        // Small convs: direct scalar loop (GEMM dispatch + im2col would dominate).
+        for (0..cout) |co| {
+            for (0..ho) |to| {
+                for (0..wo) |fo| {
+                    var acc: f32 = if (b) |bb| bb[co] else 0;
+                    for (0..cin) |ci| {
+                        for (0..kt) |kti| {
+                            const ti = @as(i64, @intCast(to * stride_t + kti)) - @as(i64, @intCast(pt));
+                            if (ti < 0 or ti >= @as(i64, @intCast(h))) continue;
+                            for (0..kf) |kfi| {
+                                const fi = @as(i64, @intCast(fo * sf + kfi)) - @as(i64, @intCast(pf));
+                                if (fi < 0 or fi >= @as(i64, @intCast(wd))) continue;
+                                const wv = w[((co * cin + ci) * kt + kti) * kf + kfi];
+                                acc += wv * inp[(ci * h + @as(usize, @intCast(ti))) * wd + @as(usize, @intCast(fi))];
+                            }
                         }
                     }
+                    out[(co * ho + to) * wo + fo] = acc;
                 }
-                out[(co * ho + to) * wo + fo] = acc;
             }
         }
+        return;
     }
-}
-
-fn depthwiseConv2d(out: []f32, inp: []const f32, w: []const f32, b: []const f32, ch: usize, h: usize, wd: usize, k: usize, pad: usize, ho: usize, wo: usize) void {
-    for (0..ch) |c| {
-        for (0..ho) |to| {
-            for (0..wo) |fo| {
-                var acc: f32 = b[c];
-                for (0..k) |kti| {
-                    const ti = @as(i64, @intCast(to + kti)) - @as(i64, @intCast(pad));
-                    if (ti < 0 or ti >= @as(i64, @intCast(h))) continue;
-                    for (0..k) |kfi| {
-                        const fi = @as(i64, @intCast(fo + kfi)) - @as(i64, @intCast(pad));
-                        if (fi < 0 or fi >= @as(i64, @intCast(wd))) continue;
-                        acc += w[(c * k + kti) * k + kfi] * inp[(c * h + @as(usize, @intCast(ti))) * wd + @as(usize, @intCast(fi))];
+    // Large convs: im2col + the (already optimized) GEMM. Weight layout
+    // w[((co*cin+ci)*kt+kti)*kf+kfi] is exactly [cout][kk] row-major with
+    // kk index ((ci*kt)+kti)*kf+kfi, matching the col buffer built below.
+    const col = alloc.alloc(f32, pos * kk) catch return error.OutOfMemory;
+    for (0..ho) |to| {
+        for (0..wo) |fo| {
+            const crow = col[(to * wo + fo) * kk ..][0..kk];
+            var idx: usize = 0;
+            for (0..cin) |ci| {
+                for (0..kt) |kti| {
+                    const ti = @as(i64, @intCast(to * stride_t + kti)) - @as(i64, @intCast(pt));
+                    const t_ok = ti >= 0 and ti < @as(i64, @intCast(h));
+                    for (0..kf) |kfi| {
+                        const fi = @as(i64, @intCast(fo * sf + kfi)) - @as(i64, @intCast(pf));
+                        if (t_ok and fi >= 0 and fi < @as(i64, @intCast(wd))) {
+                            crow[idx] = inp[(ci * h + @as(usize, @intCast(ti))) * wd + @as(usize, @intCast(fi))];
+                        } else {
+                            crow[idx] = 0;
+                        }
+                        idx += 1;
                     }
                 }
-                out[(c * ho + to) * wo + fo] = acc;
             }
         }
     }
+    const orows = alloc.alloc(f32, pos * cout) catch return error.OutOfMemory;
+    const wv = dt.TensorView{ .bytes = std.mem.sliceAsBytes(w[0 .. cout * kk]), .dtype = .f32, .shape = .{ cout, kk, 0, 0 }, .ndim = 2 };
+    dispatch.matMulPar(col, kk, cout, wv, b, orows, threads);
+    transposeRowsToCM(out, orows, pos, cout);
 }
 
-fn pointwiseConv2d(out: []f32, inp: []const f32, w: []const f32, b: []const f32, cin: usize, cout: usize, h: usize, wd: usize) void {
-    for (0..cout) |co| {
-        for (0..h) |ti| {
-            for (0..wd) |fi| {
-                var acc: f32 = b[co];
-                for (0..cin) |ci| acc += w[co * cin + ci] * inp[(ci * h + ti) * wd + fi];
-                out[(co * h + ti) * wd + fi] = acc;
+fn depthwiseConv2d(out: []f32, inp: []const f32, w: []const f32, b: []const f32, ch: usize, h: usize, wd: usize, k: usize, pad: usize, ho: usize, wo: usize, threads: usize) void {
+    const Ctx = struct {
+        out: []f32,
+        inp: []const f32,
+        w: []const f32,
+        b: []const f32,
+        h: usize,
+        wd: usize,
+        k: usize,
+        pad: usize,
+        ho: usize,
+        wo: usize,
+        fn row(ctx: *@This(), c: usize) void {
+            const out_c = ctx.out[c * ctx.ho * ctx.wo ..][0 .. ctx.ho * ctx.wo];
+            const inp_c = ctx.inp[c * ctx.h * ctx.wd ..][0 .. ctx.h * ctx.wd];
+            const wc = ctx.w[c * ctx.k * ctx.k ..][0 .. ctx.k * ctx.k];
+            for (out_c) |*o| o.* = ctx.b[c];
+            // Interior columns [f_lo, f_hi): every freq tap in-bounds, so
+            // accumulate tap-by-tap over contiguous columns (vectorizes,
+            // and each output still adds taps in the original order).
+            const f_lo = ctx.pad;
+            const f_hi: usize = if (ctx.wd + ctx.pad + 1 >= ctx.k) @min(ctx.wo, ctx.wd + ctx.pad + 1 - ctx.k) else 0;
+            const has_interior = f_hi > f_lo;
+            for (0..ctx.ho) |to| {
+                const dst = out_c[to * ctx.wo ..][0..ctx.wo];
+                const t_full = to >= ctx.pad and to + ctx.k <= ctx.h + ctx.pad;
+                if (t_full and has_interior) {
+                    for (0..ctx.k) |kti| {
+                        const src_row = inp_c[(to + kti - ctx.pad) * ctx.wd ..][0..ctx.wd];
+                        for (0..ctx.k) |kfi| {
+                            const wv = wc[kti * ctx.k + kfi];
+                            for (f_lo..f_hi) |fo| dst[fo] += wv * src_row[fo + kfi - ctx.pad];
+                        }
+                    }
+                    // Edge columns on full rows: all time taps valid.
+                    for ([_][2]usize{ .{ 0, f_lo }, .{ f_hi, ctx.wo } }) |r| {
+                        for (r[0]..r[1]) |fo| {
+                            var acc: f32 = dst[fo];
+                            for (0..ctx.k) |kti| {
+                                const src_row = inp_c[(to + kti - ctx.pad) * ctx.wd ..][0..ctx.wd];
+                                for (0..ctx.k) |kfi| {
+                                    const fi = @as(i64, @intCast(fo + kfi)) - @as(i64, @intCast(ctx.pad));
+                                    if (fi < 0 or fi >= @as(i64, @intCast(ctx.wd))) continue;
+                                    acc += wc[kti * ctx.k + kfi] * src_row[@as(usize, @intCast(fi))];
+                                }
+                            }
+                            dst[fo] = acc;
+                        }
+                    }
+                } else {
+                    for (0..ctx.wo) |fo| {
+                        var acc: f32 = dst[fo];
+                        for (0..ctx.k) |kti| {
+                            const ti = @as(i64, @intCast(to + kti)) - @as(i64, @intCast(ctx.pad));
+                            if (ti < 0 or ti >= @as(i64, @intCast(ctx.h))) continue;
+                            for (0..ctx.k) |kfi| {
+                                const fi = @as(i64, @intCast(fo + kfi)) - @as(i64, @intCast(ctx.pad));
+                                if (fi < 0 or fi >= @as(i64, @intCast(ctx.wd))) continue;
+                                acc += wc[kti * ctx.k + kfi] * inp_c[@as(usize, @intCast(ti)) * ctx.wd + @as(usize, @intCast(fi))];
+                            }
+                        }
+                        dst[fo] = acc;
+                    }
+                }
             }
         }
-    }
+    };
+    var ctx = Ctx{ .out = out, .inp = inp, .w = w, .b = b, .h = h, .wd = wd, .k = k, .pad = pad, .ho = ho, .wo = wo };
+    pool.parRows(Ctx, &ctx, ch, threads, Ctx.row);
+}
+
+/// 1x1 conv (pointwise) on rows-major activations [nrows][cin] via GEMM.
+/// w is [cout][cin] f32 row-major (the on-disk layout); b is its bias.
+fn pointwiseRowsGEMM(alloc: std.mem.Allocator, inp_rows: []const f32, cin: usize, w: []const f32, b: []const f32, cout: usize, nrows: usize, threads: usize) LoadError![]f32 {
+    const out = alloc.alloc(f32, nrows * cout) catch return error.OutOfMemory;
+    const wv = dt.TensorView{ .bytes = std.mem.sliceAsBytes(w[0 .. cout * cin]), .dtype = .f32, .shape = .{ cout, cin, 0, 0 }, .ndim = 2 };
+    dispatch.matMulPar(inp_rows, cin, cout, wv, b, out, threads);
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -475,41 +660,45 @@ fn subsample(self: *const ZipformerModel, alloc: std.mem.Allocator, feats: []con
     {
         const inp = alloc.alloc(f32, t_in * fdim) catch return error.OutOfMemory;
         @memcpy(inp, feats[0 .. t_in * fdim]);
-        conv2dInPlace(c0, inp, self.conv0_w, self.conv0_b, 1, 8, t_in, fdim, 3, 3, 1, 1, 0, 1, t0, f0);
+        try conv2dInPlace(alloc, c0, inp, self.conv0_w, self.conv0_b, 1, 8, t_in, fdim, 3, 3, 1, 1, 0, 1, t0, f0, threads);
     }
     applySwooshR(c0);
     // conv1: k=3, stride 2 both
     const t1 = (t0 - 3) / 2 + 1;
     const f1 = (f0 - 3) / 2 + 1;
     const c1 = alloc.alloc(f32, 32 * t1 * f1) catch return error.OutOfMemory;
-    conv2dInPlace(c1, c0, self.conv1_w, self.conv1_b, 8, 32, t0, f0, 3, 3, 2, 2, 0, 0, t1, f1);
+    try conv2dInPlace(alloc, c1, c0, self.conv1_w, self.conv1_b, 8, 32, t0, f0, 3, 3, 2, 2, 0, 0, t1, f1, threads);
     applySwooshR(c1);
     // conv2: k=3, stride (1,2)
     const t2 = t1 - 2;
     const f2 = (f1 - 3) / 2 + 1;
     const c2 = alloc.alloc(f32, 128 * t2 * f2) catch return error.OutOfMemory;
-    conv2dInPlace(c2, c1, self.conv2_w, self.conv2_b, 32, 128, t1, f1, 3, 3, 1, 2, 0, 0, t2, f2);
+    try conv2dInPlace(alloc, c2, c1, self.conv2_w, self.conv2_b, 32, 128, t1, f1, 3, 3, 1, 2, 0, 0, t2, f2, threads);
     applySwooshR(c2);
-    // ConvNeXt: depthwise k=7 pad 3, residual, pw1, swooshL, pw2
-    const cn = alloc.alloc(f32, 128 * t2 * f2) catch return error.OutOfMemory;
-    {
-        const dw = alloc.alloc(f32, 128 * t2 * f2) catch return error.OutOfMemory;
-        depthwiseConv2d(dw, c2, self.cn_dw_w, self.cn_dw_b, 128, t2, f2, 7, 3, t2, f2);
-        const hidden = 384;
-        const p1 = alloc.alloc(f32, hidden * t2 * f2) catch return error.OutOfMemory;
-        pointwiseConv2d(p1, dw, self.cn_pw1_w, self.cn_pw1_b, 128, hidden, t2, f2);
-        applySwooshL(p1);
-        const p2 = alloc.alloc(f32, 128 * t2 * f2) catch return error.OutOfMemory;
-        pointwiseConv2d(p2, p1, self.cn_pw2_w, self.cn_pw2_b, hidden, 128, t2, f2);
-        for (cn, c2, p2) |*o, a, b| o.* = a + b;
-    }
-    // transpose to (T, C, F) then flatten C*F
+    // ConvNeXt: depthwise k=7 pad 3, pw1, swooshL, pw2, residual add.
+    // The 1x1 convs are GEMMs: run them rows-major ([pos][chan]) through
+    // matMulPar instead of the old scalar channel-major loops, and fuse
+    // the residual add into the final (T,C,F) transpose that feeds the
+    // embed GEMM (rows[t][c*f2+f] = c2[c][t*f2+f] + p2row[t*f2+f][c]).
     const t_out = t2;
     const flatten = 128 * f2;
     const rows = alloc.alloc(f32, t_out * flatten) catch return error.OutOfMemory;
-    for (0..t_out) |t| {
-        for (0..128) |c| {
-            for (0..f2) |f| rows[t * flatten + c * f2 + f] = cn[(c * t_out + t) * f2 + f];
+    {
+        const pos2 = t2 * f2;
+        const dw = alloc.alloc(f32, 128 * pos2) catch return error.OutOfMemory;
+        depthwiseConv2d(dw, c2, self.cn_dw_w, self.cn_dw_b, 128, t2, f2, 7, 3, t2, f2, threads);
+        const hidden = 384;
+        const dw_rows = alloc.alloc(f32, 128 * pos2) catch return error.OutOfMemory;
+        transposeCMToRows(dw_rows, dw, 128, pos2);
+        const p1 = try pointwiseRowsGEMM(alloc, dw_rows, 128, self.cn_pw1_w, self.cn_pw1_b, hidden, pos2, threads);
+        applySwooshL(p1);
+        const p2 = try pointwiseRowsGEMM(alloc, p1, hidden, self.cn_pw2_w, self.cn_pw2_b, 128, pos2, threads);
+        for (0..t2) |t| {
+            for (0..128) |c| {
+                const dst = rows[(t * flatten + c * f2)..][0..f2];
+                const src = c2[(c * t2 + t) * f2 ..][0..f2];
+                for (0..f2) |f| dst[f] = src[f] + p2[(t * f2 + f) * 128 + c];
+            }
         }
     }
     const d: usize = cfg.encoder_dim[0];
@@ -626,11 +815,13 @@ fn attentionWeights(
                 const pv = pos_t[(h * phd + pd) * pos_len + base ..][0..t];
                 for (row, pv) |*rv, pvv| rv.* += scale * pvv;
             }
+            // Mask outside the [cq-left_chunks, cq] chunk window (same set
+            // as the per-key ck test, without a division per key).
             const cq = ti / chunk;
-            for (0..t) |j| {
-                const ck = j / chunk;
-                if (ck > cq or ck + left_chunks < cq) row[j] = -1000;
-            }
+            const lo: usize = if (cq > left_chunks) (cq - left_chunks) * chunk else 0;
+            const hi: usize = @min(t, (cq + 1) * chunk);
+            for (row[0..lo]) |*v| v.* = -1000;
+            for (row[hi..t]) |*v| v.* = -1000;
             dispatch.softmaxInPlace(row);
         }
     }
@@ -684,11 +875,31 @@ fn nonlinAttention(
     linear(x, t, layer.nonlin.in_proj, y, dims.threads);
     const z = alloc.alloc(f32, t * hidden) catch return error.OutOfMemory;
     const g = alloc.alloc(f32, t * hidden) catch return error.OutOfMemory;
-    for (0..t) |i| {
-        for (0..hidden) |j| {
-            const s = std.math.tanh(y[i * 3 * hidden + j]);
-            z[i * hidden + j] = y[i * 3 * hidden + hidden + j] * s;
-            g[i * hidden + j] = y[i * 3 * hidden + 2 * hidden + j];
+    {
+        const V = @Vector(8, f32);
+        const one: V = @splat(1.0);
+        const zero: V = @splat(0.0);
+        const two: V = @splat(2.0);
+        for (0..t) |i| {
+            const yrow = y[i * 3 * hidden ..][0 .. 3 * hidden];
+            const zrow = z[i * hidden ..][0..hidden];
+            const grow = g[i * hidden ..][0..hidden];
+            var j: usize = 0;
+            while (j + 8 <= hidden) : (j += 8) {
+                const v: V = yrow[j..][0..8].*;
+                // tanh(v) = sign(v) * (1-e)/(1+e), e = exp(-2|v|) in (0,1]
+                const e = expVec8(-two * @abs(v));
+                const th0 = (one - e) / (one + e);
+                const th = @select(f32, v < zero, -th0, th0);
+                const mid: V = yrow[hidden + j ..][0..8].*;
+                zrow[j..][0..8].* = mid * th;
+                grow[j..][0..8].* = yrow[2 * hidden + j ..][0..8].*;
+            }
+            while (j < hidden) : (j += 1) {
+                const s = std.math.tanh(yrow[j]);
+                zrow[j] = yrow[hidden + j] * s;
+                grow[j] = yrow[2 * hidden + j];
+            }
         }
     }
     const zh = alloc.alloc(f32, hd * t) catch return error.OutOfMemory;
@@ -707,30 +918,89 @@ fn nonlinAttention(
     linear(res, t, layer.nonlin.out_proj, out, dims.threads);
 }
 
-fn depthwiseTimeMajor(out: []f32, inp: []const f32, w: []const f32, b: []const f32, c: usize, in_stride: usize, out_len: usize, kernel: usize, pad: usize, threads: usize) void {
-    // channel-major in/out; in_stride is the row length of `inp`
+/// Fused causal + chunkwise depthwise convs of a ConvModule, one parallel
+/// dispatch per module (previously: 1 dispatch for causal plus one per
+/// time-chunk — with chunk=8 that was ~25 thread spawn/join cycles per
+/// module, which dominated the conv modules' wall time). Each channel is
+/// independent, so one row per channel computes both outputs; accumulation
+/// order over kernel taps is identical to the unfused version.
+/// `xc` is channel-major [c][len] with `left_pad` zeros before position 0.
+fn convDepthwiseFused(
+    causal_out: []f32,
+    chunk_out: []f32,
+    xc: []const f32,
+    causal_w: []const f32,
+    causal_b: []const f32,
+    chunk_w: []const f32,
+    chunk_b: []const f32,
+    chunk_scale: []const f32,
+    c: usize,
+    t: usize,
+    len: usize,
+    left_pad: usize,
+    chunk: usize,
+    kernel: usize,
+    causal_k: usize,
+    threads: usize,
+) void {
     const Ctx = struct {
-        inp: []const f32,
-        out: []f32,
-        w: []const f32,
-        b: []const f32,
-        in_stride: usize,
-        out_len: usize,
+        causal_out: []f32,
+        chunk_out: []f32,
+        xc: []const f32,
+        causal_w: []const f32,
+        causal_b: []const f32,
+        chunk_w: []const f32,
+        chunk_b: []const f32,
+        chunk_scale: []const f32,
+        c: usize,
+        t: usize,
+        len: usize,
+        left_pad: usize,
+        chunk: usize,
         kernel: usize,
-        pad: usize,
+        causal_k: usize,
         fn row(ctx: *@This(), ch: usize) void {
-            for (0..ctx.out_len) |i| {
-                var acc: f32 = ctx.b[ch];
-                for (0..ctx.kernel) |ki| {
-                    const src = @as(i64, @intCast(i + ki)) - @as(i64, @intCast(ctx.pad));
-                    if (src < 0 or src >= @as(i64, @intCast(ctx.in_stride))) continue;
-                    acc += ctx.w[ch * ctx.kernel + ki] * ctx.inp[ch * ctx.in_stride + @as(usize, @intCast(src))];
+            const xrow = ctx.xc[ch * ctx.len ..][0..ctx.len];
+            const crow = ctx.causal_out[ch * ctx.t ..][0..ctx.t];
+            const krow = ctx.chunk_out[ch * ctx.t ..][0..ctx.t];
+            // Causal: src = i+ki, always < len (= left_pad+t+right_pad)
+            // for i < t, ki < causal_k = left_pad+1, so no bounds checks.
+            const cw = ctx.causal_w[ch * ctx.causal_k ..][0..ctx.causal_k];
+            const cb = ctx.causal_b[ch];
+            for (0..ctx.t) |i| {
+                var acc: f32 = cb;
+                for (0..ctx.causal_k) |ki| acc += cw[ki] * xrow[i + ki];
+                crow[i] = acc;
+            }
+            // Chunkwise: window clamped to the position's own chunk.
+            const kw = ctx.chunk_w[ch * ctx.kernel ..][0..ctx.kernel];
+            const kb = ctx.chunk_b[ch];
+            const cs_base0 = ch * ctx.kernel;
+            const cs_base1 = (ctx.c + ch) * ctx.kernel;
+            var base: usize = 0;
+            while (base < ctx.t) : (base += ctx.chunk) {
+                const i_end = @min(ctx.chunk, ctx.t - base);
+                const xbase = ctx.left_pad + base;
+                for (0..i_end) |i| {
+                    var acc: f32 = kb;
+                    const ki_lo: usize = if (ctx.left_pad > i) ctx.left_pad - i else 0;
+                    const v: i64 = @as(i64, @intCast(ctx.left_pad)) + @as(i64, @intCast(ctx.chunk)) - @as(i64, @intCast(i));
+                    const ki_hi: usize = @min(ctx.kernel, @as(usize, @intCast(@max(v, 0))));
+                    for (ki_lo..ki_hi) |ki| acc += kw[ki] * xrow[xbase + (i + ki - ctx.left_pad)];
+                    var sc: f32 = 1.0;
+                    if (ctx.chunk < ctx.kernel) {
+                        sc += ctx.chunk_scale[cs_base0 + i];
+                        sc += ctx.chunk_scale[cs_base1 + (ctx.kernel - ctx.chunk + i)];
+                    } else {
+                        if (i < ctx.kernel) sc += ctx.chunk_scale[cs_base0 + i];
+                        if (i >= ctx.chunk - ctx.kernel) sc += ctx.chunk_scale[cs_base1 + (i - (ctx.chunk - ctx.kernel))];
+                    }
+                    krow[base + i] = acc * sc;
                 }
-                ctx.out[ch * ctx.out_len + i] = acc;
             }
         }
     };
-    var ctx = Ctx{ .inp = inp, .out = out, .w = w, .b = b, .in_stride = in_stride, .out_len = out_len, .kernel = kernel, .pad = pad };
+    var ctx = Ctx{ .causal_out = causal_out, .chunk_out = chunk_out, .xc = xc, .causal_w = causal_w, .causal_b = causal_b, .chunk_w = chunk_w, .chunk_b = chunk_b, .chunk_scale = chunk_scale, .c = c, .t = t, .len = len, .left_pad = left_pad, .chunk = chunk, .kernel = kernel, .causal_k = causal_k };
     pool.parRows(Ctx, &ctx, c, threads, Ctx.row);
 }
 
@@ -759,45 +1029,44 @@ fn convModule(
     const len = left_pad + t + right_pad;
     const xc = alloc.alloc(f32, c * len) catch return error.OutOfMemory;
     @memset(xc, 0);
-    for (0..t) |i| {
-        for (0..c) |ch| xc[ch * len + left_pad + i] = proj[i * c + ch];
-    }
-    const causal = alloc.alloc(f32, c * t) catch return error.OutOfMemory;
-    depthwiseTimeMajor(causal, xc, module.causal_w, module.causal_b, c, len, t, causal_k, 0, threads);
-    if (dims.debug) dumpStats("conv_causal", causal);
-    const chunk_out = alloc.alloc(f32, c * t) catch return error.OutOfMemory;
+    // Blocked [t][c] -> [c][len] scatter (32x32 tiles; both sides contiguous
+    // within a tile instead of one cache line per element).
     {
-        const tmp_in = alloc.alloc(f32, c * chunk) catch return error.OutOfMemory;
-        const tmp_out = alloc.alloc(f32, c * chunk) catch return error.OutOfMemory;
-        const n_chunks = (t + right_pad) / chunk;
-        for (0..n_chunks) |ci| {
-            for (0..c) |ch| {
-                @memcpy(tmp_in[ch * chunk ..][0..chunk], xc[ch * len + left_pad + ci * chunk ..][0..chunk]);
-            }
-            depthwiseTimeMajor(tmp_out, tmp_in, module.chunk_w, module.chunk_b, c, chunk, chunk, kernel, left_pad, threads);
-            // chunk scale
-            for (0..c) |ch| {
-                for (0..chunk) |i| {
-                    const pos = ci * chunk + i;
-                    if (pos >= t) continue;
-                    var sc: f32 = 1.0;
-                    if (chunk < kernel) {
-                        sc += module.chunk_scale[0 * c * kernel + ch * kernel + i];
-                        sc += module.chunk_scale[1 * c * kernel + ch * kernel + (kernel - chunk + i)];
-                    } else {
-                        if (i < kernel) sc += module.chunk_scale[0 * c * kernel + ch * kernel + i];
-                        if (i >= chunk - kernel) sc += module.chunk_scale[1 * c * kernel + ch * kernel + (i - (chunk - kernel))];
-                    }
-                    chunk_out[ch * t + pos] = tmp_out[ch * chunk + i] * sc;
+        const B: usize = 32;
+        var ib: usize = 0;
+        while (ib < t) : (ib += B) {
+            const iend = @min(ib + B, t);
+            var cb: usize = 0;
+            while (cb < c) : (cb += B) {
+                const cend = @min(cb + B, c);
+                for (ib..iend) |i| {
+                    for (cb..cend) |ch| xc[ch * len + left_pad + i] = proj[i * c + ch];
                 }
             }
         }
     }
-    if (dims.debug) dumpStats("conv_chunk", chunk_out);
-    // combine + back to time-major
+    const causal = alloc.alloc(f32, c * t) catch return error.OutOfMemory;
+    const chunk_out = alloc.alloc(f32, c * t) catch return error.OutOfMemory;
+    convDepthwiseFused(causal, chunk_out, xc, module.causal_w, module.causal_b, module.chunk_w, module.chunk_b, module.chunk_scale, c, t, len, left_pad, chunk, kernel, causal_k, threads);
+    if (dims.debug) {
+        dumpStats("conv_causal", causal);
+        dumpStats("conv_chunk", chunk_out);
+    }
+    // combine + back to time-major (blocked like the scatter above)
     const comb = alloc.alloc(f32, t * c) catch return error.OutOfMemory;
-    for (0..t) |i| {
-        for (0..c) |ch| comb[i * c + ch] = chunk_out[ch * t + i] + causal[ch * t + i];
+    {
+        const B: usize = 32;
+        var ib: usize = 0;
+        while (ib < t) : (ib += B) {
+            const iend = @min(ib + B, t);
+            var cb: usize = 0;
+            while (cb < c) : (cb += B) {
+                const cend = @min(cb + B, c);
+                for (ib..iend) |i| {
+                    for (cb..cend) |ch| comb[i * c + ch] = chunk_out[ch * t + i] + causal[ch * t + i];
+                }
+            }
+        }
     }
     if (dims.debug) dumpStats("conv_sum", comb);
     applySwooshR(comb);
