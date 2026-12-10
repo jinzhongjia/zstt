@@ -50,6 +50,52 @@ fn dupeShape(alloc: std.mem.Allocator, shape: []const usize) LoadError![]usize {
     return alloc.dupe(usize, shape) catch return error.OutOfMemory;
 }
 
+/// Load-time packed copy of a constant weight matrix: column panels of
+/// `panel_cols` along N, K-major inside a panel (`[batch][panel][k][32]`,
+/// zero-padded past N). Built once in `start` (or lazily on first use) and
+/// reused by every run/chunk; never rebuilt per call.
+pub const panel_cols: usize = 32;
+
+pub const PackedWeight = struct {
+    data: []f32,
+    k: usize,
+    n: usize,
+    batch: usize,
+    panels: usize,
+    transposed: bool,
+
+    pub fn batchSlice(self: PackedWeight, b: usize) []const f32 {
+        const per = self.panels * self.k * panel_cols;
+        return self.data[b * per ..][0..per];
+    }
+    pub fn bytes(self: PackedWeight) usize {
+        return self.data.len * @sizeOf(f32);
+    }
+};
+
+const PackKey = struct {
+    name: []const u8,
+    k: usize,
+    n: usize,
+    batch: usize,
+    transposed: bool,
+};
+
+const PackKeyCtx = struct {
+    pub fn hash(_: PackKeyCtx, key: PackKey) u64 {
+        var h = std.hash.Wyhash.hash(0, key.name);
+        h ^= @as(u64, @truncate(key.k *% 0x9e3779b1));
+        h ^= @as(u64, @truncate(key.n *% 0x85ebca6b));
+        h ^= @as(u64, @truncate(key.batch *% 0xc2b2ae35));
+        if (key.transposed) h ^= 0x27d4eb2f;
+        return h;
+    }
+    pub fn eql(_: PackKeyCtx, a: PackKey, b: PackKey) bool {
+        return a.k == b.k and a.n == b.n and a.batch == b.batch and
+            a.transposed == b.transposed and std.mem.eql(u8, a.name, b.name);
+    }
+};
+
 pub const Session = struct {
     alloc: std.mem.Allocator,
     graph: onnx.Graph,
@@ -57,6 +103,8 @@ pub const Session = struct {
     refs: std.StringHashMap(usize),
     keep: std.StringHashMap(void),
     trans_cache: std.StringHashMap([]f32),
+    packed_map: std.HashMap(PackKey, PackedWeight, PackKeyCtx, 80),
+    packed_bytes: usize = 0,
     initialized: bool = false,
 
     pub fn init(alloc: std.mem.Allocator, graph: onnx.Graph) LoadError!Session {
@@ -67,6 +115,7 @@ pub const Session = struct {
             .refs = std.StringHashMap(usize).init(alloc),
             .keep = std.StringHashMap(void).init(alloc),
             .trans_cache = std.StringHashMap([]f32).init(alloc),
+            .packed_map = std.HashMap(PackKey, PackedWeight, PackKeyCtx, 80).init(alloc),
         };
     }
 
@@ -77,6 +126,30 @@ pub const Session = struct {
         self.refs.deinit();
         self.keep.deinit();
         self.trans_cache.deinit();
+        var pit = self.packed_map.valueIterator();
+        while (pit.next()) |pw| self.alloc.free(pw.data);
+        self.packed_map.deinit();
+    }
+
+    /// Extra RAM held by packed weight copies (the unpacked initializer
+    /// tensors are kept as well, for nodes that read them unpacked).
+    pub fn packedRamBytes(self: *const Session) usize {
+        return self.packed_bytes;
+    }
+
+    fn findPacked(self: *Session, key: PackKey) ?PackedWeight {
+        return self.packed_map.get(key);
+    }
+
+    fn getOrPackPacked(self: *Session, key: PackKey, src: []const f32) LoadError!PackedWeight {
+        if (self.packed_map.get(key)) |pw| return pw;
+        const pw = if (key.transposed)
+            try packTransposedWeight(self.alloc, src, key.k, key.n, key.batch)
+        else
+            try packNativeWeight(self.alloc, src, key.k, key.n, key.batch);
+        self.packed_map.put(key, pw) catch return error.OutOfMemory;
+        self.packed_bytes += pw.bytes();
+        return pw;
     }
 
     fn bumpRef(self: *Session, name: []const u8) LoadError!void {
@@ -103,7 +176,50 @@ pub const Session = struct {
             }
         }
         for (self.graph.outputs) |out| try self.bumpRef(out.name);
+        try self.packConstantWeights();
         self.initialized = true;
+    }
+
+    /// Pack every initializer weight used by a MatMul/Gemm/1x1-Conv node
+    /// into panel layout, once. Tiny weights stay unpacked (the unpacked
+    /// kernels are already efficient there and padding would dominate).
+    fn packConstantWeights(self: *Session) LoadError!void {
+        const min_elems: usize = 4096;
+        for (self.graph.nodes) |node| {
+            const op = node.op;
+            if (std.mem.eql(u8, op, "MatMul")) {
+                if (node.inputs.len < 2 or node.inputs[1].len == 0) continue;
+                const t = self.env.get(node.inputs[1]) orelse continue;
+                if (t.kind != .f32 or t.shape.len < 2) continue;
+                const k = t.shape[t.shape.len - 2];
+                const n = t.shape[t.shape.len - 1];
+                const batch = prod(t.shape[0 .. t.shape.len - 2]);
+                if (batch * k * n < min_elems) continue;
+                const key = PackKey{ .name = node.inputs[1], .k = k, .n = n, .batch = batch, .transposed = false };
+                _ = try self.getOrPackPacked(key, t.kind.f32);
+            } else if (std.mem.eql(u8, op, "Gemm")) {
+                if (node.inputs.len < 2 or node.inputs[1].len == 0) continue;
+                const t = self.env.get(node.inputs[1]) orelse continue;
+                if (t.kind != .f32 or t.shape.len != 2) continue;
+                const tb = attrInt(node, "transB", 0) != 0;
+                const k = if (tb) t.shape[1] else t.shape[0];
+                const n = if (tb) t.shape[0] else t.shape[1];
+                if (k * n < min_elems) continue;
+                const key = PackKey{ .name = node.inputs[1], .k = k, .n = n, .batch = 1, .transposed = tb };
+                _ = try self.getOrPackPacked(key, t.kind.f32);
+            } else if (std.mem.eql(u8, op, "Conv")) {
+                if (node.inputs.len < 2 or node.inputs[1].len == 0) continue;
+                if (!convIsTrivial1x1(node)) continue;
+                const t = self.env.get(node.inputs[1]) orelse continue;
+                if (t.kind != .f32 or t.shape.len < 2) continue;
+                const co = t.shape[0];
+                const ci = t.shape[1];
+                if (co * ci < min_elems) continue;
+                // Packed operand is W^T ([ci, co] effective), panels over co.
+                const key = PackKey{ .name = node.inputs[1], .k = ci, .n = co, .batch = 1, .transposed = true };
+                _ = try self.getOrPackPacked(key, t.kind.f32);
+            }
+        }
     }
 
     /// Drop everything from the previous run except initializers, so the same
@@ -855,15 +971,59 @@ fn runNode(s: *Session, node: onnx.Node) LoadError!void {
         const av = a.kind.f32;
         const bv = b.kind.f32;
         const o = out.kind.f32;
-        for (0..m) |i| {
-            for (0..n) |j| {
-                var acc: f32 = 0;
-                for (0..k) |kk| {
-                    const va = if (ta) av[kk * m + i] else av[i * k + kk];
-                    const vb = if (tb) bv[j * k + kk] else bv[kk * n + j];
-                    acc += va * vb;
+        const fast: bool = blk: {
+            if (a.shape.len != 2 or b.shape.len != 2) break :blk false;
+            // Packed path (initializer B): the packed copy already encodes
+            // the transB effective matrix, so it serves both tb values.
+            const packed_b: ?PackedWeight = blk2: {
+                if (node.inputs[1].len == 0 or !s.keep.contains(node.inputs[1])) break :blk2 null;
+                const key = PackKey{ .name = node.inputs[1], .k = k, .n = n, .batch = 1, .transposed = tb };
+                if (s.findPacked(key)) |pw| break :blk2 pw;
+                if (k * n >= 4096) break :blk2 try s.getOrPackPacked(key, bv);
+                break :blk2 null;
+            };
+            if (packed_b) |pw| {
+                const pdata = pw.batchSlice(0);
+                if (m == 1) {
+                    packedGemv(av, pdata, o, k, n, alpha);
+                } else if (!ta) {
+                    packedGemm(av, pdata, o, m, k, n, alpha);
+                } else break :blk false;
+                break :blk true;
+            }
+            // Unpacked fast paths.
+            if (ta) break :blk false;
+            if (!tb) {
+                if (m == 1) {
+                    gemvNT(av, bv, o, k, n);
+                    if (alpha != 1.0) {
+                        for (o) |*v| v.* = v.* * alpha;
+                    }
+                } else {
+                    gemmNT(av, bv, o, m, k, n);
+                    if (alpha != 1.0) {
+                        for (o) |*v| v.* = v.* * alpha;
+                    }
                 }
-                o[i * n + j] = alpha * acc;
+                break :blk true;
+            }
+            if (m == 1) {
+                for (0..n) |j| o[j] = alpha * dispatch.dotF32(av, bv[j * k ..][0..k]);
+                break :blk true;
+            }
+            break :blk false;
+        };
+        if (!fast) {
+            for (0..m) |i| {
+                for (0..n) |j| {
+                    var acc: f32 = 0;
+                    for (0..k) |kk| {
+                        const va = if (ta) av[kk * m + i] else av[i * k + kk];
+                        const vb = if (tb) bv[j * k + kk] else bv[kk * n + j];
+                        acc += va * vb;
+                    }
+                    o[i * n + j] = alpha * acc;
+                }
             }
         }
         if (node.inputs.len > 2 and node.inputs[2].len > 0) {
@@ -1328,6 +1488,435 @@ fn reshapeTensor(alloc: std.mem.Allocator, a: Tensor, target: []const usize) Loa
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// Packed weight layout + kernels
+//
+// Packed data is [batch][panel][k][panel_cols]: within a panel the whole
+// K x 32 slab is contiguous, so one panel streams through L1/L2 while all
+// row blocks reuse it, and panels are natural parallel tasks. The last
+// panel is zero-padded past N (vector loads stay in bounds).
+// ---------------------------------------------------------------------------
+
+fn packNativeWeight(alloc: std.mem.Allocator, src: []const f32, k: usize, n: usize, batch: usize) LoadError!PackedWeight {
+    const panels = (n + panel_cols - 1) / panel_cols;
+    const total = batch * panels * k * panel_cols;
+    const data = alloc.alloc(f32, total) catch return error.OutOfMemory;
+    errdefer alloc.free(data);
+    @memset(data, 0);
+    const per = panels * k * panel_cols;
+    for (0..batch) |b| {
+        for (0..panels) |p| {
+            const j0 = p * panel_cols;
+            const w = @min(panel_cols, n - j0);
+            const dst0 = b * per + p * k * panel_cols;
+            for (0..k) |kk| {
+                const srow = src[((b * k) + kk) * n + j0 ..][0..w];
+                @memcpy(data[dst0 + kk * panel_cols ..][0..w], srow);
+            }
+        }
+    }
+    return .{ .data = data, .k = k, .n = n, .batch = batch, .panels = panels, .transposed = false };
+}
+
+/// Pack the effective matrix E[k][j] = src[j][k] (src is [N,K] per batch,
+/// e.g. a transB Gemm operand or a Conv weight [co,ci,...] used as W^T).
+fn packTransposedWeight(alloc: std.mem.Allocator, src: []const f32, k: usize, n: usize, batch: usize) LoadError!PackedWeight {
+    const panels = (n + panel_cols - 1) / panel_cols;
+    const total = batch * panels * k * panel_cols;
+    const data = alloc.alloc(f32, total) catch return error.OutOfMemory;
+    errdefer alloc.free(data);
+    @memset(data, 0);
+    const per = panels * k * panel_cols;
+    for (0..batch) |b| {
+        for (0..panels) |p| {
+            const j0 = p * panel_cols;
+            const w = @min(panel_cols, n - j0);
+            const dst0 = b * per + p * k * panel_cols;
+            for (0..k) |kk| {
+                for (0..w) |jj| {
+                    data[dst0 + kk * panel_cols + jj] = src[b * n * k + (j0 + jj) * k + kk];
+                }
+            }
+        }
+    }
+    return .{ .data = data, .k = k, .n = n, .batch = batch, .panels = panels, .transposed = true };
+}
+
+/// True when a Conv node is the trivial pointwise case convOp routes to
+/// GEMM (1x1 kernel, stride 1, no padding, one group).
+fn convIsTrivial1x1(node: onnx.Node) bool {
+    if (attrInt(node, "group", 1) != 1) return false;
+    const kernel = attrInts(node, "kernel_shape") orelse return false;
+    if (kernel.len == 0) return false;
+    for (kernel) |kd| if (kd != 1) return false;
+    if (attrInts(node, "strides")) |ss| for (ss) |sd| {
+        if (sd != 1) return false;
+    };
+    if (attrInts(node, "pads")) |pp| for (pp) |pd| {
+        if (pd != 0) return false;
+    };
+    return true;
+}
+
+const par_threads_cap: usize = 4;
+
+fn parThreads() usize {
+    return @min(pool.defaultThreads(), par_threads_cap);
+}
+
+/// 4 rows x 16 cols tile against one packed panel slab.
+fn packedTile16x4(a: []const f32, panel: []const f32, out: []f32, kdim: usize, n: usize, i: usize, col_off: usize, out_col: usize, alpha: f32) void {
+    const V = @Vector(8, f32);
+    var acc: [4][2]V = undefined;
+    for (0..4) |r| {
+        acc[r][0] = @splat(0);
+        acc[r][1] = @splat(0);
+    }
+    for (0..kdim) |k| {
+        const w0: V = panel[k * panel_cols + col_off ..][0..8].*;
+        const w1: V = panel[k * panel_cols + col_off + 8 ..][0..8].*;
+        acc[0][0] = @mulAdd(V, @as(V, @splat(a[i * kdim + k])), w0, acc[0][0]);
+        acc[0][1] = @mulAdd(V, @as(V, @splat(a[i * kdim + k])), w1, acc[0][1]);
+        acc[1][0] = @mulAdd(V, @as(V, @splat(a[(i + 1) * kdim + k])), w0, acc[1][0]);
+        acc[1][1] = @mulAdd(V, @as(V, @splat(a[(i + 1) * kdim + k])), w1, acc[1][1]);
+        acc[2][0] = @mulAdd(V, @as(V, @splat(a[(i + 2) * kdim + k])), w0, acc[2][0]);
+        acc[2][1] = @mulAdd(V, @as(V, @splat(a[(i + 2) * kdim + k])), w1, acc[2][1]);
+        acc[3][0] = @mulAdd(V, @as(V, @splat(a[(i + 3) * kdim + k])), w0, acc[3][0]);
+        acc[3][1] = @mulAdd(V, @as(V, @splat(a[(i + 3) * kdim + k])), w1, acc[3][1]);
+    }
+    const av: V = @splat(alpha);
+    for (0..4) |r| {
+        out[(i + r) * n + out_col ..][0..8].* = acc[r][0] * av;
+        out[(i + r) * n + out_col + 8 ..][0..8].* = acc[r][1] * av;
+    }
+}
+
+fn packedTile16x1(a: []const f32, panel: []const f32, out: []f32, kdim: usize, n: usize, i: usize, col_off: usize, out_col: usize, alpha: f32) void {
+    const V = @Vector(8, f32);
+    var acc0: V = @splat(0);
+    var acc1: V = @splat(0);
+    for (0..kdim) |k| {
+        const av: V = @splat(a[i * kdim + k]);
+        acc0 = @mulAdd(V, av, @as(V, panel[k * panel_cols + col_off ..][0..8].*), acc0);
+        acc1 = @mulAdd(V, av, @as(V, panel[k * panel_cols + col_off + 8 ..][0..8].*), acc1);
+    }
+    const av: V = @splat(alpha);
+    out[i * n + out_col ..][0..8].* = acc0 * av;
+    out[i * n + out_col + 8 ..][0..8].* = acc1 * av;
+}
+
+fn packedTile8x4(a: []const f32, panel: []const f32, out: []f32, kdim: usize, n: usize, i: usize, col_off: usize, out_col: usize, alpha: f32) void {
+    const V = @Vector(8, f32);
+    var acc: [4]V = @splat(@as(V, @splat(0)));
+    for (0..kdim) |k| {
+        const w: V = panel[k * panel_cols + col_off ..][0..8].*;
+        acc[0] = @mulAdd(V, @as(V, @splat(a[i * kdim + k])), w, acc[0]);
+        acc[1] = @mulAdd(V, @as(V, @splat(a[(i + 1) * kdim + k])), w, acc[1]);
+        acc[2] = @mulAdd(V, @as(V, @splat(a[(i + 2) * kdim + k])), w, acc[2]);
+        acc[3] = @mulAdd(V, @as(V, @splat(a[(i + 3) * kdim + k])), w, acc[3]);
+    }
+    const av: V = @splat(alpha);
+    for (0..4) |r| out[(i + r) * n + out_col ..][0..8].* = acc[r] * av;
+}
+
+fn packedTile8x1(a: []const f32, panel: []const f32, out: []f32, kdim: usize, n: usize, i: usize, col_off: usize, out_col: usize, alpha: f32) void {
+    const V = @Vector(8, f32);
+    var acc: V = @splat(0);
+    for (0..kdim) |k| {
+        acc = @mulAdd(V, @as(V, @splat(a[i * kdim + k])), @as(V, panel[k * panel_cols + col_off ..][0..8].*), acc);
+    }
+    out[i * n + out_col ..][0..8].* = acc * @as(V, @splat(alpha));
+}
+
+/// Rows [i0,i1) of one panel (panel index p) of a packed GEMM.
+fn packedGemmPanelRows(a: []const f32, pdata: []const f32, out: []f32, kdim: usize, n: usize, alpha: f32, p: usize, row0: usize, row1: usize) void {
+    const panel = pdata[p * kdim * panel_cols ..][0..kdim * panel_cols];
+    const j0 = p * panel_cols;
+    const width = @min(panel_cols, n - j0);
+    var jj: usize = 0;
+    while (jj + 16 <= width) : (jj += 16) {
+        var i = row0;
+        while (i + 4 <= row1) : (i += 4) packedTile16x4(a, panel, out, kdim, n, i, jj, j0 + jj, alpha);
+        while (i < row1) : (i += 1) packedTile16x1(a, panel, out, kdim, n, i, jj, j0 + jj, alpha);
+    }
+    if (jj + 8 <= width) {
+        var i = row0;
+        while (i + 4 <= row1) : (i += 4) packedTile8x4(a, panel, out, kdim, n, i, jj, j0 + jj, alpha);
+        while (i < row1) : (i += 1) packedTile8x1(a, panel, out, kdim, n, i, jj, j0 + jj, alpha);
+        jj += 8;
+    }
+    while (jj < width) : (jj += 1) {
+        for (row0..row1) |i| {
+            var acc: f32 = 0;
+            for (0..kdim) |k| acc += a[i * kdim + k] * panel[k * panel_cols + jj];
+            out[i * n + j0 + jj] = alpha * acc;
+        }
+    }
+}
+
+fn packedGemmSerial(a: []const f32, pdata: []const f32, out: []f32, m: usize, kdim: usize, n: usize, alpha: f32) void {
+    const panels = (n + panel_cols - 1) / panel_cols;
+    for (0..panels) |p| {
+        var i: usize = 0;
+        while (i < m) : (i += 4) {
+            packedGemmPanelRows(a, pdata, out, kdim, n, alpha, p, i, @min(i + 4, m));
+        }
+    }
+}
+
+const PackedGemmCtx = struct {
+    a: []const f32,
+    pdata: []const f32,
+    out: []f32,
+    m: usize,
+    kdim: usize,
+    n: usize,
+    alpha: f32,
+    row_blocks: usize,
+};
+
+fn packedGemmTask(ctx: *PackedGemmCtx, task: usize) void {
+    const p = task / ctx.row_blocks;
+    const rb = task % ctx.row_blocks;
+    const row0 = rb * 4;
+    packedGemmPanelRows(ctx.a, ctx.pdata, ctx.out, ctx.kdim, ctx.n, ctx.alpha, p, row0, @min(row0 + 4, ctx.m));
+}
+
+fn packedGemm(a: []const f32, pdata: []const f32, out: []f32, m: usize, kdim: usize, n: usize, alpha: f32) void {
+    const work = @as(u128, m) * kdim * n;
+    const panels = (n + panel_cols - 1) / panel_cols;
+    const row_blocks = (m + 3) / 4;
+    const tasks = panels * row_blocks;
+    if (work < (1 << 20) or tasks < 2) {
+        packedGemmSerial(a, pdata, out, m, kdim, n, alpha);
+        return;
+    }
+    var ctx = PackedGemmCtx{ .a = a, .pdata = pdata, .out = out, .m = m, .kdim = kdim, .n = n, .alpha = alpha, .row_blocks = row_blocks };
+    pool.parRows(PackedGemmCtx, &ctx, tasks, parThreads(), packedGemmTask);
+}
+
+/// Palette of one packed panel into out[j0..] (width <= 32, padded loads).
+fn packedGemvPanel(a: []const f32, panel: []const f32, out: []f32, kdim: usize, n: usize, p: usize, alpha: f32) void {
+    const V = @Vector(8, f32);
+    var acc: [4]V = @splat(@as(V, @splat(0)));
+    for (0..kdim) |k| {
+        const av: V = @splat(a[k]);
+        const row = panel[k * panel_cols ..];
+        acc[0] = @mulAdd(V, av, @as(V, row[0..8].*), acc[0]);
+        acc[1] = @mulAdd(V, av, @as(V, row[8..16].*), acc[1]);
+        acc[2] = @mulAdd(V, av, @as(V, row[16..24].*), acc[2]);
+        acc[3] = @mulAdd(V, av, @as(V, row[24..32].*), acc[3]);
+    }
+    const av: V = @splat(alpha);
+    var tmp: [32]f32 = undefined;
+    for (0..4) |q| tmp[q * 8 ..][0..8].* = acc[q] * av;
+    const j0 = p * panel_cols;
+    const width = @min(panel_cols, n - j0);
+    @memcpy(out[j0..][0..width], tmp[0..width]);
+}
+
+/// Two adjacent panels as one 64-wide sweep (8 accumulator chains).
+fn packedGemvPanelPair(a: []const f32, panel0: []const f32, panel1: []const f32, out: []f32, kdim: usize, n: usize, p: usize, alpha: f32) void {
+    const V = @Vector(8, f32);
+    var acc: [8]V = @splat(@as(V, @splat(0)));
+    for (0..kdim) |k| {
+        const av: V = @splat(a[k]);
+        const r0 = panel0[k * panel_cols ..];
+        const r1 = panel1[k * panel_cols ..];
+        acc[0] = @mulAdd(V, av, @as(V, r0[0..8].*), acc[0]);
+        acc[1] = @mulAdd(V, av, @as(V, r0[8..16].*), acc[1]);
+        acc[2] = @mulAdd(V, av, @as(V, r0[16..24].*), acc[2]);
+        acc[3] = @mulAdd(V, av, @as(V, r0[24..32].*), acc[3]);
+        acc[4] = @mulAdd(V, av, @as(V, r1[0..8].*), acc[4]);
+        acc[5] = @mulAdd(V, av, @as(V, r1[8..16].*), acc[5]);
+        acc[6] = @mulAdd(V, av, @as(V, r1[16..24].*), acc[6]);
+        acc[7] = @mulAdd(V, av, @as(V, r1[24..32].*), acc[7]);
+    }
+    const av: V = @splat(alpha);
+    var tmp: [64]f32 = undefined;
+    for (0..8) |q| tmp[q * 8 ..][0..8].* = acc[q] * av;
+    const j0 = p * panel_cols;
+    const width = @min(64, n - j0);
+    @memcpy(out[j0..][0..width], tmp[0..width]);
+}
+
+fn packedGemvSerial(a: []const f32, pdata: []const f32, out: []f32, kdim: usize, n: usize, alpha: f32) void {
+    const panels = (n + panel_cols - 1) / panel_cols;
+    var p: usize = 0;
+    while (p + 1 < panels) : (p += 2) {
+        packedGemvPanelPair(a, pdata[p * kdim * panel_cols ..][0..kdim * panel_cols], pdata[(p + 1) * kdim * panel_cols ..][0..kdim * panel_cols], out, kdim, n, p, alpha);
+    }
+    if (p < panels) {
+        packedGemvPanel(a, pdata[p * kdim * panel_cols ..][0..kdim * panel_cols], out, kdim, n, p, alpha);
+    }
+}
+
+const PackedGemvCtx = struct {
+    a: []const f32,
+    pdata: []const f32,
+    out: []f32,
+    kdim: usize,
+    n: usize,
+    alpha: f32,
+};
+
+fn packedGemvTask(ctx: *PackedGemvCtx, p: usize) void {
+    packedGemvPanel(ctx.a, ctx.pdata[p * ctx.kdim * panel_cols ..][0..ctx.kdim * panel_cols], ctx.out, ctx.kdim, ctx.n, p, ctx.alpha);
+}
+
+fn packedGemv(a: []const f32, pdata: []const f32, out: []f32, kdim: usize, n: usize, alpha: f32) void {
+    const work = @as(u128, kdim) * n;
+    const panels = (n + panel_cols - 1) / panel_cols;
+    if (work < (1 << 17) or panels < 2) {
+        packedGemvSerial(a, pdata, out, kdim, n, alpha);
+        return;
+    }
+    var ctx = PackedGemvCtx{ .a = a, .pdata = pdata, .out = out, .kdim = kdim, .n = n, .alpha = alpha };
+    pool.parRows(PackedGemvCtx, &ctx, panels, parThreads(), packedGemvTask);
+}
+
+/// Packed 1x1 conv: computes out[co][s] tiles directly from W^T panels
+/// (panels over co). Tile: 4 spatial positions x 16 co, bias fused as the
+/// accumulator seed. Co/s remainders fall back to scalar loops here.
+fn packedConvPanelRows(x: []const f32, pdata: []const f32, out: []f32, cin: usize, co: usize, spatial: usize, bias: ?[]const f32, p: usize, s0: usize, s1: usize) void {
+    const V = @Vector(8, f32);
+    const panel = pdata[p * cin * panel_cols ..][0..cin * panel_cols];
+    const c0 = p * panel_cols;
+    const width = @min(panel_cols, co - c0);
+    // Scalar remainder population (co tail < 16 handled by caller ranges
+    // in 16/8 tiles; sub-8 widths use the scalar loop below).
+    var jj: usize = 0;
+    while (jj + 16 <= width) : (jj += 16) {
+        var s = s0;
+        while (s + 4 <= s1) : (s += 4) {
+            var acc: [4][2]V = undefined;
+            for (0..4) |r| {
+                if (bias) |bv| {
+                    acc[r][0] = bv[c0 + jj ..][0..8].*;
+                    acc[r][1] = bv[c0 + jj + 8 ..][0..8].*;
+                } else {
+                    acc[r][0] = @splat(0);
+                    acc[r][1] = @splat(0);
+                }
+            }
+            for (0..cin) |k| {
+                const w0: V = panel[k * panel_cols + jj ..][0..8].*;
+                const w1: V = panel[k * panel_cols + jj + 8 ..][0..8].*;
+                for (0..4) |r| {
+                    const xv: V = @splat(x[k * spatial + s + r]);
+                    acc[r][0] = @mulAdd(V, xv, w0, acc[r][0]);
+                    acc[r][1] = @mulAdd(V, xv, w1, acc[r][1]);
+                }
+            }
+            for (0..4) |r| {
+                for (0..2) |h| {
+                    const tmp8: [8]f32 = acc[r][h];
+                    for (0..8) |lane| {
+                        out[(c0 + jj + h * 8 + lane) * spatial + s + r] = tmp8[lane];
+                    }
+                }
+            }
+        }
+        while (s < s1) : (s += 1) {
+            var acc0: V = undefined;
+            var acc1: V = undefined;
+            if (bias) |bv| {
+                acc0 = bv[c0 + jj ..][0..8].*;
+                acc1 = bv[c0 + jj + 8 ..][0..8].*;
+            } else {
+                acc0 = @splat(0);
+                acc1 = @splat(0);
+            }
+            for (0..cin) |k| {
+                const xv: V = @splat(x[k * spatial + s]);
+                acc0 = @mulAdd(V, xv, @as(V, panel[k * panel_cols + jj ..][0..8].*), acc0);
+                acc1 = @mulAdd(V, xv, @as(V, panel[k * panel_cols + jj + 8 ..][0..8].*), acc1);
+            }
+            const t0: [8]f32 = acc0;
+            const t1: [8]f32 = acc1;
+            for (0..8) |lane| {
+                out[(c0 + jj + lane) * spatial + s] = t0[lane];
+                out[(c0 + jj + 8 + lane) * spatial + s] = t1[lane];
+            }
+        }
+    }
+    if (jj + 8 <= width) {
+        var s = s0;
+        while (s + 4 <= s1) : (s += 4) {
+            var acc: [4]V = undefined;
+            for (0..4) |r| {
+                if (bias) |bv| {
+                    acc[r] = bv[c0 + jj ..][0..8].*;
+                } else {
+                    acc[r] = @splat(0);
+                }
+            }
+            for (0..cin) |k| {
+                const w0: V = panel[k * panel_cols + jj ..][0..8].*;
+                for (0..4) |r| {
+                    acc[r] = @mulAdd(V, @as(V, @splat(x[k * spatial + s + r])), w0, acc[r]);
+                }
+            }
+            for (0..4) |r| {
+                const tmp8: [8]f32 = acc[r];
+                for (0..8) |lane| out[(c0 + jj + lane) * spatial + s + r] = tmp8[lane];
+            }
+        }
+        while (s < s1) : (s += 1) {
+            var acc0: V = if (bias) |bv| bv[c0 + jj ..][0..8].* else @splat(0);
+            for (0..cin) |k| {
+                acc0 = @mulAdd(V, @as(V, @splat(x[k * spatial + s])), @as(V, panel[k * panel_cols + jj ..][0..8].*), acc0);
+            }
+            const t0: [8]f32 = acc0;
+            for (0..8) |lane| out[(c0 + jj + lane) * spatial + s] = t0[lane];
+        }
+        jj += 8;
+    }
+    while (jj < width) : (jj += 1) {
+        for (s0..s1) |s| {
+            var acc: f32 = if (bias) |bv| bv[c0 + jj] else 0;
+            for (0..cin) |k| acc += x[k * spatial + s] * panel[k * panel_cols + jj];
+            out[(c0 + jj) * spatial + s] = acc;
+        }
+    }
+}
+
+const PackedConvCtx = struct {
+    x: []const f32,
+    pdata: []const f32,
+    out: []f32,
+    cin: usize,
+    co: usize,
+    spatial: usize,
+    bias: ?[]const f32,
+    s_blocks: usize,
+};
+
+fn packedConvTask(ctx: *PackedConvCtx, task: usize) void {
+    const p = task / ctx.s_blocks;
+    const sb = task % ctx.s_blocks;
+    const s0 = sb * 4;
+    packedConvPanelRows(ctx.x, ctx.pdata, ctx.out, ctx.cin, ctx.co, ctx.spatial, ctx.bias, p, s0, @min(s0 + 4, ctx.spatial));
+}
+
+fn packedConv1x1(x: []const f32, pdata: []const f32, out: []f32, cin: usize, co: usize, spatial: usize, bias: ?[]const f32) void {
+    const work = @as(u128, co) * spatial * cin;
+    const panels = (co + panel_cols - 1) / panel_cols;
+    const s_blocks = (spatial + 3) / 4;
+    const tasks = panels * s_blocks;
+    if (work < (1 << 20) or tasks < 2) {
+        for (0..panels) |p| {
+            var s: usize = 0;
+            while (s < spatial) : (s += 4) {
+                packedConvPanelRows(x, pdata, out, cin, co, spatial, bias, p, s, @min(s + 4, spatial));
+            }
+        }
+        return;
+    }
+    var ctx = PackedConvCtx{ .x = x, .pdata = pdata, .out = out, .cin = cin, .co = co, .spatial = spatial, .bias = bias, .s_blocks = s_blocks };
+    pool.parRows(PackedConvCtx, &ctx, tasks, parThreads(), packedConvTask);
+}
+
 /// A @ B for row-major [M,K] x [K,N] (B in its native ONNX layout, N
 /// contiguous): 4 rows x 8 columns register blocking, each B vector loaded
 /// once and reused for 4 A rows. Avoids materializing a transposed copy of B.
@@ -1481,11 +2070,19 @@ fn matmul(s: *Session, node: onnx.Node, a: Tensor, b: Tensor) LoadError!void {
         out_shape[batch.len] = N;
         const out = try newF32(alloc, out_shape);
         const n_batch = prod(batch);
+        const packed_b: ?PackedWeight = blk: {
+            if (node.inputs.len < 2 or node.inputs[1].len == 0) break :blk null;
+            if (!s.keep.contains(node.inputs[1])) break :blk null;
+            const key = PackKey{ .name = node.inputs[1], .k = K, .n = N, .batch = n_batch, .transposed = false };
+            if (s.findPacked(key)) |pw| break :blk pw;
+            if (n_batch * K * N >= 4096) break :blk try s.getOrPackPacked(key, bv);
+            break :blk null;
+        };
         for (0..n_batch) |ba| {
-            for (0..N) |n| {
-                var acc: f32 = 0;
-                for (0..K) |k| acc += av[k] * bv[(ba * K + k) * N + n];
-                out.kind.f32[ba * N + n] = acc;
+            if (packed_b) |pw| {
+                packedGemv(av, pw.batchSlice(ba), out.kind.f32[ba * N ..][0..N], K, N, 1.0);
+            } else {
+                gemvNT(av, bv[ba * K * N ..][0 .. K * N], out.kind.f32[ba * N ..][0..N], K, N);
             }
         }
         try s.putOutput(node.outputs[0], out);
@@ -1505,9 +2102,7 @@ fn matmul(s: *Session, node: onnx.Node, a: Tensor, b: Tensor) LoadError!void {
         const n_batch = prod(batch);
         for (0..n_batch) |ba| {
             for (0..M) |i| {
-                var acc: f32 = 0;
-                for (0..K) |k| acc += av[(ba * M + i) * K + k] * bv[k];
-                out.kind.f32[ba * M + i] = acc;
+                out.kind.f32[ba * M + i] = dispatch.dotF32(av[(ba * M + i) * K ..][0..K], bv);
             }
         }
         try s.putOutput(node.outputs[0], out);
@@ -1544,11 +2139,29 @@ fn matmul(s: *Session, node: onnx.Node, a: Tensor, b: Tensor) LoadError!void {
         }
     }
     const n_batch = prod(batch);
+    const packed_b: ?PackedWeight = blk: {
+        if (node.inputs.len < 2 or node.inputs[1].len == 0) break :blk null;
+        if (!s.keep.contains(node.inputs[1])) break :blk null;
+        // Number of KxN matrices in B as stored (batch may broadcast).
+        const b_batch = prod(b.shape[0 .. br - 2]);
+        const key = PackKey{ .name = node.inputs[1], .k = K, .n = N, .batch = b_batch, .transposed = false };
+        if (s.findPacked(key)) |pw| break :blk pw;
+        if (b_batch * K * N >= 4096) break :blk try s.getOrPackPacked(key, bv);
+        break :blk null;
+    };
     var ao: usize = 0;
     var bo: usize = 0;
     var oo: usize = 0;
     for (0..n_batch) |_| {
-        if (M == 1) {
+        if (packed_b) |pw| {
+            const b_idx = if (K * N == 0) 0 else bo / (K * N);
+            const pdata = pw.batchSlice(b_idx);
+            if (M == 1) {
+                packedGemv(av[ao..][0..K], pdata, out.kind.f32[oo..][0..N], K, N, 1.0);
+            } else {
+                packedGemm(av[ao..][0 .. M * K], pdata, out.kind.f32[oo..][0 .. M * N], M, K, N, 1.0);
+            }
+        } else if (M == 1) {
             gemvNT(av[ao..][0..K], bv[bo..][0 .. K * N], out.kind.f32[oo..][0..N], K, N);
         } else {
             gemmNT(av[ao..][0 .. M * K], bv[bo..][0 .. K * N], out.kind.f32[oo..][0 .. M * N], M, K, N);
@@ -1722,11 +2335,24 @@ fn convOp(s: *Session, node: onnx.Node) LoadError!void {
             if (pd != 0) trivial = false;
         };
         if (trivial) {
-            gemmNT(wv, xv, ov, c_out, c_in, out_spatial);
-            if (bias) |bb| {
-                for (0..c_out) |co| {
-                    const bv = bb.kind.f32[co];
-                    for (ov[co * out_spatial ..][0..out_spatial]) |*v| v.* += bv;
+            const packed_w: ?PackedWeight = blk: {
+                if (node.inputs.len < 2 or node.inputs[1].len == 0) break :blk null;
+                if (!s.keep.contains(node.inputs[1])) break :blk null;
+                const key = PackKey{ .name = node.inputs[1], .k = c_in, .n = c_out, .batch = 1, .transposed = true };
+                if (s.findPacked(key)) |pw| break :blk pw;
+                if (c_in * c_out >= 4096) break :blk try s.getOrPackPacked(key, wv);
+                break :blk null;
+            };
+            if (packed_w) |pw| {
+                const bias_slice: ?[]const f32 = if (bias) |bb| bb.kind.f32 else null;
+                packedConv1x1(xv, pw.batchSlice(0), ov, c_in, c_out, out_spatial, bias_slice);
+            } else {
+                gemmNT(wv, xv, ov, c_out, c_in, out_spatial);
+                if (bias) |bb| {
+                    for (0..c_out) |co| {
+                        const bv = bb.kind.f32[co];
+                        for (ov[co * out_spatial ..][0..out_spatial]) |*v| v.* += bv;
+                    }
                 }
             }
             try s.putOutput(node.outputs[0], out);
@@ -1783,6 +2409,111 @@ fn convOp(s: *Session, node: onnx.Node) LoadError!void {
         }
     }
     try s.putOutput(node.outputs[0], out);
+}
+
+test "packed gemm/gemv/conv match scalar reference on odd shapes" {
+    const a_alloc = std.testing.allocator;
+    const shapes = [_][3]usize{ .{ 1, 1, 1 }, .{ 3, 5, 7 }, .{ 5, 13, 33 }, .{ 4, 17, 32 }, .{ 7, 9, 65 }, .{ 2, 31, 16 } };
+    for (shapes) |sh| {
+        const m, const k, const n = sh;
+        const av = try a_alloc.alloc(f32, m * k);
+        defer a_alloc.free(av);
+        for (av, 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx)) * 0.37);
+        const bv = try a_alloc.alloc(f32, k * n);
+        defer a_alloc.free(bv);
+        for (bv, 0..) |*v, idx| v.* = @cos(@as(f32, @floatFromInt(idx)) * 0.19) * 0.7;
+
+        const pw = try packNativeWeight(a_alloc, bv, k, n, 1);
+        defer a_alloc.free(pw.data);
+        const got = try a_alloc.alloc(f32, m * n);
+        defer a_alloc.free(got);
+        const pdata = pw.batchSlice(0);
+        packedGemmSerial(av, pdata, got, m, k, n, 1.3);
+        packedGemm(av, pdata, got, m, k, n, 1.3);
+        for (0..m) |i| {
+            for (0..n) |j| {
+                var acc: f32 = 0;
+                for (0..k) |kk| acc += av[i * k + kk] * bv[kk * n + j];
+                try std.testing.expectApproxEqAbs(1.3 * acc, got[i * n + j], 1e-4);
+            }
+        }
+        if (m == 1) {
+            packedGemvSerial(av, pdata, got, k, n, 0.7);
+            packedGemv(av, pdata, got, k, n, 0.7);
+            for (0..n) |j| {
+                var acc: f32 = 0;
+                for (0..k) |kk| acc += av[kk] * bv[kk * n + j];
+                try std.testing.expectApproxEqAbs(0.7 * acc, got[j], 1e-4);
+            }
+        }
+        // Transposed pack: E[k][j] = bvT[j][k] must reproduce the same GEMM
+        // when fed bvT = B^T stored [N,K].
+        const bt = try a_alloc.alloc(f32, k * n);
+        defer a_alloc.free(bt);
+        for (0..n) |j| for (0..k) |kk| {
+            bt[j * k + kk] = bv[kk * n + j];
+        };
+        const pwt = try packTransposedWeight(a_alloc, bt, k, n, 1);
+        defer a_alloc.free(pwt.data);
+        packedGemm(av, pwt.batchSlice(0), got, m, k, n, 1.0);
+        for (0..m) |i| {
+            for (0..n) |j| {
+                var acc: f32 = 0;
+                for (0..k) |kk| acc += av[i * k + kk] * bv[kk * n + j];
+                try std.testing.expectApproxEqAbs(acc, got[i * n + j], 1e-4);
+            }
+        }
+        // Batched native pack (batch=2) second slab.
+        const bv2 = try a_alloc.alloc(f32, 2 * k * n);
+        defer a_alloc.free(bv2);
+        @memcpy(bv2[0 .. k * n], bv);
+        for (bv2[k * n ..], 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx)) * 0.11);
+        const pw2 = try packNativeWeight(a_alloc, bv2, k, n, 2);
+        defer a_alloc.free(pw2.data);
+        packedGemm(av, pw2.batchSlice(1), got, m, k, n, 1.0);
+        for (0..m) |i| {
+            for (0..n) |j| {
+                var acc: f32 = 0;
+                for (0..k) |kk| acc += av[i * k + kk] * bv2[k * n + kk * n + j];
+                try std.testing.expectApproxEqAbs(acc, got[i * n + j], 1e-4);
+            }
+        }
+    }
+    // Packed 1x1 conv vs direct loops, odd co/spatial.
+    {
+        const cin: usize = 11;
+        const co: usize = 37;
+        const spatial: usize = 19;
+        const xv = try a_alloc.alloc(f32, cin * spatial);
+        defer a_alloc.free(xv);
+        for (xv, 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx)) * 0.23);
+        const wv = try a_alloc.alloc(f32, co * cin);
+        defer a_alloc.free(wv);
+        for (wv, 0..) |*v, idx| v.* = @cos(@as(f32, @floatFromInt(idx)) * 0.31) * 0.5;
+        const bias = try a_alloc.alloc(f32, co);
+        defer a_alloc.free(bias);
+        for (bias, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(idx % 7)) * 0.05 - 0.1;
+        const pw = try packTransposedWeight(a_alloc, wv, cin, co, 1);
+        defer a_alloc.free(pw.data);
+        const got = try a_alloc.alloc(f32, co * spatial);
+        defer a_alloc.free(got);
+        packedConv1x1(xv, pw.batchSlice(0), got, cin, co, spatial, bias);
+        for (0..co) |c| {
+            for (0..spatial) |s| {
+                var acc: f32 = bias[c];
+                for (0..cin) |kk| acc += wv[c * cin + kk] * xv[kk * spatial + s];
+                try std.testing.expectApproxEqAbs(acc, got[c * spatial + s], 1e-4);
+            }
+        }
+        packedConv1x1(xv, pw.batchSlice(0), got, cin, co, spatial, null);
+        for (0..co) |c| {
+            for (0..spatial) |s| {
+                var acc: f32 = 0;
+                for (0..cin) |kk| acc += wv[c * cin + kk] * xv[kk * spatial + s];
+                try std.testing.expectApproxEqAbs(acc, got[c * spatial + s], 1e-4);
+            }
+        }
+    }
 }
 
 test "onnx interpreter runs a small matmul graph" {
