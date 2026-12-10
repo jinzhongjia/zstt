@@ -72,6 +72,33 @@ matrices are read in their source dtype by the kernels.
   Cohere: Kaldi-style — 0.97 preemphasis, symmetric Hann(400) in 512 FFT,
   `ln(mel+2^-24)`, per-bin mean/variance normalization over time.
   Nemotron 3.5: same framing as Cohere but no per-bin normalization.
+  Parakeet TDT: same STFT/preemphasis/ln-mel framing as Nemotron plus
+  per-utterance per-mel-bin mean/var normalization (Bessel-corrected,
+  std+1e-5), matching the HF `ParakeetFeatureExtractor`.
+
+## Parakeet TDT notes (`nvidia/parakeet-tdt-0.6b-v3`, `moondream/parakeet-ultra`)
+
+Non-streaming FastConformer encoder + LSTM prediction network + TDT joint.
+Differences from Nemotron that required a separate encoder implementation:
+- Subsampling uses symmetric-pad (1) k=3 s=2 convs (conv2d -> depthwise+pw
+  twice), so feature length halves with floor((L-1)/2)+1 per stage (x8).
+- Convolution module is non-causal: depthwise k=9 with symmetric padding 4,
+  BatchNorm (folded into scale/shift at load), SiLU; no lookahead split.
+- Attention is full-context Transformer-XL relative-position attention
+  (per-head bias_u/bias_v, relative_k_proj over a (2T-1) x d sinusoidal
+  table, no chunk/sliding-window masks). Cost is quadratic in frames, so
+  long input is segmented at low-energy boundaries (30 s cap).
+- v3/ultra configs set attention_bias=false, convolution_bias=false,
+  scale_input=false; encoder SiLU FFs are bias-free; joint activation ReLU.
+TDT decoding: joint head width vocab+len(durations); per step take token
+argmax and duration argmax, force duration>=1 on blank, advance the frame
+pointer by the duration, and only feed non-blank tokens into the prediction
+network (first input is the blank id). Mirrors HF `ParakeetForTDT`
+generation; blank-run tokens are never emitted. Validated layer-by-layer
+against transformers captures (subsample/encoder/pooler stats match to
+fp32 tolerance) and end-to-end on en/sample fixtures incl. ultra (fp16
+weights) and the q8 GGUF roundtrip.
+
   SenseVoice: Kaldi fbank — samples upscaled ×32768, per-frame DC removal
   then 0.97 preemphasis, symmetric Hamming(400) in 512 FFT, Kaldi mel
   scale (20–8000 Hz, no slaney norm), `ln(max(x,2^-24-ish floor))`,

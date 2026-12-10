@@ -196,3 +196,22 @@ is ~50 ms. Decode-only, sherpa's MLAS kernels still lead (~0.31 s vs ~0.54 s
 of compute here). The q8 GGUF halves RSS and slightly beats the `.pt` load
 on wall time (quarter weight traffic in the logits GEMV); its lm_head is
 deduplicated against the tied embedding at export.
+
+## Parakeet TDT timings (en 7.18 s sample, Apple M5 Pro, default threads, wall time including load)
+
+Model: `nvidia/parakeet-tdt-0.6b-v3` (0.6 B params, 24-layer d=1024 FastConformer).
+Transcripts match the transformers `ParakeetForTDT` reference exactly in all rows.
+
+| Format | Wall (s) | RTF (incl. load) | Peak RSS |
+|---|---|---|---|
+| safetensors fp32 (2.5 GB mmap) | ~3.0 | ~0.42 | ~2.6 GB |
+| zstt GGUF q8 (890 MB) | ~1.1-1.9 | ~0.15-0.24 | ~0.99 GB |
+| zstt GGUF q8, 37.9 s long-form (5 segments) | 2.4 | 0.064 | ~1.0 GB |
+
+Notes: the fp32 safetensors path streams 2.4 GB of mmap pages per process
+(same envelope as Nemotron); the q8 GGUF export is the practical deployment
+format. Long-form audio amortizes load and parallelizes segments, hence the
+much better RTF. Full-context attention is quadratic in frames per segment;
+zstt segments input at low-energy boundaries (30 s cap for Parakeet), so
+very long utterances may differ slightly from a single-pass HF run at
+segment boundaries.
