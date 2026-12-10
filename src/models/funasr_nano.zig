@@ -203,10 +203,10 @@ pub fn adaptorForward(self: *const AudioAdaptor, alloc: std.mem.Allocator, x_in:
         grouped = buf;
     }
     const mid = try alloc.alloc(f32, grouped_tokens * self.ffn_dim);
-    dispatch.matMulPar(grouped, self.encoder_dim * down_k, self.ffn_dim, self.linear1_w, self.linear1_b, mid, threads);
+    sensevoice.matMulParFast(grouped, self.encoder_dim * down_k, self.ffn_dim, self.linear1_w, self.linear1_b, mid, threads);
     dispatch.reluInPlace(mid);
     const x = try alloc.alloc(f32, grouped_tokens * self.llm_dim);
-    dispatch.matMulPar(mid, self.ffn_dim, self.llm_dim, self.linear2_w, self.linear2_b, x, threads);
+    sensevoice.matMulParFast(mid, self.ffn_dim, self.llm_dim, self.linear2_w, self.linear2_b, x, threads);
 
     const eps: f32 = 1e-12;
     const scores = try alloc.alloc(f32, grouped_tokens);
@@ -216,22 +216,22 @@ pub fn adaptorForward(self: *const AudioAdaptor, alloc: std.mem.Allocator, x_in:
         const qbuf = try alloc.alloc(f32, grouped_tokens * self.llm_dim);
         const kbuf = try alloc.alloc(f32, grouped_tokens * self.llm_dim);
         const vbuf = try alloc.alloc(f32, grouped_tokens * self.llm_dim);
-        dispatch.matMulPar(h, self.llm_dim, self.llm_dim, layer.q_w, layer.q_b, qbuf, threads);
-        dispatch.matMulPar(h, self.llm_dim, self.llm_dim, layer.k_w, layer.k_b, kbuf, threads);
-        dispatch.matMulPar(h, self.llm_dim, self.llm_dim, layer.v_w, layer.v_b, vbuf, threads);
+        sensevoice.matMulParFast(h, self.llm_dim, self.llm_dim, layer.q_w, layer.q_b, qbuf, threads);
+        sensevoice.matMulParFast(h, self.llm_dim, self.llm_dim, layer.k_w, layer.k_b, kbuf, threads);
+        sensevoice.matMulParFast(h, self.llm_dim, self.llm_dim, layer.v_w, layer.v_b, vbuf, threads);
         const att = try alloc.alloc(f32, grouped_tokens * self.llm_dim);
         common.attention(att, qbuf, kbuf, vbuf, grouped_tokens, grouped_tokens, self.llm_dim, self.heads, false, 0, scores);
         const tmp = try alloc.alloc(f32, grouped_tokens * self.llm_dim);
-        dispatch.matMulPar(att, self.llm_dim, self.llm_dim, layer.out_w, layer.out_b, tmp, threads);
+        sensevoice.matMulParFast(att, self.llm_dim, self.llm_dim, layer.out_w, layer.out_b, tmp, threads);
         dispatch.addInPlace(x, tmp);
 
         const h2 = try alloc.alloc(f32, grouped_tokens * self.llm_dim);
         dispatch.layerNormRows(h2, x, layer.norm2_w, layer.norm2_b, eps, self.llm_dim, threads);
         const ff = try alloc.alloc(f32, grouped_tokens * layer.ff_dim);
-        dispatch.matMulPar(h2, self.llm_dim, layer.ff_dim, layer.ff1_w, layer.ff1_b, ff, threads);
+        sensevoice.matMulParFast(h2, self.llm_dim, layer.ff_dim, layer.ff1_w, layer.ff1_b, ff, threads);
         dispatch.reluInPlace(ff);
         const tmp2 = try alloc.alloc(f32, grouped_tokens * self.llm_dim);
-        dispatch.matMulPar(ff, layer.ff_dim, self.llm_dim, layer.ff2_w, layer.ff2_b, tmp2, threads);
+        sensevoice.matMulParFast(ff, layer.ff_dim, self.llm_dim, layer.ff2_w, layer.ff2_b, tmp2, threads);
         dispatch.addInPlace(x, tmp2);
     }
     return x;
@@ -684,7 +684,11 @@ pub fn transcribe(self: *const FunAsrNanoModel, alloc: std.mem.Allocator, mel: m
         const eps: f32 = @floatCast(self.llm.cfg.rms_eps);
         const hlast = try alloc.alloc(f32, hidden);
         dispatch.rmsNorm(hlast, xmat[(total - 1) * hidden ..][0..hidden], self.llm.llm_final_w, eps);
-        dispatch.matVec(self.llm.lm_head orelse self.llm.embed, hlast, null, logits, threads);
+        if (self.llm.cpu_block_gemm) {
+            qwen.matVecParCpu(self.llm.lm_head orelse self.llm.embed, hlast, logits, threads);
+        } else {
+            dispatch.matVec(self.llm.lm_head orelse self.llm.embed, hlast, null, logits, threads);
+        }
     }
 
     const eos_im_end = tok.findSpecialOpt("<|im_end|>");
