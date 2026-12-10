@@ -604,8 +604,11 @@ fn mvRange(w: []const f32, cols: usize, x: []const f32, bias: ?[]const f32, out:
 /// before the release-store of job_gen and read by the helper after
 /// its acquire-load, so no locks are needed.
 const GemvHelper = struct {
-    job_gen: std.atomic.Value(u64) = .init(0),
-    job_done: std.atomic.Value(u64) = .init(0),
+    // u32 counters: std.atomic.Value(u64) does not compile on wasm32,
+    // and a single job is outstanding at a time, so equality-wait on a
+    // wrapping u32 generation is safe.
+    job_gen: std.atomic.Value(u32) = .init(0),
+    job_done: std.atomic.Value(u32) = .init(0),
     shutdown: std.atomic.Value(bool) = .init(false),
     w: []const f32 = &.{},
     cols: usize = 0,
@@ -616,7 +619,7 @@ const GemvHelper = struct {
     row_end: usize = 0,
 
     fn run(self: *GemvHelper) void {
-        var seen: u64 = 0;
+        var seen: u32 = 0;
         var spins: usize = 0;
         while (true) {
             const gen = self.job_gen.load(.acquire);
@@ -637,7 +640,7 @@ const GemvHelper = struct {
         }
     }
 
-    fn begin(self: *GemvHelper, w: []const f32, cols: usize, x: []const f32, bias: ?[]const f32, out: []f32, row_begin: usize, row_end: usize) u64 {
+    fn begin(self: *GemvHelper, w: []const f32, cols: usize, x: []const f32, bias: ?[]const f32, out: []f32, row_begin: usize, row_end: usize) u32 {
         self.w = w;
         self.cols = cols;
         self.x = x;
@@ -645,14 +648,14 @@ const GemvHelper = struct {
         self.out = out;
         self.row_begin = row_begin;
         self.row_end = row_end;
-        const gen = self.job_gen.load(.monotonic) + 1;
+        const gen = self.job_gen.load(.monotonic) +% 1;
         self.job_gen.store(gen, .release);
         return gen;
     }
 
-    fn wait(self: *GemvHelper, gen: u64) void {
+    fn wait(self: *GemvHelper, gen: u32) void {
         var spins: usize = 0;
-        while (self.job_done.load(.acquire) < gen) {
+        while (self.job_done.load(.acquire) != gen) {
             std.atomic.spinLoopHint();
             spins += 1;
             if (spins >= 4096) {
