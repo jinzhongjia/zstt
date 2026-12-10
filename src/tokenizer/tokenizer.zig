@@ -608,11 +608,17 @@ pub fn loadTokenizerJson(alloc: std.mem.Allocator, src: []const u8) LoadError!To
         if (at.* == .array) {
             for (at.array) |e| {
                 if (e.get("content")) |c| {
-                    const name = c.asString() orelse continue;
+                    const name_raw = c.asString() orelse continue;
                     const idv = e.get("id");
                     if (idv != null and idv.?.asInt() != null and idv.?.asInt().? >= 0) {
-                        const ncopy = try alloc.dupe(u8, name);
-                        tok.specials.put(ncopy, @intCast(idv.?.asInt().?)) catch return error.OutOfMemory;
+                        const ncopy = try decStr(alloc, name_raw);
+                        const id: u32 = @intCast(idv.?.asInt().?);
+                        const special = if (e.get("special")) |sp| sp.asBool() orelse false else false;
+                        if (special) {
+                            tok.specials.put(ncopy, id) catch return error.OutOfMemory;
+                        } else {
+                            tok.vocab.put(ncopy, id) catch return error.OutOfMemory;
+                        }
                     }
                 }
             }
@@ -787,48 +793,95 @@ pub fn loadSentencePiece(alloc: std.mem.Allocator, src: []const u8) LoadError!To
     return tok;
 }
 
+fn isWhisperTimestampTokenName(name: []const u8) bool {
+    return name.len >= 8 and name[0] == '<' and name[1] == '|' and name[name.len - 2] == '|' and name[name.len - 1] == '>' and std.ascii.isDigit(name[2]);
+}
+
+fn putAddedToken(self: *Tokenizer, name: []const u8, id: u32, special: bool) LoadError!void {
+    if (special) {
+        self.specials.put(name, id) catch return error.OutOfMemory;
+    } else {
+        // Timestamp tokens are added tokens but deliberately are not marked
+        // special in Whisper tokenizer configs. They still need vocab/table
+        // entries so high-ID model outputs decode and round-trip correctly.
+        self.vocab.put(name, id) catch return error.OutOfMemory;
+    }
+}
+
+fn extendTokensById(self: *Tokenizer) LoadError!void {
+    var max_id_plus: usize = self.tokens_by_id.len;
+    var vit = self.vocab.iterator();
+    while (vit.next()) |e| if (e.value_ptr.* + 1 > max_id_plus) {
+        max_id_plus = e.value_ptr.* + 1;
+    };
+    var sit = self.specials.iterator();
+    while (sit.next()) |e| if (e.value_ptr.* + 1 > max_id_plus) {
+        max_id_plus = e.value_ptr.* + 1;
+    };
+    if (max_id_plus <= self.tokens_by_id.len) {
+        vit = self.vocab.iterator();
+        while (vit.next()) |e| self.tokens_by_id[e.value_ptr.*] = e.key_ptr.*;
+        sit = self.specials.iterator();
+        while (sit.next()) |e| self.tokens_by_id[e.value_ptr.*] = e.key_ptr.*;
+        return;
+    }
+    const by_id = self.alloc.alloc(?[]const u8, max_id_plus) catch return error.OutOfMemory;
+    for (by_id) |*slot| slot.* = null;
+    const old_len = @min(self.tokens_by_id.len, by_id.len);
+    @memcpy(by_id[0..old_len], self.tokens_by_id[0..old_len]);
+    self.alloc.free(self.tokens_by_id);
+    self.tokens_by_id = by_id;
+    vit = self.vocab.iterator();
+    while (vit.next()) |e| self.tokens_by_id[e.value_ptr.*] = e.key_ptr.*;
+    sit = self.specials.iterator();
+    while (sit.next()) |e| self.tokens_by_id[e.value_ptr.*] = e.key_ptr.*;
+}
+
+/// Merge tokenizer_config `added_tokens_decoder` entries or the standalone
+/// Whisper `added_tokens.json` object. The `special` flag is significant:
+/// language/control tokens are special, while timestamp tokens are decodable
+/// non-special added tokens. Standalone added-token maps carry no flags, so
+/// numeric Whisper timestamp spellings are classified as non-special and the
+/// rest keep the historical control-token behavior.
 pub fn mergeAddedTokens(self: *Tokenizer, config_src: []const u8) LoadError!void {
     const root = json.parse(self.alloc, config_src) catch |e| switch (e) {
         error.InvalidJson => return error.InvalidHeader,
         error.OutOfMemory => return error.OutOfMemory,
     };
+    var merged = false;
     if (root.get("added_tokens_decoder")) |atd| {
         if (atd.* == .object) {
             for (atd.object) |f| {
                 if (f.value.asInt()) |idv| {
                     if (idv < 0) continue;
                     const name = try decStr(self.alloc, f.key);
-                    self.specials.put(name, @intCast(idv)) catch return error.OutOfMemory;
+                    try putAddedToken(self, name, @intCast(idv), !isWhisperTimestampTokenName(name));
+                    merged = true;
                     continue;
                 }
                 if (f.value.get("content")) |c| {
                     if (c.asString()) |content| {
                         const idv = std.fmt.parseInt(u32, f.key, 10) catch continue;
                         const name = try decStr(self.alloc, content);
-                        self.specials.put(name, idv) catch return error.OutOfMemory;
+                        const special = if (f.value.get("special")) |sp| sp.asBool() orelse false else false;
+                        try putAddedToken(self, name, idv, special);
+                        merged = true;
                     }
                 }
             }
         }
-    }
-    if (root.get("added_tokens_decoder")) |_| {
-        const vocab_copy = self.vocab;
-        _ = vocab_copy;
-        var max_id_plus: usize = self.tokens_by_id.len;
-        var sit = self.specials.iterator();
-        while (sit.next()) |e| if (e.value_ptr.* + 1 > max_id_plus) {
-            max_id_plus = e.value_ptr.* + 1;
-        };
-        if (max_id_plus > self.tokens_by_id.len) {
-            const by_id = self.alloc.alloc(?[]const u8, max_id_plus) catch return error.OutOfMemory;
-            for (by_id) |*slot| slot.* = null;
-            @memcpy(by_id[0..self.tokens_by_id.len], self.tokens_by_id);
-            self.alloc.free(self.tokens_by_id);
-            self.tokens_by_id = by_id;
-            sit = self.specials.iterator();
-            while (sit.next()) |e| self.tokens_by_id[e.value_ptr.*] = e.key_ptr.*;
+    } else if (root == .object) {
+        // Standalone added_tokens.json: {"<|endoftext|>": 51865, ...}.
+        for (root.object) |f| {
+            const idv = f.value.asInt() orelse continue;
+            if (idv < 0 or idv > 1_000_000) continue;
+            if (!std.mem.startsWith(u8, f.key, "<|")) continue;
+            const name = try decStr(self.alloc, f.key);
+            try putAddedToken(self, name, @intCast(idv), !isWhisperTimestampTokenName(name));
+            merged = true;
         }
     }
+    if (merged) try extendTokensById(self);
 }
 
 test "tokenizer.json Sequence ByteLevel pretokenizer sets byte_level" {
@@ -956,6 +1009,39 @@ test "sentencepiece protobuf load and decode" {
     try std.testing.expectEqualStrings("hello world", dec);
     const dec_sp = try tok.decode(&[_]u32{ 3, 1 });
     try std.testing.expectEqualStrings("<|en|> hello", dec_sp);
+}
+
+test "whisper added token ids and special flags" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tok = try loadVocabMerges(alloc,
+        \\{"<|endoftext|>":0,"<|0.00|>":1,"!":2}
+    ,
+        "#version: 0.2\n"
+    );
+    try mergeAddedTokens(&tok,
+        \\{"added_tokens_decoder":{
+        \\ "51865":{"content":"<|endoftext|>","special":true},
+        \\ "51866":{"content":"<|startoftranscript|>","special":true},
+        \\ "51885":{"content":"<|fi|>","special":true},
+        \\ "51968":{"content":"<|transcribe|>","special":true},
+        \\ "51972":{"content":"<|notimestamps|>","special":true},
+        \\ "51973":{"content":"<|0.00|>","special":false}
+        \\}}
+    );
+    try std.testing.expectEqual(@as(u32,51865),try tok.findSpecial("<|endoftext|>"));
+    try std.testing.expectEqual(@as(u32,51885),try tok.findSpecial("<|fi|>"));
+    try std.testing.expectEqual(@as(u32,51968),try tok.findSpecial("<|transcribe|>"));
+    try std.testing.expectEqual(@as(u32,51972),try tok.findSpecial("<|notimestamps|>"));
+    try std.testing.expectEqual(@as(u32,51973),tok.vocab.get("<|0.00|>").?);
+    try std.testing.expect(!tok.isSpecial(51973));
+    try std.testing.expectEqualStrings("<|0.00|>",tok.tokens_by_id[51973].?);
+    // Standalone added_tokens.json carries the same IDs without flags.
+    try mergeAddedTokens(&tok,
+        \\{"<|endoftext|>":51865,"<|0.00|>":51973}
+    );
+    try std.testing.expectEqual(@as(u32,51973),tok.vocab.get("<|0.00|>").?);
 }
 
 test "greedy tokenization for hotwords" {

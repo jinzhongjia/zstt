@@ -97,6 +97,30 @@ fn applyPreprocessor(cfg: *cfgmod.ModelConfig, src: []const u8, alloc: std.mem.A
     if (root.get("hop_length")) |v| if (v.asInt()) |x| if (x > 0) {
         cfg.frontend.hop = @intCast(x);
     };
+    if (root.get("nb_max_frames")) |v| if (v.asInt()) |x| if (x > 0) {
+        cfg.frontend.max_frames = @intCast(x);
+    };
+    if (root.get("feature_size")) |v| if (v.asInt()) |x| if (x > 0 and x < 512) {
+        cfg.frontend.n_mels = @intCast(x);
+        if (cfg.family == .whisper and cfg.whisper.n_mels == 80 and cfg.frontend.n_mels != 80) {
+            cfg.whisper.n_mels = cfg.frontend.n_mels;
+        }
+    };
+}
+
+fn applyGenerationLists(cfg: *cfgmod.ModelConfig, gl: cfgmod.GenerationLists) void {
+    cfg.eos_ids = gl.eos;
+    cfg.suppress_ids = gl.suppress;
+    cfg.begin_suppress_ids = gl.begin_suppress;
+    if (gl.max_new_tokens > 0) cfg.max_new_tokens = gl.max_new_tokens;
+    if (gl.no_repeat_ngram) |n| cfg.no_repeat_ngram = n;
+    if (cfg.family == .whisper) {
+        if (gl.decoder_start_token_id) |v| cfg.whisper.decoder_start_token_id = v;
+        if (gl.default_language_token_id) |v| cfg.whisper.default_language_token_id = v;
+        if (gl.task_token_id) |v| cfg.whisper.task_token_id = v;
+        if (gl.no_timestamps_token_id) |v| cfg.whisper.no_timestamps_token_id = v;
+        if (gl.return_timestamps) |v| cfg.whisper.return_timestamps = v;
+    }
 }
 
 fn loadModelStructs(eng: *Engine) LoadError!void {
@@ -361,6 +385,8 @@ fn loadTokenizerForDir(io: std.Io, alloc: std.mem.Allocator, dir: []const u8) Lo
         var tok = try tokenizer_mod.loadTokenizerJson(alloc, bytes);
         const tc = try pathJoin(alloc, dir, "tokenizer_config.json");
         if (tryReadFile(io, alloc, tc)) |cbytes| try tokenizer_mod.mergeAddedTokens(&tok, cbytes);
+        const aj = try pathJoin(alloc, dir, "added_tokens.json");
+        if (tryReadFile(io, alloc, aj)) |abytes| try tokenizer_mod.mergeAddedTokens(&tok, abytes);
         return tok;
     }
     if (try loadSentencePieceForDir(io, alloc, dir)) |tok| return tok;
@@ -373,6 +399,8 @@ fn loadTokenizerForDir(io: std.Io, alloc: std.mem.Allocator, dir: []const u8) Lo
     var tok = try tokenizer_mod.loadVocabMerges(alloc, vb, mb);
     const tc = try pathJoin(alloc, dir, "tokenizer_config.json");
     if (tryReadFile(io, alloc, tc)) |cbytes| try tokenizer_mod.mergeAddedTokens(&tok, cbytes);
+    const aj = try pathJoin(alloc, dir, "added_tokens.json");
+    if (tryReadFile(io, alloc, aj)) |abytes| try tokenizer_mod.mergeAddedTokens(&tok, abytes);
     return tok;
 }
 
@@ -497,11 +525,7 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
     const gen_path = try pathJoin(alloc, path, "generation_config.json");
     if (tryReadFile(io, alloc, gen_path)) |gb| {
         if (cfgmod.parseGenerationLists(alloc, gb)) |gl| {
-            cfg.eos_ids = gl.eos;
-            cfg.suppress_ids = gl.suppress;
-            cfg.begin_suppress_ids = gl.begin_suppress;
-            if (gl.max_new_tokens > 0) cfg.max_new_tokens = gl.max_new_tokens;
-            if (gl.no_repeat_ngram) |n| cfg.no_repeat_ngram = n;
+            applyGenerationLists(&cfg, gl);
         } else |_| {}
     }
     if (cfg.family == .xasr_onnx) {
@@ -642,7 +666,13 @@ fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed:
                 .max_source_positions = @intCast(getI(parsed, "zstt.max_source_positions") orelse 1500),
                 .max_target_positions = @intCast(getI(parsed, "zstt.max_target_positions") orelse 448),
                 .d_ff = @intCast(getI(parsed, "zstt.d_ff") orelse 0),
+                .decoder_d_ff = @intCast(getI(parsed, "zstt.decoder_d_ff") orelse getI(parsed, "zstt.d_ff") orelse 0),
             };
+            if (getI(parsed, "zstt.decoder_start_token_id")) |v| cfg.whisper.decoder_start_token_id = @intCast(v);
+            if (getI(parsed, "zstt.default_language_token_id")) |v| cfg.whisper.default_language_token_id = @intCast(v);
+            if (getI(parsed, "zstt.task_token_id")) |v| cfg.whisper.task_token_id = @intCast(v);
+            if (getI(parsed, "zstt.no_timestamps_token_id")) |v| cfg.whisper.no_timestamps_token_id = @intCast(v);
+            if (getI(parsed, "zstt.return_timestamps")) |v| cfg.whisper.return_timestamps = v != 0;
             if (cfg.whisper.encoder_heads == 0 or cfg.whisper.decoder_heads == 0 or cfg.whisper.vocab_size == 0) {
                 var shaped = try inferWhisperShapes(alloc, table);
                 applyGgufGenMetas(alloc, parsed, &shaped);
@@ -1054,7 +1084,9 @@ fn melParamsFor(self: *Engine) melmod.Params {
     switch (self.config.family) {
         .whisper => {
             p.n_mels = self.config.whisper.n_mels;
-            p.target_frames = if (self.options.trim_padding) 0 else 3000;
+            const arch_frames = self.config.whisper.max_source_positions * 2;
+            const max_frames = if (self.config.frontend.max_frames != 0) self.config.frontend.max_frames else arch_frames;
+            p.target_frames = if (self.options.trim_padding) 0 else max_frames;
             p.pad_mode = .reflect_start;
         },
         .cohere_asr_v2 => {
@@ -1177,6 +1209,30 @@ pub fn deinit(self: *Engine) void {
 }
 
 pub fn transcribe(self: *Engine, samples_in: []const f32, sample_rate: u32, lang: []const u8) LoadError![]const u8 {
+    // Whisper checkpoints accept a fixed 30-second mel window. Decode longer
+    // input in independent non-overlapping windows rather than indexing past
+    // the positional embedding table. This is intentionally conservative
+    // compared with HF's timestamp-driven long-form algorithm, but it keeps
+    // batch/offline transcription memory bounded and well-defined.
+    if (self.config.family == .whisper and sample_rate > 0) {
+        const chunk_samples: usize = @as(usize, sample_rate) * 30;
+        if (samples_in.len > chunk_samples) {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(self.alloc);
+            var pos: usize = 0;
+            while (pos < samples_in.len) {
+                const end = @min(samples_in.len, pos + chunk_samples);
+                const piece_raw = try transcribeInternal(self, samples_in[pos..end], sample_rate, lang);
+                const piece = std.mem.trim(u8, piece_raw, " \t\r\n");
+                if (piece.len > 0) {
+                    if (out.items.len > 0) out.append(self.alloc, ' ') catch return error.OutOfMemory;
+                    out.appendSlice(self.alloc, piece) catch return error.OutOfMemory;
+                }
+                pos = end;
+            }
+            return out.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+        }
+    }
     return transcribeInternal(self, samples_in, sample_rate, lang) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return e,
@@ -1706,11 +1762,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     const gen_path = try pathJoin(aalloc, in_dir, "generation_config.json");
     if (tryReadFile(io, aalloc, gen_path)) |gb| {
         if (cfgmod.parseGenerationLists(aalloc, gb)) |gl| {
-            if (gl.eos.len > 0) cfg.eos_ids = gl.eos;
-            if (gl.suppress.len > 0) cfg.suppress_ids = gl.suppress;
-            if (gl.begin_suppress.len > 0) cfg.begin_suppress_ids = gl.begin_suppress;
-            if (gl.max_new_tokens > 0) cfg.max_new_tokens = gl.max_new_tokens;
-            if (gl.no_repeat_ngram) |n| cfg.no_repeat_ngram = n;
+            applyGenerationLists(&cfg, gl);
         } else |_| {}
     }
     var table = st.TensorTable.init(aalloc);
@@ -2088,6 +2140,12 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.max_source_positions", .v = cfg.whisper.max_source_positions });
         try metas.append(aalloc, .{ .k = "zstt.max_target_positions", .v = cfg.whisper.max_target_positions });
         try metas.append(aalloc, .{ .k = "zstt.d_ff", .v = cfg.whisper.d_ff });
+        try metas.append(aalloc, .{ .k = "zstt.decoder_d_ff", .v = cfg.whisper.decoder_d_ff });
+        if (cfg.whisper.decoder_start_token_id) |v| try metas.append(aalloc, .{ .k = "zstt.decoder_start_token_id", .v = v });
+        if (cfg.whisper.default_language_token_id) |v| try metas.append(aalloc, .{ .k = "zstt.default_language_token_id", .v = v });
+        if (cfg.whisper.task_token_id) |v| try metas.append(aalloc, .{ .k = "zstt.task_token_id", .v = v });
+        if (cfg.whisper.no_timestamps_token_id) |v| try metas.append(aalloc, .{ .k = "zstt.no_timestamps_token_id", .v = v });
+        if (cfg.whisper.return_timestamps) try metas.append(aalloc, .{ .k = "zstt.return_timestamps", .v = 1 });
     }
     if (cfg.family == .cohere_asr_v2) {
         try metas.append(aalloc, .{ .k = "zstt.d_model", .v = cfg.cohere.d_model });
