@@ -1,19 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="410" viewBox="0 0 900 410" font-family="Helvetica, Arial, sans-serif">
-<rect width="900" height="410" fill="white"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="500" viewBox="0 0 900 500" font-family="Helvetica, Arial, sans-serif">
+<rect width="900" height="500" fill="white"/>
 <text x="260" y="28" font-size="18" font-weight="bold">zstt vs sherpa-onnx - RTF (real-time factor, lower is better)</text>
 <text x="260" y="46" font-size="11" fill="#555">RTF = wall time / audio duration. Log scale. zstt = CLI end-to-end (model load included); sherpa-onnx = recognizer creation + decode, 4 threads.</text>
-<line x1="260.0" y1="62" x2="260.0" y2="370" stroke="#e5e7eb" stroke-width="1"/>
-<text x="260.0" y="386" font-size="10" fill="#666" text-anchor="middle">0.01</text>
-<line x1="360.8" y1="62" x2="360.8" y2="370" stroke="#e5e7eb" stroke-width="1"/>
-<text x="360.8" y="386" font-size="10" fill="#666" text-anchor="middle">0.03</text>
-<line x1="471.2" y1="62" x2="471.2" y2="370" stroke="#e5e7eb" stroke-width="1"/>
-<text x="471.2" y="386" font-size="10" fill="#666" text-anchor="middle">0.1</text>
-<line x1="572.0" y1="62" x2="572.0" y2="370" stroke="#e5e7eb" stroke-width="1"/>
-<text x="572.0" y="386" font-size="10" fill="#666" text-anchor="middle">0.3</text>
-<line x1="682.4" y1="62" x2="682.4" y2="370" stroke="#e5e7eb" stroke-width="1"/>
-<text x="682.4" y="386" font-size="10" fill="#666" text-anchor="middle">1</text>
-<line x1="783.1" y1="62" x2="783.1" y2="370" stroke="#e5e7eb" stroke-width="1"/>
-<text x="783.1" y="386" font-size="10" fill="#666" text-anchor="middle">3</text>
+<line x1="260.0" y1="62" x2="260.0" y2="460" stroke="#e5e7eb" stroke-width="1"/>
+<text x="260.0" y="476" font-size="10" fill="#666" text-anchor="middle">0.01</text>
+<line x1="360.8" y1="62" x2="360.8" y2="460" stroke="#e5e7eb" stroke-width="1"/>
+<text x="360.8" y="476" font-size="10" fill="#666" text-anchor="middle">0.03</text>
+<line x1="471.2" y1="62" x2="471.2" y2="460" stroke="#e5e7eb" stroke-width="1"/>
+<text x="471.2" y="476" font-size="10" fill="#666" text-anchor="middle">0.1</text>
+<line x1="572.0" y1="62" x2="572.0" y2="460" stroke="#e5e7eb" stroke-width="1"/>
+<text x="572.0" y="476" font-size="10" fill="#666" text-anchor="middle">0.3</text>
+<line x1="682.4" y1="62" x2="682.4" y2="460" stroke="#e5e7eb" stroke-width="1"/>
+<text x="682.4" y="476" font-size="10" fill="#666" text-anchor="middle">1</text>
+<line x1="783.1" y1="62" x2="783.1" y2="460" stroke="#e5e7eb" stroke-width="1"/>
+<text x="783.1" y="476" font-size="10" fill="#666" text-anchor="middle">3</text>
 <text x="250" y="87" font-size="12" text-anchor="end" fill="#111">Moonshine Tiny (.pt)</text>
 <rect x="260" y="76" width="68.1" height="16" fill="#2563eb" rx="2"/>
 <text x="334.1" y="88" font-size="11" fill="#111">0.021</text>
@@ -44,8 +44,17 @@
 <text x="250" y="357" font-size="12" text-anchor="end" fill="#111">X-ASR ONNX</text>
 <rect x="260" y="346" width="260.9" height="16" fill="#f59e0b" rx="2"/>
 <text x="526.9" y="358" font-size="11" fill="#111">0.172</text>
-<rect x="260" y="382" width="12" height="12" fill="#2563eb" rx="2"/>
-<text x="278" y="392" font-size="12" fill="#111">zstt</text>
-<rect x="390" y="382" width="12" height="12" fill="#f59e0b" rx="2"/>
-<text x="408" y="392" font-size="12" fill="#111">sherpa-onnx</text>
+<text x="250" y="387" font-size="12" text-anchor="end" fill="#111">Fun-ASR-Nano (.pt)</text>
+<rect x="260" y="376" width="251.4" height="16" fill="#2563eb" rx="2"/>
+<text x="517.4" y="388" font-size="11" fill="#111">0.155</text>
+<text x="250" y="417" font-size="12" text-anchor="end" fill="#111">Fun-ASR-Nano (q8 GGUF)</text>
+<rect x="260" y="406" width="246.5" height="16" fill="#2563eb" rx="2"/>
+<text x="512.5" y="418" font-size="11" fill="#111">0.147</text>
+<text x="250" y="447" font-size="12" text-anchor="end" fill="#111">Fun-ASR-Nano (sherpa ONNX)</text>
+<rect x="260" y="436" width="346.5" height="16" fill="#f59e0b" rx="2"/>
+<text x="612.5" y="448" font-size="11" fill="#111">0.437</text>
+<rect x="260" y="472" width="12" height="12" fill="#2563eb" rx="2"/>
+<text x="278" y="482" font-size="12" fill="#111">zstt</text>
+<rect x="390" y="472" width="12" height="12" fill="#f59e0b" rx="2"/>
+<text x="408" y="482" font-size="12" fill="#111">sherpa-onnx</text>
 </svg>

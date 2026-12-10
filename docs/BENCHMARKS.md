@@ -177,3 +177,22 @@ Reading:
   ONNX-only checkpoints with no ONNX dependency.
 - sherpa-onnx numbers include CPython API overhead; a native sherpa binary
   would be faster still.
+
+## Fun-ASR-Nano-2512 (Apple M5 Pro, macOS, 4 threads)
+
+ReleaseFast, warm median of 5, CLI end-to-end. Audio: `zh_test.wav` (4.05 s)
+unless noted. Transcripts byte-identical to the sherpa-onnx reference on all
+four validation clips (zh/en examples + zh_test + test), q8 GGUF included.
+
+| Source | Time (s) | RTF | Max RSS |
+|---|---|---|---|
+| zstt `.pt` dir (1.97 GB) | 0.626 | 0.155 | 1.78 GB |
+| zstt q8 GGUF (851 MiB) | 0.593 | 0.147 | 0.98 GB |
+| sherpa-onnx create+decode | 1.768 (1.462 + 0.306) | 0.437 | — |
+
+Reading: zstt is ~3x faster end-to-end than sherpa-onnx on this model,
+mostly because sherpa's session creation costs 1.46 s while our mmap load
+is ~50 ms. Decode-only, sherpa's MLAS kernels still lead (~0.31 s vs ~0.54 s
+of compute here). The q8 GGUF halves RSS and slightly beats the `.pt` load
+on wall time (quarter weight traffic in the logits GEMV); its lm_head is
+deduplicated against the tied embedding at export.
