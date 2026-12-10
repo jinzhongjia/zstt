@@ -2353,7 +2353,7 @@ fn packedGemvTask(ctx: *PackedGemvCtx, p: usize) void {
 fn packedGemv(a: []const f32, pdata: []const f32, out: []f32, kdim: usize, n: usize, alpha: f32) void {
     const work = @as(u128, kdim) * n;
     const panels = (n + panel_cols - 1) / panel_cols;
-    if (work < (1 << 17) or panels < 2) {
+    if (work < (1 << 16) or panels < 2) {
         packedGemvSerial(a, pdata, out, kdim, n, alpha);
         return;
     }
