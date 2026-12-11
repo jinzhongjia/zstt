@@ -1372,10 +1372,19 @@ const Range = struct { start: usize, end: usize };
 fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize, search_span: usize) ![]Range {
     var ranges: std.ArrayList(Range) = .empty;
     defer ranges.deinit(alloc);
+    const min_tail = @max(@as(usize, 1600), max_len / 6);
     var start: usize = 0;
     while (start < samples.len) {
         var end = @min(start + max_len, samples.len);
         if (end < samples.len) {
+            // Do not leave a tiny final decoder input after this cut. Move the
+            // search endpoint early enough that the remainder can stand on its
+            // own; otherwise equal-energy audio degenerates into max_len plus
+            // a very short trailing chunk.
+            if (samples.len - end < min_tail and samples.len > min_tail) {
+                const latest_allowed = samples.len - min_tail;
+                if (latest_allowed > start) end = @min(end, latest_allowed);
+            }
             const search_start = @max(start + 1, end -| search_span);
             var best = end;
             var best_rms: f32 = std.math.inf(f32);
@@ -1384,7 +1393,10 @@ fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize,
                 var ss: f32 = 0;
                 for (samples[pos .. pos + 1600]) |v| ss += v * v;
                 const rms = @sqrt(ss / 1600.0);
-                if (rms < best_rms) {
+                // Equal-energy candidates should prefer the latest permissible
+                // cut. Otherwise uniform audio is split at the beginning of
+                // the search window rather than near the architecture limit.
+                if (rms <= best_rms) {
                     best_rms = rms;
                     best = pos;
                 }
@@ -2946,6 +2958,24 @@ pub fn cCreateFromMemory(
     out_engine: *?*CEngine,
 ) i32 {
     return zstt_engine_create_from_memory(cfg_ptr, cfg_len, w_ptr, w_len, tok_ptr, tok_len, out_engine);
+}
+
+test "splitSegments avoids tiny equal-energy tails" {
+    const a = std.testing.allocator;
+    const sr: usize = 16000;
+    const max_len = 30 * sr;
+    const total = 31 * sr;
+    const samples = try a.alloc(f32, total);
+    defer a.free(samples);
+    @memset(samples, 0.25);
+    const ranges = try splitSegments(a, samples, 30 * sr, 5 * sr);
+    defer a.free(ranges);
+    try std.testing.expectEqual(@as(usize, 2), ranges.len);
+    const first_len = ranges[0].end - ranges[0].start;
+    const tail_len = ranges[1].end - ranges[1].start;
+    try std.testing.expect(first_len <= max_len);
+    try std.testing.expect(first_len >= 25 * sr);
+    try std.testing.expect(tail_len >= 5 * sr);
 }
 
 test "splitSegments cuts long audio inside silence gaps" {
