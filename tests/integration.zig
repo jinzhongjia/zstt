@@ -606,3 +606,44 @@ test "c abi from memory" {
     zstt.engine.cFreeText(out_text);
     try std.testing.expectEqualStrings("0.1.0", zstt.version);
 }
+
+test "zpack toy model conversion, strict parse and transcription" {
+    if (comptime @import("builtin").os.tag == .freestanding) return;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyWhisper(alloc);
+
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dir = ".zig-cache/zstt-zpack-toy-model";
+    const out_path = ".zig-cache/zstt-zpack-toy.zpack";
+    std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/config.json", .data = toy.config });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/model.safetensors", .data = toy.weights });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/tokenizer.json", .data = toy.tokenizer });
+
+    try zstt.engine.packPath(io, alloc, dir, out_path, .q4_0);
+    var eng = try zstt.engine.loadFromPath(io, alloc, out_path, .{ .threads = 1, .max_new_tokens = 8 });
+    const samples = try sineSamples(alloc);
+    _ = try zstt.engine.transcribe(&eng, samples, 16000, "auto");
+
+    const packed_bytes = try zstt.platform.readFileAlloc(io, alloc, out_path);
+    var table = zstt.safetensors.TensorTable.init(alloc);
+    defer table.deinit();
+    const parsed = try zstt.zpack.parseIntoTable(alloc, packed_bytes, &table);
+    try std.testing.expect(zstt.zpack.verifyPayloads(&parsed));
+    try std.testing.expect(parsed.blob("config.json") != null);
+    try std.testing.expect(parsed.blob("tokenizer.json") != null);
+
+    const bad_magic = try alloc.dupe(u8, packed_bytes);
+    bad_magic[0] ^= 1;
+    var bad_table = zstt.safetensors.TensorTable.init(alloc);
+    defer bad_table.deinit();
+    try std.testing.expectError(error.InvalidHeader, zstt.zpack.parseIntoTable(alloc, bad_magic, &bad_table));
+
+    var trunc_table = zstt.safetensors.TensorTable.init(alloc);
+    defer trunc_table.deinit();
+    try std.testing.expectError(error.InvalidHeader, zstt.zpack.parseIntoTable(alloc, packed_bytes[0 .. packed_bytes.len - 1], &trunc_table));
+}
