@@ -521,8 +521,10 @@ pub fn fromTokenList(alloc: std.mem.Allocator, tokens: []const []const u8, merge
     var tok = try emptyTokenizer(alloc);
     errdefer tok.deinit();
     tok.byte_level = true;
+    const token_copies = alloc.alloc([]const u8, tokens.len) catch return error.OutOfMemory;
     for (tokens, 0..) |t, idx| {
         const copy = try alloc.dupe(u8, t);
+        token_copies[idx] = copy;
         tok.vocab.put(copy, @intCast(idx)) catch return error.OutOfMemory;
     }
     for (merges_strs, 0..) |m, idx| {
@@ -538,6 +540,9 @@ pub fn fromTokenList(alloc: std.mem.Allocator, tokens: []const []const u8, merge
         }
     }
     try finishByIdTable(alloc, &tok, tok.vocab);
+    if (tok.tokens_by_id.len == token_copies.len) {
+        for (token_copies, 0..) |copy, idx| tok.tokens_by_id[idx] = copy;
+    }
     return tok;
 }
 
