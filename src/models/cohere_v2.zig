@@ -621,7 +621,8 @@ pub fn transcribe(
     // visit. In particular, do not allocate the checkpoint's full 4096-pos
     // cache for a typical bounded greedy decode (the full model's cache is
     // otherwise 128 MiB per transcription).
-    const needed_pos = prompt.len + @as(usize, params.max_new_tokens);
+    const max_new = common.generationNewTokenCap(params, prompt.len);
+    const needed_pos = prompt.len + max_new;
     const max_pos: usize = @min(@as(usize, cfg.max_position_embeddings), needed_pos);
     if (max_pos < prompt.len) return error.InvalidConfig;
     const bridged = try alloc.alloc(f32, enc.len * text_d);
@@ -740,8 +741,8 @@ pub fn transcribe(
     for (prompt) |pid| try ctx.run(pid, logits);
     var out_ids: std.ArrayList(u32) = .empty;
     errdefer out_ids.deinit(alloc);
-    var step: u32 = 0;
-    while (step < params.max_new_tokens and pos < max_pos) : (step += 1) {
+    var step: usize = 0;
+    while (step < max_new and pos < max_pos) : (step += 1) {
         common.applySuppress(logits, params, step == 0);
         common.applyNoRepeatNgram(logits, history.items, params.no_repeat_ngram);
         const next = common.argmaxPenalty(logits, history.items, params.repetition_penalty);
