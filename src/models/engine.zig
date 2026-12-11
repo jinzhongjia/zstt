@@ -1233,7 +1233,8 @@ fn transcribeInternal(self: *Engine, samples_in: []const f32, sample_rate: u32, 
         break :blk null;
     };
     if (seg_len) |sl| {
-        const ranges = try splitSegments(alloc, samples, sl);
+        const search_span: usize = if (self.config.family == .cohere_asr_v2) 5 * 16000 else sl / 3;
+        const ranges = try splitSegments(alloc, samples, sl, search_span);
         return transcribeChunksParallel(self, alloc, samples, ranges, lang);
     }
     return transcribeSegment(self, alloc, samples, lang, self.alloc, 0);
@@ -1241,14 +1242,14 @@ fn transcribeInternal(self: *Engine, samples_in: []const f32, sample_rate: u32, 
 
 const Range = struct { start: usize, end: usize };
 
-fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize) ![]Range {
+fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize, search_span: usize) ![]Range {
     var ranges: std.ArrayList(Range) = .empty;
     defer ranges.deinit(alloc);
     var start: usize = 0;
     while (start < samples.len) {
         var end = @min(start + max_len, samples.len);
         if (end < samples.len) {
-            const search_start = @max(start + 1, end -| max_len / 3);
+            const search_start = @max(start + 1, end -| search_span);
             var best = end;
             var best_rms: f32 = std.math.inf(f32);
             var pos = search_start;
@@ -1336,10 +1337,27 @@ fn transcribeChunksParallel(self: *Engine, alloc: std.mem.Allocator, samples: []
     for (results) |piece| {
         const t = std.mem.trim(u8, piece, " \t\r\n");
         if (t.len == 0) continue;
-        if (out.items.len > 0) try out.append(alloc, ' ');
+        if (out.items.len > 0 and needsAsciiJoinSpace(out.items, t)) try out.append(alloc, ' ');
         try out.appendSlice(alloc, t);
     }
     return try trimText(self.alloc, out.items);
+}
+
+
+fn isCjkByteSequenceEnd(text: []const u8) bool {
+    if (text.len < 3) return false;
+    const b0 = text[text.len - 3];
+    return b0 >= 0xE3 and b0 <= 0xE9;
+}
+
+fn isCjkByteSequenceStart(text: []const u8) bool {
+    if (text.len < 3) return false;
+    const b0 = text[0];
+    return b0 >= 0xE3 and b0 <= 0xE9;
+}
+
+fn needsAsciiJoinSpace(left: []const u8, right: []const u8) bool {
+    return !isCjkByteSequenceEnd(left) and !isCjkByteSequenceStart(right);
 }
 
 fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f32, lang: []const u8, result_alloc: std.mem.Allocator, inner_threads: u32) ![]const u8 {
@@ -2518,7 +2536,7 @@ test "splitSegments cuts long audio inside silence gaps" {
         const in_gap = (i % (speech + gap)) >= speech;
         v.* = if (in_gap) 0 else 0.5 * @sin(@as(f32, @floatFromInt(i)) * 0.3);
     }
-    const ranges = try splitSegments(a, samples, 30 * sr);
+    const ranges = try splitSegments(a, samples, 30 * sr, 10 * sr);
     defer a.free(ranges);
     try std.testing.expect(ranges.len >= 3);
     try std.testing.expectEqual(@as(usize, total), ranges[ranges.len - 1].end);
