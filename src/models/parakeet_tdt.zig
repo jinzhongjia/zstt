@@ -120,6 +120,84 @@ pub const ParakeetModel = struct {
     joint_b: []const f32,
 };
 
+fn expectMat(v: dt.TensorView, rows: usize, cols: usize) LoadError!void {
+    if (v.ndim != 2 or v.dim(0) != rows or v.dim(1) != cols) return error.DimensionMismatch;
+}
+
+fn expectConv1x1(v: dt.TensorView, rows: usize, cols: usize) LoadError!void {
+    if (v.ndim != 3 or v.dim(0) != rows or v.dim(1) != cols or v.dim(2) != 1) return error.DimensionMismatch;
+}
+
+fn expectLen(x: []const f32, n: usize) LoadError!void {
+    if (x.len != n) return error.DimensionMismatch;
+}
+
+fn expectOptLen(x: ?[]const f32, n: usize) LoadError!void {
+    if (x) |v| try expectLen(v, n);
+}
+
+fn validateModelShapes(m: *const ParakeetModel) LoadError!void {
+    const cfg = m.cfg;
+    const d: usize = cfg.d_model;
+    const ff: usize = cfg.intermediate;
+    const dh: usize = cfg.decoder_hidden;
+    const vocab: usize = cfg.vocab_size;
+    const ndur: usize = cfg.num_durations;
+    if (ff == 0 or dh == 0 or vocab == 0 or ndur == 0) return error.InvalidConfig;
+    for (m.layers) |layer| {
+        try expectLen(layer.norm_ff1_w, d);
+        try expectLen(layer.norm_ff1_b, d);
+        try expectMat(layer.ff1_w1, ff, d);
+        try expectMat(layer.ff1_w2, d, ff);
+        try expectOptLen(layer.ff1_b1, ff);
+        try expectOptLen(layer.ff1_b2, d);
+        try expectLen(layer.norm_att_w, d);
+        try expectLen(layer.norm_att_b, d);
+        try expectMat(layer.q_w, d, d);
+        try expectMat(layer.k_w, d, d);
+        try expectMat(layer.v_w, d, d);
+        try expectMat(layer.o_w, d, d);
+        try expectMat(layer.relk_w, d, d);
+        try expectOptLen(layer.q_b, d);
+        try expectOptLen(layer.k_b, d);
+        try expectOptLen(layer.v_b, d);
+        try expectOptLen(layer.o_b, d);
+        try expectLen(layer.bias_u, d);
+        try expectLen(layer.bias_v, d);
+        try expectLen(layer.norm_conv_w, d);
+        try expectLen(layer.norm_conv_b, d);
+        try expectConv1x1(layer.conv_pw1_w, 2 * d, d);
+        try expectConv1x1(layer.conv_pw2_w, d, d);
+        try expectOptLen(layer.conv_pw1_b, 2 * d);
+        try expectOptLen(layer.conv_pw2_b, d);
+        try expectLen(layer.conv_dw_w, d * cfg.conv_kernel);
+        try expectOptLen(layer.conv_dw_b, d);
+        try expectLen(layer.bn_scale, d);
+        try expectLen(layer.bn_shift, d);
+        try expectLen(layer.norm_ff2_w, d);
+        try expectLen(layer.norm_ff2_b, d);
+        try expectMat(layer.ff2_w1, ff, d);
+        try expectMat(layer.ff2_w2, d, ff);
+        try expectOptLen(layer.ff2_b1, ff);
+        try expectOptLen(layer.ff2_b2, d);
+        try expectLen(layer.norm_out_w, d);
+        try expectLen(layer.norm_out_b, d);
+    }
+    try expectMat(m.enc_proj_w, dh, d);
+    try expectLen(m.enc_proj_b, dh);
+    try expectMat(m.embed, vocab, dh);
+    try expectMat(m.dec_proj_w, dh, dh);
+    try expectLen(m.dec_proj_b, dh);
+    try expectMat(m.joint_w, vocab + ndur, dh);
+    try expectLen(m.joint_b, vocab + ndur);
+    for (m.lstm_layers) |layer| {
+        try expectMat(layer.w_ih, 4 * dh, dh);
+        try expectMat(layer.w_hh, 4 * dh, dh);
+        try expectLen(layer.b_ih, 4 * dh);
+        try expectLen(layer.b_hh, 4 * dh);
+    }
+}
+
 fn foldBatchNorm(alloc: std.mem.Allocator, weight: []const f32, bias: []const f32, mean: []const f32, varr: []const f32, eps: f32) LoadError!struct { scale: []const f32, shift: []const f32 } {
     const n = weight.len;
     const scale = try alloc.alloc(f32, n);
@@ -147,6 +225,7 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         const bnb = try reqF32P(table, alloc, cp, "norm.bias");
         const bnm = try reqF32P(table, alloc, cp, "norm.running_mean");
         const bnrv = try reqF32P(table, alloc, cp, "norm.running_var");
+        if (bnw.len != cfg.d_model or bnb.len != cfg.d_model or bnm.len != cfg.d_model or bnrv.len != cfg.d_model) return error.DimensionMismatch;
         const folded = try foldBatchNorm(alloc, bnw, bnb, bnm, bnrv, bn_eps);
         layers[i] = .{
             .norm_ff1_w = try reqF32P(table, alloc, p, "norm_feed_forward1.weight"),
@@ -214,7 +293,7 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         sub_pw_w[si] = try reqF32(table, alloc, try fmtAlloc(alloc, "encoder.subsampling.layers.{d}.weight", .{pw_idx[si]}));
         sub_pw_b[si] = try reqF32(table, alloc, try fmtAlloc(alloc, "encoder.subsampling.layers.{d}.bias", .{pw_idx[si]}));
     }
-    return .{
+    const model = ParakeetModel{
         .cfg = cfg,
         .sub_conv_w = try reqF32(table, alloc, "encoder.subsampling.layers.0.weight"),
         .sub_conv_b = try reqF32(table, alloc, "encoder.subsampling.layers.0.bias"),
@@ -235,6 +314,8 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         .joint_w = try reqView(table, "joint.head.weight"),
         .joint_b = try reqF32(table, alloc, "joint.head.bias"),
     };
+    try validateModelShapes(&model);
+    return model;
 }
 
 fn dumpStats(tag: []const u8, x: []const f32) void {
@@ -324,7 +405,7 @@ fn encode(
     var scr = EncScratch{
         .x = try alloc.alloc(f32, t_len * d),
         .hbuf = try alloc.alloc(f32, t_len * d),
-        .ff_mid = try alloc.alloc(f32, t_len * ff),
+        .ff_mid = try alloc.alloc(f32, t_len * @max(ff, 2 * d)),
         .ff_out = try alloc.alloc(f32, t_len * d),
         .qbuf = try alloc.alloc(f32, t_len * d),
         .kbuf = try alloc.alloc(f32, t_len * d),
@@ -550,7 +631,7 @@ pub fn transcribe(
 
     var ids: std.ArrayList(u32) = .empty;
     errdefer ids.deinit(alloc);
-    const max_steps: usize = @as(usize, cfg.max_symbols_per_step) * t_len + 1;
+    const max_steps: usize = (@as(usize, cfg.max_symbols_per_step) * t_len) -| 1;
     var frame: usize = 0;
     var steps: usize = 0;
     while (frame < t_len and steps < max_steps) {

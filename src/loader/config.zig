@@ -436,7 +436,7 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
                 .d_model = try uintAny(ec, &.{ "hidden_size", "d_model" }, 0),
                 .encoder_layers = try uintAny(ec, &.{ "num_hidden_layers", "encoder_layers", "num_layers" }, 0),
                 .encoder_heads = try uintAny(ec, &.{ "num_attention_heads", "encoder_attention_heads" }, 0),
-                .intermediate = try uintAny(ec, &.{"intermediate_size"}, 0),
+                .intermediate = try uintAny(ec, &.{"intermediate_size"}, 4096),
                 .conv_kernel = try uintAny(ec, &.{"conv_kernel_size"}, 9),
                 .subsample_channels = try uintAny(ec, &.{"subsampling_conv_channels"}, 256),
                 .subsample_kernel = try uintAny(ec, &.{"subsampling_conv_kernel_size"}, 3),
@@ -475,8 +475,8 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
                     pc.num_durations = n;
                 }
             }
-            if (pc.d_model == 0 or pc.encoder_layers == 0 or pc.vocab_size == 0 or pc.decoder_hidden == 0 or pc.decoder_layers == 0) return error.InvalidConfig;
-            if (pc.encoder_heads == 0 or pc.d_model % pc.encoder_heads != 0) return error.InvalidConfig;
+            if (pc.d_model == 0 or pc.encoder_layers == 0 or pc.vocab_size == 0 or pc.decoder_hidden == 0 or pc.decoder_layers == 0 or pc.intermediate == 0) return error.InvalidConfig;
+            if (pc.encoder_heads == 0 or pc.d_model % pc.encoder_heads != 0 or pc.conv_kernel == 0 or pc.max_symbols_per_step == 0) return error.InvalidConfig;
             if (pc.blank_id >= pc.vocab_size) return error.InvalidConfig;
             cfg.parakeet = pc;
             cfg.frontend.n_mels = pc.n_mels;
