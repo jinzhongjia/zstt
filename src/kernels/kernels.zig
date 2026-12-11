@@ -151,8 +151,63 @@ fn dotRowQ8Vec(w: dt.TensorView, row: usize, x: []const f32, k: usize) f32 {
     return @reduce(.Add, acc0 + acc1);
 }
 
+/// Vectorized dequantize of one q4_0 block (18 bytes -> 32 f32 values).
+/// Values are bit-identical to the scalar dt.dequantQ4_0 layout: low nibbles
+/// cover elements 0..15 and high nibbles cover elements 16..31.
+fn dequantQ4Vec(block: []const u8, out: []f32) void {
+    const V = @Vector(16, f32);
+    const VI = @Vector(16, i32);
+    const VU8 = @Vector(16, u8);
+    const scale: f32 = f16ToF32Fast(std.mem.readInt(u16, block[0..2], .little));
+    const sv: V = @splat(scale);
+    const raw: VU8 = @bitCast(block[2..][0..16].*);
+    const lo_u = raw & @as(VU8, @splat(0x0F));
+    const hi_u = raw >> @as(VU8, @splat(4));
+    const eight: VI = @splat(8);
+    const lo_i: VI = @as(VI, @intCast(lo_u)) - eight;
+    const hi_i: VI = @as(VI, @intCast(hi_u)) - eight;
+    out[0..16].* = @as(V, @floatFromInt(lo_i)) * sv;
+    out[16..32].* = @as(V, @floatFromInt(hi_i)) * sv;
+}
+
+/// Fused dequant+FMA dot for one q4_0 weight row. q4_0 stores the low
+/// nibbles for elements 0..15 and the high nibbles for elements 16..31 in
+/// each 16-byte payload, so the two halves are accumulated independently.
+fn dotRowQ4Vec(w: dt.TensorView, row: usize, x: []const f32, k: usize) f32 {
+    const V = @Vector(16, f32);
+    const VI = @Vector(16, i32);
+    const VU8 = @Vector(16, u8);
+    var acc0: V = @splat(0);
+    var acc1: V = @splat(0);
+    const blocks_per_row = k / 32;
+    const row_bytes = blocks_per_row * 18;
+    const base = row * row_bytes;
+    const nib_mask: VU8 = @splat(0x0F);
+    const shift4: VU8 = @splat(4);
+    const eight: VI = @splat(8);
+    for (0..blocks_per_row) |bidx| {
+        const blk = w.bytes[base + bidx * 18 ..][0..18];
+        const scale: f32 = f16ToF32Fast(std.mem.readInt(u16, blk[0..2], .little));
+        const sv: V = @splat(scale);
+        const raw: VU8 = @bitCast(blk[2..][0..16].*);
+        const lo_u = raw & nib_mask;
+        const hi_u = raw >> shift4;
+        const lo_i: VI = @as(VI, @intCast(lo_u)) - eight;
+        const hi_i: VI = @as(VI, @intCast(hi_u)) - eight;
+        const lo_f = @as(V, @floatFromInt(lo_i)) * sv;
+        const hi_f = @as(V, @floatFromInt(hi_i)) * sv;
+        const xb = bidx * 32;
+        const xlo: V = x[xb..][0..16].*;
+        const xhi: V = x[xb + 16 ..][0..16].*;
+        acc0 = @mulAdd(V, xlo, lo_f, acc0);
+        acc1 = @mulAdd(V, xhi, hi_f, acc1);
+    }
+    return @reduce(.Add, acc0 + acc1);
+}
+
 fn dotRowQuantImpl(comptime vec: bool, w: dt.TensorView, row: usize, x: []const f32, k: usize) f32 {
     if (vec and w.dtype == .q8_0) return dotRowQ8Vec(w, row, x, k);
+    if (vec and w.dtype == .q4_0) return dotRowQ4Vec(w, row, x, k);
     var acc: f32 = 0;
     var buf: [256]f32 = undefined;
     const bi = w.dtype.blockInfo() orelse unreachable;
@@ -603,7 +658,7 @@ pub fn matMulBlockQ4_0(a: []const f32, k: usize, n: usize, w: dt.TensorView, bia
             const dst = scratch[jc * k ..][0..k];
             const base = (c + jc) * blocks_per_row * 18;
             for (0..blocks_per_row) |bidx| {
-                dt.dequantQ4_0(w.bytes[base + bidx * 18 ..][0..18], dst[bidx * 32 ..][0..32]);
+                dequantQ4Vec(w.bytes[base + bidx * 18 ..][0..18], dst[bidx * 32 ..][0..32]);
             }
         }
         const wf: []align(1) const f32 = @ptrCast(scratch);
@@ -1265,6 +1320,20 @@ test "q8 panel matmul matches scalar reference on subranges" {
 
 test "q4 panel matmul matches scalar reference" {
     const alloc = std.testing.allocator;
+    // dequantQ4Vec must be bit-identical to the scalar reference, including
+    // negative and subnormal scales.
+    {
+        var blk: [18]u8 = undefined;
+        for (0..16) |i| blk[2 + i] = @intCast(((i * 5 + 3) & 0x0F) | (((i * 11 + 7) & 0x0F) << 4));
+        inline for ([_]u16{ 0x3C00, 0xBC00, 0x0001 }) |scale_bits| {
+            std.mem.writeInt(u16, blk[0..2], scale_bits, .little);
+            var fast: [32]f32 = undefined;
+            var slow: [32]f32 = undefined;
+            dequantQ4Vec(blk[0..], fast[0..]);
+            dt.dequantQ4_0(blk[0..], slow[0..]);
+            try std.testing.expectEqualSlices(f32, slow[0..], fast[0..]);
+        }
+    }
     const rows = 9;
     const k = 64;
     const n = 7;
@@ -1304,6 +1373,14 @@ test "q4 panel matmul matches scalar reference" {
                 try std.testing.expectEqual(@as(f32, 9e9), got[idx]);
             }
         }
+    }
+    // Single-row decode uses the fused q4 GEMV path rather than panels.
+    for (0..n) |c| {
+        var fast: f32 = 0;
+        var slow: f32 = 0;
+        matVecRowVec(w, a[0..k], bias, &fast, c);
+        matVecRowScalar(w, a[0..k], bias, &slow, c);
+        try std.testing.expectApproxEqAbs(slow, fast, 1e-4);
     }
 }
 
