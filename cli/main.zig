@@ -342,6 +342,7 @@ fn cmdServe(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []con
         .max_new_tokens = opts.max_tokens,
         .trim_padding = opts.trim_padding and !opts.full_padding,
         .use_gpu = !opts.no_gpu,
+        .cohere_mode = opts.mode,
     });
     var stdin_buf: [4096]u8 = undefined;
     const stdin_file: std.Io.File = .stdin();

@@ -118,7 +118,7 @@ fn foldBatchNorm(
     const beta = try loadF32Field(alloc, table, prefix, "conv.batch_norm.bias");
     const mean = try loadF32Field(alloc, table, prefix, "conv.batch_norm.running_mean");
     const varr = try loadF32Field(alloc, table, prefix, "conv.batch_norm.running_var");
-    if (dw_w.len != channels * kernel) return error.DimensionMismatch;
+    if (dw_w.len != channels * kernel or dw_b.len != channels or gamma.len != channels or beta.len != channels or mean.len != channels or varr.len != channels) return error.DimensionMismatch;
     const eps_bn: f32 = 1e-5;
     const w = try alloc.alloc(f32, dw_w.len);
     const b = try alloc.alloc(f32, channels);
