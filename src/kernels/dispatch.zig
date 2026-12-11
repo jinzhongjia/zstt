@@ -141,6 +141,10 @@ fn matMulBlockFn(ctx: *MatMulBlockCtx, block: usize) void {
         const c0 = block * ctx.block_cols;
         const c1 = @min(c0 + ctx.block_cols, ctx.n);
         kern.matMulBlockQ8_0(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
+    } else if (ctx.w.dtype == .q4_0) {
+        const c0 = block * ctx.block_cols;
+        const c1 = @min(c0 + ctx.block_cols, ctx.n);
+        kern.matMulBlockQ4_0(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
     } else {
         const c0 = block * f32_block_cols;
         const c1 = @min(c0 + f32_block_cols, ctx.n);
@@ -195,10 +199,10 @@ pub fn matMulPar(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]
     if (vulkan.shouldUse(rows0, k, n)) {
         var done = false;
         if (w.dtype == .f32) {
-            const wf: []const align(1) f32 = @ptrCast(w.bytes[0 .. n * k * 4]);
-            done = vulkan.gemm(std.heap.page_allocator, a[0..rows0 * k], wf, out[0..rows0 * n], rows0, k, n);
+            const wf: []align(1) const f32 = @ptrCast(w.bytes[0 .. n * k * 4]);
+            done = vulkan.gemm(std.heap.page_allocator, a[0 .. rows0 * k], wf, out[0 .. rows0 * n], rows0, k, n);
         } else if (w.dtype == .bf16) {
-            done = vulkan.gemmBf16(std.heap.page_allocator, a[0..rows0 * k], w.bytes, out[0..rows0 * n], rows0, k, n);
+            done = vulkan.gemmBf16(std.heap.page_allocator, a[0 .. rows0 * k], w.bytes, out[0 .. rows0 * n], rows0, k, n);
         }
         if (done) {
             if (bias) |b| {
@@ -248,12 +252,16 @@ pub fn matMulPar(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]
         pool.parRows(MatMulBlockCtx, &bctx, blocks, threads, matMulBlockFn);
         return;
     }
-    if (w.dtype == .q8_0 and useSimd()) {
+    if ((w.dtype == .q8_0 or w.dtype == .q4_0) and useSimd()) {
         // Panel path: each weight dequantized once per column block, then
         // the f32 tile cascade runs over all activation rows.
         const block_cols = kern.q8PanelCols(k);
         if (work < (1 << 21)) {
-            kern.matMulBlockQ8_0(a, k, n, w, bias, out, 0, rows, 0, n);
+            if (w.dtype == .q8_0) {
+                kern.matMulBlockQ8_0(a, k, n, w, bias, out, 0, rows, 0, n);
+            } else {
+                kern.matMulBlockQ4_0(a, k, n, w, bias, out, 0, rows, 0, n);
+            }
             return;
         }
         var bctx = MatMulBlockCtx{ .a = a, .k = k, .n = n, .w = w, .bias = bias, .out = out, .rows = rows, .block_cols = block_cols };
@@ -281,6 +289,10 @@ pub fn matMul(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]con
     }
     if (w.dtype == .q8_0 and useSimd()) {
         kern.matMulBlockQ8_0(a, k, n, w, bias, out, 0, rows, 0, n);
+        return;
+    }
+    if (w.dtype == .q4_0 and useSimd()) {
+        kern.matMulBlockQ4_0(a, k, n, w, bias, out, 0, rows, 0, n);
         return;
     }
     for (0..rows) |i| {
@@ -406,11 +418,13 @@ const Conv2dCtx = struct {
 
 fn conv2dOcFn(ctx: *Conv2dCtx, oc: usize) void {
     kern.conv2dOcS2P1(
-        ctx.out[oc * ctx.h_out * ctx.w_out ..][0..ctx.h_out * ctx.w_out],
+        ctx.out[oc * ctx.h_out * ctx.w_out ..][0 .. ctx.h_out * ctx.w_out],
         ctx.inp,
-        ctx.w[oc * ctx.cin * 9 ..][0..ctx.cin * 9],
+        ctx.w[oc * ctx.cin * 9 ..][0 .. ctx.cin * 9],
         if (ctx.bias) |b| b[oc] else 0,
-        ctx.cin, ctx.h_in, ctx.w_in,
+        ctx.cin,
+        ctx.h_in,
+        ctx.w_in,
     );
 }
 

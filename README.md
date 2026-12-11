@@ -50,16 +50,25 @@ Requires Zig 0.17.1.
 zig build test
 zig build -Doptimize=ReleaseFast
 
-./zig-out/bin/zstt transcribe --model <model-dir|model.gguf|onnx-dir> --audio <audio.wav>
+./zig-out/bin/zstt transcribe --model <model-dir|model.gguf|model.zpack|onnx-dir> --audio <audio.wav>
 ```
 
 Other commands:
 
 ```sh
-./zig-out/bin/zstt inspect --model <model-dir|model.gguf>
+./zig-out/bin/zstt inspect --model <model-dir|model.gguf|model.zpack>
 ./zig-out/bin/zstt quantize --model <model-dir> --out model.gguf
+./zig-out/bin/zstt convert --model <model-dir> --out model.zpack --quant q4
 ./zig-out/bin/zstt serve --model <model-dir>
 ```
+
+`convert` writes ZSTT's optional `.zpack` single-file format. It embeds the
+config/tokenizer blobs, keeps tensor payloads 64-byte aligned for mmap loading,
+and uses q4_0 blocks by default for small artifacts. X-ASR ONNX directories are
+repacked as executable slim ONNX graphs plus external quantized initializers,
+not as opaque blobs. Use `--quant q8` for a larger accuracy margin or
+`f16`/`bf16`/`f32` for dense output. `verify` checks the structural directory
+and all payload CRC32s. See [docs/ZPACK.md](docs/ZPACK.md).
 
 Useful CLI options include `--threads N`, `--lang auto|xx`, `--mode verbatim|clean` (Cohere), `--max-tokens N`, `--hotword <text>` (repeatable, where supported), `--hotword-boost N`, `--trim-padding`, `--no-gpu`, and `--debug`.
 

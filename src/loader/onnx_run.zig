@@ -4,6 +4,7 @@
 const std = @import("std");
 pub const onnx = @import("onnx.zig");
 const dt = @import("dtype.zig");
+const st = @import("safetensors.zig");
 const dispatch = @import("../kernels/dispatch.zig");
 const pool = @import("../kernels/pool.zig");
 
@@ -165,6 +166,88 @@ const PackKeyCtx = struct {
     }
 };
 
+const QuantUseScan = struct {
+    count: usize = 0,
+    ok: bool = true,
+};
+
+fn scanQuantUseNodes(nodes: []const onnx.Node, name: []const u8, scan: *QuantUseScan) void {
+    if (!scan.ok) return;
+    for (nodes) |node| {
+        for (node.outputs) |output| {
+            if (std.mem.eql(u8, output, name)) {
+                scan.ok = false;
+                return;
+            }
+        }
+        for (node.inputs, 0..) |input, input_index| {
+            if (!std.mem.eql(u8, input, name)) continue;
+            if (!std.mem.eql(u8, node.op, "MatMul") or input_index != 1) {
+                scan.ok = false;
+                return;
+            }
+            scan.count += 1;
+        }
+        var ait = node.attrs.valueIterator();
+        while (ait.next()) |attr| {
+            if (attr.* == .g) {
+                // Be conservative about ONNX scoping: a same-named branch-local
+                // initializer/input/output may shadow the outer tensor, and any
+                // non-MatMul capture would make dense semantics observable.
+                for (attr.g.initializers) |tp| if (std.mem.eql(u8, tp.name, name)) {
+                    scan.ok = false;
+                    return;
+                };
+                for (attr.g.inputs) |vi| if (std.mem.eql(u8, vi.name, name)) {
+                    scan.ok = false;
+                    return;
+                };
+                for (attr.g.outputs) |vi| if (std.mem.eql(u8, vi.name, name)) {
+                    scan.ok = false;
+                    return;
+                };
+                scanQuantUseNodes(attr.g.nodes, name, scan);
+                if (!scan.ok) return;
+            }
+        }
+    }
+}
+
+/// A quantized external initializer may stay compressed only if every use is
+/// as the right-hand input of a MatMul. Otherwise the runtime materializes it
+/// to fp32 exactly like before; this is a correctness-first optimization gate.
+fn quantUseIsMatMulBOnly(graph: onnx.Graph, name: []const u8) bool {
+    for (graph.outputs) |vi| {
+        if (std.mem.eql(u8, vi.name, name)) return false;
+    }
+    var scan = QuantUseScan{};
+    scanQuantUseNodes(graph.nodes, name, &scan);
+    return scan.ok and scan.count > 0;
+}
+
+fn validQuantExternal(tp: onnx.TensorProto, view: dt.TensorView) bool {
+    if (tp.dtype != 1 or tp.dims.len != 2 or view.ndim != 2) return false;
+    if (view.dtype != .q4_0 and view.dtype != .q8_0) return false;
+    if (view.shape[0] != tp.dims[0] or view.shape[1] != tp.dims[1]) return false;
+    return view.shape[1] % 32 == 0;
+}
+
+fn emptyQuantPlaceholder(alloc: std.mem.Allocator, tp: onnx.TensorProto) LoadError!Tensor {
+    const shape = alloc.dupe(usize, tp.dims) catch return error.OutOfMemory;
+    errdefer alloc.free(shape);
+    const data = alloc.alloc(f32, 0) catch return error.OutOfMemory;
+    return .{ .shape = shape, .kind = .{ .f32 = data }, .owned = true };
+}
+
+pub const ExternalInits = struct {
+    /// Value copy of the engine tensor table. TensorTable itself is a small
+    /// handle to the shared StringHashMap; copying it here avoids a
+    /// self-referential pointer into the movable Engine value.
+    table: st.TensorTable,
+    /// Namespace prefix such as "xasr/encoder/".
+    prefix: []const u8,
+};
+
 pub const Session = struct {
     alloc: std.mem.Allocator,
     /// Backs every tensor produced while executing nodes. Operator outputs
@@ -184,6 +267,7 @@ pub const Session = struct {
     initialized: bool = false,
     /// Requested worker count for tensor kernels; 0 uses the pool default.
     threads: usize = 0,
+    external_inits: ?ExternalInits = null,
 
     // Pre-bound graph: every tensor name (initializer, graph input/output,
     // node input/output) owns a stable slot index resolved once in start().
@@ -204,6 +288,10 @@ pub const Session = struct {
         persistent: bool = false,
         // Tensor was produced by a node and lives in `run_arena`.
         run_owned: bool = false,
+        // Quantized external initializer kept in the model mmap. Present only
+        // when graph analysis proved every use is MatMul input B, so dense fp32
+        // consumers can never observe the placeholder tensor.
+        quant: ?dt.TensorView = null,
     };
 
     pub const BoundNode = struct {
@@ -224,6 +312,17 @@ pub const Session = struct {
             .packed_map = std.HashMap(PackKey, PackedWeight, PackKeyCtx, 80).init(alloc),
             .slot_index = std.StringHashMap(usize).init(alloc),
         };
+    }
+
+    pub fn setExternalInits(self: *Session, table: st.TensorTable, prefix: []const u8) void {
+        self.external_inits = .{ .table = table, .prefix = prefix };
+    }
+
+    fn externalView(self: *Session, name: []const u8) LoadError!?dt.TensorView {
+        const ext = self.external_inits orelse return null;
+        const full = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ ext.prefix, name }) catch return error.OutOfMemory;
+        defer self.alloc.free(full);
+        return ext.table.get(full);
     }
 
     pub fn deinit(self: *Session) void {
@@ -339,11 +438,22 @@ pub const Session = struct {
     pub fn start(self: *Session) LoadError!void {
         if (self.initialized) return;
         for (self.graph.initializers) |tp| {
-            const t = try tensorFromProto(self.alloc, tp);
+            const external: ?dt.TensorView = if (protoHasData(tp)) null else try self.externalView(tp.name);
+            var quant: ?dt.TensorView = null;
+            if (external) |view| {
+                if (validQuantExternal(tp, view) and quantUseIsMatMulBOnly(self.graph, tp.name)) quant = view;
+            }
+            const t = if (quant != null)
+                try emptyQuantPlaceholder(self.alloc, tp)
+            else if (external) |view|
+                try tensorFromExternal(self.alloc, tp, view)
+            else
+                try tensorFromProto(self.alloc, tp);
             const idx = try self.ensureSlot(tp.name);
             self.slots.items[idx].tensor = t;
             self.slots.items[idx].is_init = true;
             self.slots.items[idx].persistent = true;
+            self.slots.items[idx].quant = quant;
             self.keep.put(tp.name, {}) catch return error.OutOfMemory;
         }
         for (self.graph.inputs) |vi| _ = try self.ensureSlot(vi.name);
@@ -420,7 +530,7 @@ pub const Session = struct {
             if (std.mem.eql(u8, op, "MatMul")) {
                 if (node.inputs.len < 2 or node.inputs[1].len == 0) continue;
                 const sl = self.slotByName(node.inputs[1]) orelse continue;
-                if (!sl.is_init) continue;
+                if (!sl.is_init or sl.quant != null) continue;
                 const t = sl.tensor orelse continue;
                 if (t.kind != .f32 or t.shape.len < 2) continue;
                 const k = t.shape[t.shape.len - 2];
@@ -432,7 +542,7 @@ pub const Session = struct {
             } else if (std.mem.eql(u8, op, "Gemm")) {
                 if (node.inputs.len < 2 or node.inputs[1].len == 0) continue;
                 const sl = self.slotByName(node.inputs[1]) orelse continue;
-                if (!sl.is_init) continue;
+                if (!sl.is_init or sl.quant != null) continue;
                 const t = sl.tensor orelse continue;
                 if (t.kind != .f32 or t.shape.len != 2) continue;
                 const tb = attrInt(node, "transB", 0) != 0;
@@ -445,7 +555,7 @@ pub const Session = struct {
                 if (node.inputs.len < 2 or node.inputs[1].len == 0) continue;
                 if (!convIsTrivial1x1(node)) continue;
                 const sl = self.slotByName(node.inputs[1]) orelse continue;
-                if (!sl.is_init) continue;
+                if (!sl.is_init or sl.quant != null) continue;
                 const t = sl.tensor orelse continue;
                 if (t.kind != .f32 or t.shape.len < 2) continue;
                 const co = t.shape[0];
@@ -541,6 +651,11 @@ pub const Session = struct {
         return self.slots.items[@intCast(slot)].is_init;
     }
 
+    fn slotQuant(self: *Session, slot: i32) ?dt.TensorView {
+        if (slot < 0) return null;
+        return self.slots.items[@intCast(slot)].quant;
+    }
+
     fn slotName(self: *Session, slot: i32) []const u8 {
         return self.slots.items[@intCast(slot)].name;
     }
@@ -555,6 +670,28 @@ pub const Session = struct {
         }
     }
 };
+fn protoHasData(tp: onnx.TensorProto) bool {
+    if (tp.raw != null) return true;
+    return switch (tp.dtype) {
+        1 => tp.floats != null,
+        7 => tp.int64s != null or tp.int32s != null,
+        9 => tp.int32s != null,
+        else => false,
+    };
+}
+
+fn tensorFromExternal(alloc: std.mem.Allocator, tp: onnx.TensorProto, view: dt.TensorView) LoadError!Tensor {
+    if (tp.dtype != 1) return error.UnsupportedDtype;
+    if (view.ndim != tp.dims.len) return error.DimensionMismatch;
+    for (tp.dims, 0..) |d, i| {
+        if (view.shape[i] != d) return error.DimensionMismatch;
+    }
+    const shape = alloc.dupe(usize, tp.dims) catch return error.OutOfMemory;
+    errdefer alloc.free(shape);
+    const data = try view.materializeF32(alloc);
+    return .{ .shape = shape, .kind = .{ .f32 = data }, .owned = true };
+}
+
 fn tensorFromProto(alloc: std.mem.Allocator, tp: onnx.TensorProto) LoadError!Tensor {
     const shape = alloc.dupe(usize, tp.dims) catch return error.OutOfMemory;
     errdefer alloc.free(shape);
@@ -2839,6 +2976,183 @@ fn gemmNTPar(a: []const f32, b: []const f32, out: []f32, m: usize, kdim: usize, 
     pool.parRows(GemmNtCtx, &ctx, (m + 3) / 4, parThreads(threads), gemmNtBlock);
 }
 
+const QuantKnCtx = struct {
+    a: []const f32,
+    w: dt.TensorView,
+    out: []f32,
+    m: usize,
+    kdim: usize,
+    n: usize,
+    blocks: usize,
+};
+
+const QuantKnDecoded = struct {
+    values: @Vector(32, f32),
+    scale: f32,
+};
+
+/// Decode integer codes and their scale, but do not yet apply either the
+/// scale or the integer zero offset. The offset is constant for every lane
+/// (8 for q4, 128 for sign-flipped q8); because activation and scale are
+/// scalar within one block, it can be factored out of the k accumulation.
+fn decodeQuantKnBlockVec(comptime dtype: dt.DType, src: []const u8) QuantKnDecoded {
+    const scale_bits = std.mem.readInt(u16, src[0..2], .little);
+    const scale: f32 = @floatCast(@as(f16, @bitCast(scale_bits)));
+    const V32f = @Vector(32, f32);
+    switch (dtype) {
+        .q4_0 => {
+            const packed_nibbles: @Vector(16, u8) = src[2..18].*;
+            const lo = packed_nibbles & @as(@Vector(16, u8), @splat(0x0f));
+            const hi = packed_nibbles >> @as(@Vector(16, u8), @splat(4));
+            const q_u8 = std.simd.join(lo, hi);
+            const qf: V32f = @floatFromInt(q_u8);
+            return .{ .values = qf, .scale = scale };
+        },
+        .q8_0 => {
+            const raw: @Vector(32, u8) = src[2..34].*;
+            // xoring the sign bit maps signed q to unsigned q+128 exactly.
+            // As with q4's +8 bias, the constant subtraction is factored out
+            // of the whole k accumulation instead of happening per lane.
+            const q_u8 = raw ^ @as(@Vector(32, u8), @splat(0x80));
+            const qf: V32f = @floatFromInt(q_u8);
+            return .{ .values = qf, .scale = scale };
+        },
+        else => unreachable,
+    }
+}
+
+fn quantKnOffset(comptime dtype: dt.DType) f32 {
+    return switch (dtype) {
+        .q4_0 => 8,
+        .q8_0 => 128,
+        else => unreachable,
+    };
+}
+
+fn quantKnRowTile(comptime rows: usize, comptime dtype: dt.DType, ctx: *const QuantKnCtx, row0: usize, block: usize) void {
+    const V32f = @Vector(32, f32);
+    const c0 = block * 32;
+    const info = comptime dtype.blockInfo().?;
+    const row_stride = (ctx.n / 32) * info.bytes;
+    var acc: [rows]V32f = undefined;
+    var scaled_sum: [rows]f32 = undefined;
+    inline for (0..rows) |r| {
+        acc[r] = @splat(0);
+        scaled_sum[r] = 0;
+    }
+    for (0..ctx.kdim) |k| {
+        const src = ctx.w.bytes[k * row_stride + block * info.bytes ..][0..info.bytes];
+        const dec = decodeQuantKnBlockVec(dtype, src);
+        inline for (0..rows) |r| {
+            const asc = ctx.a[(row0 + r) * ctx.kdim + k] * dec.scale;
+            scaled_sum[r] += asc;
+            const av: V32f = @splat(asc);
+            acc[r] = @mulAdd(V32f, av, dec.values, acc[r]);
+        }
+    }
+    inline for (0..rows) |r| {
+        const correction: V32f = @splat(quantKnOffset(dtype) * scaled_sum[r]);
+        ctx.out[(row0 + r) * ctx.n + c0 ..][0..32].* = acc[r] - correction;
+    }
+}
+
+/// Four adjacent 32-column blocks for the dominant streaming GEMV case
+/// (M=1). The four independent accumulator chains hide dequantization and FMA
+/// latency, and the four blocks are contiguous within every compressed row.
+fn quantKnGemv4(comptime dtype: dt.DType, ctx: *const QuantKnCtx, block0: usize) void {
+    const V32f = @Vector(32, f32);
+    const info = comptime dtype.blockInfo().?;
+    const row_stride = (ctx.n / 32) * info.bytes;
+    var acc: [4]V32f = undefined;
+    var scaled_sum: [4]f32 = .{ 0, 0, 0, 0 };
+    inline for (0..4) |b| acc[b] = @splat(0);
+    for (0..ctx.kdim) |k| {
+        const row = ctx.w.bytes[k * row_stride ..];
+        const x = ctx.a[k];
+        inline for (0..4) |b| {
+            const block = block0 + b;
+            const src = row[block * info.bytes ..][0..info.bytes];
+            const dec = decodeQuantKnBlockVec(dtype, src);
+            const asc = x * dec.scale;
+            scaled_sum[b] += asc;
+            const av: V32f = @splat(asc);
+            acc[b] = @mulAdd(V32f, av, dec.values, acc[b]);
+        }
+    }
+    inline for (0..4) |b| {
+        const correction: V32f = @splat(quantKnOffset(dtype) * scaled_sum[b]);
+        ctx.out[(block0 + b) * 32 ..][0..32].* = acc[b] - correction;
+    }
+}
+
+fn quantKnGemv1(comptime dtype: dt.DType, ctx: *const QuantKnCtx, block: usize) void {
+    quantKnRowTile(1, dtype, ctx, 0, block);
+}
+
+/// One task covers up to four 32-column blocks. The M=1 fast path keeps four
+/// independent accumulators; wider M uses row tiles per block to bound register
+/// pressure.
+fn quantKnBlock(comptime dtype: dt.DType, ctx: *QuantKnCtx, task: usize) void {
+    const block0 = task * 4;
+    if (ctx.m == 1) {
+        if (block0 + 4 <= ctx.blocks) {
+            quantKnGemv4(dtype, ctx, block0);
+        } else {
+            var block = block0;
+            while (block < ctx.blocks) : (block += 1) quantKnGemv1(dtype, ctx, block);
+        }
+        return;
+    }
+    var block = block0;
+    const end = @min(ctx.blocks, block0 + 4);
+    while (block < end) : (block += 1) {
+        var row: usize = 0;
+        while (row + 4 <= ctx.m) : (row += 4) quantKnRowTile(4, dtype, ctx, row, block);
+        const rem = ctx.m - row;
+        if (rem >= 3) {
+            quantKnRowTile(3, dtype, ctx, row, block);
+            row += 3;
+        }
+        if (ctx.m - row >= 2) {
+            quantKnRowTile(2, dtype, ctx, row, block);
+            row += 2;
+        }
+        if (row < ctx.m) quantKnRowTile(1, dtype, ctx, row, block);
+    }
+}
+
+fn quantKnBlockQ4(ctx: *QuantKnCtx, task: usize) void {
+    quantKnBlock(.q4_0, ctx, task);
+}
+
+fn quantKnBlockQ8(ctx: *QuantKnCtx, task: usize) void {
+    quantKnBlock(.q8_0, ctx, task);
+}
+
+/// Direct quantized A[M,K] x W[K,N] without materializing W. Quantized
+/// zpack tensors are guaranteed rank-2 with N divisible by 32.
+fn matmulQuantKN(a: []const f32, w: dt.TensorView, out: []f32, m: usize, kdim: usize, n: usize, threads: usize) void {
+    const blocks = n / 32;
+    var ctx = QuantKnCtx{ .a = a, .w = w, .out = out, .m = m, .kdim = kdim, .n = n, .blocks = blocks };
+    const tasks = (blocks + 3) / 4;
+    const work = @as(u128, m) * kdim * n;
+    if (work < (1 << 20) or tasks == 1) {
+        for (0..tasks) |b| {
+            switch (w.dtype) {
+                .q4_0 => quantKnBlockQ4(&ctx, b),
+                .q8_0 => quantKnBlockQ8(&ctx, b),
+                else => unreachable,
+            }
+        }
+        return;
+    }
+    switch (w.dtype) {
+        .q4_0 => pool.parRows(QuantKnCtx, &ctx, tasks, parThreads(threads), quantKnBlockQ4),
+        .q8_0 => pool.parRows(QuantKnCtx, &ctx, tasks, parThreads(threads), quantKnBlockQ8),
+        else => unreachable,
+    }
+}
+
 /// Matrix-vector [K] x [K,N] -> [N], vectorized over the contiguous N axis.
 /// Each k-sweep covers 64 output columns with 8 independent accumulator
 /// chains, so each B cache line is used 8 times and FMA latency is hidden.
@@ -2932,6 +3246,7 @@ fn matmul(s: *Session, node: onnx.Node, bnd: Session.BoundNode, a: Tensor, b: Te
     if (ar == 0 or br == 0) return error.DimensionMismatch;
     const av = a.kind.f32;
     const bv = b.kind.f32;
+    const qweight: ?dt.TensorView = if (node.inputs.len >= 2 and bnd.ins.len >= 2) s.slotQuant(bnd.ins[1]) else null;
     // vector x vector
     if (ar == 1 and br == 1) {
         if (a.shape[0] != b.shape[0]) return error.DimensionMismatch;
@@ -2953,6 +3268,7 @@ fn matmul(s: *Session, node: onnx.Node, bnd: Session.BoundNode, a: Tensor, b: Te
         const out = try newF32(alloc, out_shape);
         const n_batch = prod(batch);
         const packed_b: ?PackedWeight = blk: {
+            if (qweight != null) break :blk null;
             if (node.inputs.len < 2 or node.inputs[1].len == 0) break :blk null;
             if (!s.slotIsInit(bnd.ins[1])) break :blk null;
             const key = PackKey{ .name = s.slotName(bnd.ins[1]), .k = K, .n = N, .batch = n_batch, .transposed = false };
@@ -2961,7 +3277,9 @@ fn matmul(s: *Session, node: onnx.Node, bnd: Session.BoundNode, a: Tensor, b: Te
             break :blk null;
         };
         for (0..n_batch) |ba| {
-            if (packed_b) |pw| {
+            if (qweight) |qw| {
+                matmulQuantKN(av, qw, out.kind.f32[ba * N ..][0..N], 1, K, N, s.threads);
+            } else if (packed_b) |pw| {
                 packedGemv(av, pw.batchSlice(ba), out.kind.f32[ba * N ..][0..N], K, N, 1.0, s.threads);
             } else {
                 gemvNT(av, bv[ba * K * N ..][0 .. K * N], out.kind.f32[ba * N ..][0..N], K, N, s.threads);
@@ -3022,6 +3340,7 @@ fn matmul(s: *Session, node: onnx.Node, bnd: Session.BoundNode, a: Tensor, b: Te
     }
     const n_batch = prod(batch);
     const packed_b: ?PackedWeight = blk: {
+        if (qweight != null) break :blk null;
         if (node.inputs.len < 2 or node.inputs[1].len == 0) break :blk null;
         if (!s.slotIsInit(bnd.ins[1])) break :blk null;
         // Number of KxN matrices in B as stored (batch may broadcast).
@@ -3035,7 +3354,9 @@ fn matmul(s: *Session, node: onnx.Node, bnd: Session.BoundNode, a: Tensor, b: Te
     var bo: usize = 0;
     var oo: usize = 0;
     for (0..n_batch) |_| {
-        if (packed_b) |pw| {
+        if (qweight) |qw| {
+            matmulQuantKN(av[ao..][0 .. M * K], qw, out.kind.f32[oo..][0 .. M * N], M, K, N, s.threads);
+        } else if (packed_b) |pw| {
             const b_idx = if (K * N == 0) 0 else bo / (K * N);
             const pdata = pw.batchSlice(b_idx);
             if (M == 1) {
@@ -3711,6 +4032,215 @@ test "onnx interpreter runs a small matmul graph" {
     try std.testing.expectEqual(@as(usize, 2), y.numel());
     try std.testing.expectApproxEqAbs(@as(f32, 23), y.kind.f32[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 34), y.kind.f32[1], 1e-6);
+}
+
+test "onnx interpreter resolves an external quantized initializer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const attrs = std.StringHashMap(onnx.Attr).init(a);
+    const nodes = [_]onnx.Node{
+        .{ .op = "MatMul", .name = "mm", .inputs = &.{ "x", "w" }, .outputs = &.{"y"}, .attrs = attrs },
+    };
+    // The slimmed ONNX initializer has shape/type metadata but no payload.
+    const inits = [_]onnx.TensorProto{
+        .{ .name = "w", .dims = &.{ 32, 32 }, .dtype = 1, .raw = null, .floats = null, .int64s = null, .int32s = null },
+    };
+    const outs = [_]onnx.ValueInfo{.{ .name = "y" }};
+    const graph = onnx.Graph{ .nodes = @constCast(&nodes), .initializers = @constCast(&inits), .inputs = &.{}, .outputs = @constCast(&outs), .metadata = &.{}, .arena = std.heap.ArenaAllocator.init(a) };
+
+    // q8_0 rows: 32 rows x one 34-byte block. scale=1/127 and q=127
+    // dequantizes to approximately 1.0 for every weight.
+    const qbytes = try a.alloc(u8, 32 * 34);
+    for (0..32) |row| {
+        const block = qbytes[row * 34 ..][0..34];
+        std.mem.writeInt(u16, block[0..2], dt.f32ToF16(1.0 / 127.0), .little);
+        @memset(block[2..], @bitCast(@as(i8, 127)));
+    }
+    var table = st.TensorTable.init(a);
+    const key = try a.dupe(u8, "xasr/encoder/w");
+    try table.put(key, .{ .bytes = qbytes, .dtype = .q8_0, .shape = .{ 32, 32, 0, 0 }, .ndim = 2 });
+
+    var sess = try Session.init(a, graph);
+    sess.setExternalInits(table, "xasr/encoder/");
+    var xdata: [32]f32 = @splat(0);
+    xdata[0] = 1;
+    xdata[1] = 2;
+    try sess.setInput("x", .{ .shape = try a.dupe(usize, &.{ 1, 32 }), .kind = .{ .f32 = xdata[0..] } });
+    try sess.run();
+    const y = sess.get("y").?;
+    try std.testing.expectEqual(@as(usize, 32), y.numel());
+    for (y.kind.f32) |v| try std.testing.expectApproxEqAbs(@as(f32, 3), v, 1e-3);
+}
+
+
+test "direct q4 matmul matches scalar dequantized reference" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = 5;
+    const kdim = 256;
+    const n = 1024;
+    const qbytes = try a.alloc(u8, kdim * (n / 32) * 18);
+    var seed: u32 = 0x12345678;
+    var pos: usize = 0;
+    while (pos < qbytes.len) : (pos += 18) {
+        seed = seed *% 1664525 +% 1013904223;
+        const scale = @as(f32, @floatFromInt((seed >> 8) % 37 + 3)) / 512.0;
+        std.mem.writeInt(u16, qbytes[pos..][0..2], dt.f32ToF16(scale), .little);
+        for (pos + 2..pos + 18) |i| {
+            seed = seed *% 1664525 +% 1013904223;
+            qbytes[i] = @truncate(seed >> 16);
+        }
+    }
+    const w: dt.TensorView = .{ .bytes = qbytes, .dtype = .q4_0, .shape = .{ kdim, n, 0, 0 }, .ndim = 2 };
+    const x = try a.alloc(f32, m * kdim);
+    for (x, 0..) |*v, i| {
+        v.* = @as(f32, @floatFromInt((i * 19 + 7) % 41)) / 32.0 - 0.625;
+    }
+    const out = try a.alloc(f32, m * n);
+    matmulQuantKN(x, w, out, m, kdim, n, 4);
+
+    for (0..m) |row| {
+        for (0..n) |col| {
+            var expect: f32 = 0;
+            const block_in_row = col / 32;
+            const lane = col % 32;
+            for (0..kdim) |k| {
+                const block = qbytes[(k * (n / 32) + block_in_row) * 18 ..][0..18];
+                const scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
+                const byte = block[2 + lane % 16];
+                const unsigned: i32 = if (lane < 16) byte & 0x0f else byte >> 4;
+                const weight = @as(f32, @floatFromInt(unsigned - 8)) * scale;
+                expect += x[row * kdim + k] * weight;
+            }
+            try std.testing.expectApproxEqAbs(expect, out[row * n + col], 1e-3);
+        }
+    }
+}
+
+test "direct q8 matmul matches scalar dequantized reference" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const kdim = 256;
+    const n = 1024;
+    const qbytes = try a.alloc(u8, kdim * (n / 32) * 34);
+    var seed: u32 = 0x87654321;
+    var pos: usize = 0;
+    while (pos < qbytes.len) : (pos += 34) {
+        seed = seed *% 1664525 +% 1013904223;
+        const scale = @as(f32, @floatFromInt((seed >> 8) % 31 + 2)) / 1024.0;
+        std.mem.writeInt(u16, qbytes[pos..][0..2], dt.f32ToF16(scale), .little);
+        for (pos + 2..pos + 34) |i| {
+            seed = seed *% 1664525 +% 1013904223;
+            qbytes[i] = @truncate(seed >> 16);
+        }
+    }
+    const w: dt.TensorView = .{ .bytes = qbytes, .dtype = .q8_0, .shape = .{ kdim, n, 0, 0 }, .ndim = 2 };
+    const x = try a.alloc(f32, kdim);
+    for (x, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 13 + 5) % 37)) / 29.0 - 0.6;
+    const out = try a.alloc(f32, n);
+    matmulQuantKN(x, w, out, 1, kdim, n, 4);
+
+    for (0..n) |col| {
+        var expect: f32 = 0;
+        const block_in_row = col / 32;
+        const lane = col % 32;
+        for (0..kdim) |k| {
+            const block = qbytes[(k * (n / 32) + block_in_row) * 34 ..][0..34];
+            const scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
+            const q: i8 = @bitCast(block[2 + lane]);
+            expect += x[k] * (@as(f32, @floatFromInt(q)) * scale);
+        }
+        try std.testing.expectApproxEqAbs(expect, out[col], 1e-3);
+    }
+}
+
+test "onnx direct q4 matmul covers row tiles and parallel blocks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const attrs = std.StringHashMap(onnx.Attr).init(a);
+    const nodes = [_]onnx.Node{
+        .{ .op = "MatMul", .name = "mm", .inputs = &.{ "x", "w" }, .outputs = &.{"y"}, .attrs = attrs },
+    };
+    const inits = [_]onnx.TensorProto{
+        .{ .name = "w", .dims = &.{ 256, 1024 }, .dtype = 1, .raw = null, .floats = null, .int64s = null, .int32s = null },
+    };
+    const outs = [_]onnx.ValueInfo{.{ .name = "y" }};
+    const graph = onnx.Graph{ .nodes = @constCast(&nodes), .initializers = @constCast(&inits), .inputs = &.{}, .outputs = @constCast(&outs), .metadata = &.{}, .arena = std.heap.ArenaAllocator.init(a) };
+
+    // Every q4 value is exactly 1: scale=0.25 and signed nibble q=4.
+    const kdim = 256;
+    const n = 1024;
+    const qbytes = try a.alloc(u8, kdim * (n / 32) * 18);
+    var posn: usize = 0;
+    while (posn < qbytes.len) : (posn += 18) {
+        std.mem.writeInt(u16, qbytes[posn..][0..2], dt.f32ToF16(0.25), .little);
+        @memset(qbytes[posn + 2 .. posn + 18], 0xcc);
+    }
+    var table = st.TensorTable.init(a);
+    const key = try a.dupe(u8, "xasr/encoder/w");
+    try table.put(key, .{ .bytes = qbytes, .dtype = .q4_0, .shape = .{ kdim, n, 0, 0 }, .ndim = 2 });
+
+    var sess = try Session.init(a, graph);
+    sess.setExternalInits(table, "xasr/encoder/");
+    const xdata = try a.alloc(f32, 5 * kdim);
+    var expected: [5]f32 = .{ 0, 0, 0, 0, 0 };
+    for (0..5) |row| {
+        for (0..kdim) |col| {
+            const v = @as(f32, @floatFromInt((row * 17 + col * 3) % 29)) / 16 - 0.8;
+            xdata[row * kdim + col] = v;
+            expected[row] += v;
+        }
+    }
+    try sess.setInput("x", .{ .shape = try a.dupe(usize, &.{ 5, kdim }), .kind = .{ .f32 = xdata } });
+    try sess.run();
+    const y = sess.get("y").?;
+    try std.testing.expectEqual(@as(usize, 5 * n), y.numel());
+    for (0..5) |row| {
+        for (0..n) |col| try std.testing.expectApproxEqAbs(expected[row], y.kind.f32[row * n + col], 1e-3);
+    }
+    // The direct path must not build an additional packed fp32 copy.
+    try std.testing.expectEqual(@as(usize, 0), sess.packedRamBytes());
+}
+
+test "onnx quantized initializer falls back when used outside matmul" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const attrs = std.StringHashMap(onnx.Attr).init(a);
+    const nodes = [_]onnx.Node{
+        .{ .op = "MatMul", .name = "mm", .inputs = &.{ "x", "w" }, .outputs = &.{"y"}, .attrs = attrs },
+        .{ .op = "Add", .name = "add", .inputs = &.{ "x", "w" }, .outputs = &.{"z"}, .attrs = attrs },
+    };
+    const inits = [_]onnx.TensorProto{
+        .{ .name = "w", .dims = &.{ 32, 32 }, .dtype = 1, .raw = null, .floats = null, .int64s = null, .int32s = null },
+    };
+    const outs = [_]onnx.ValueInfo{ .{ .name = "y" }, .{ .name = "z" } };
+    const graph = onnx.Graph{ .nodes = @constCast(&nodes), .initializers = @constCast(&inits), .inputs = &.{}, .outputs = @constCast(&outs), .metadata = &.{}, .arena = std.heap.ArenaAllocator.init(a) };
+
+    const qbytes = try a.alloc(u8, 32 * 18);
+    for (0..32) |row| {
+        const block = qbytes[row * 18 ..][0..18];
+        std.mem.writeInt(u16, block[0..2], dt.f32ToF16(0.25), .little);
+        @memset(block[2..], 0xcc);
+    }
+    var table = st.TensorTable.init(a);
+    const key = try a.dupe(u8, "xasr/encoder/w");
+    try table.put(key, .{ .bytes = qbytes, .dtype = .q4_0, .shape = .{ 32, 32, 0, 0 }, .ndim = 2 });
+
+    var sess = try Session.init(a, graph);
+    sess.setExternalInits(table, "xasr/encoder/");
+    const xdata = try a.alloc(f32, 32 * 32);
+    @memset(xdata, 0.5);
+    try sess.setInput("x", .{ .shape = try a.dupe(usize, &.{ 32, 32 }), .kind = .{ .f32 = xdata } });
+    try sess.run();
+    // The Add consumer makes direct execution unsafe, so w is materialized as
+    // a normal dense initializer and both consumers see the same values.
+    for ((sess.get("y").?).kind.f32) |v| try std.testing.expectApproxEqAbs(@as(f32, 16), v, 1e-3);
+    for ((sess.get("z").?).kind.f32) |v| try std.testing.expectApproxEqAbs(@as(f32, 1.5), v, 1e-3);
 }
 
 test "onnx interpreter If branch, identity and capture lifetime" {
