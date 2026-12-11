@@ -12,6 +12,7 @@ pub const safetensors = @import("loader/safetensors.zig");
 pub const torchzip = @import("loader/torchzip.zig");
 pub const onnx = @import("loader/onnx.zig");
 pub const onnx_run = @import("loader/onnx_run.zig");
+pub const onnxpack = @import("loader/onnxpack.zig");
 pub const gguf = @import("loader/gguf.zig");
 pub const zpack = @import("loader/zpack.zig");
 pub const config_mod = @import("loader/config.zig");

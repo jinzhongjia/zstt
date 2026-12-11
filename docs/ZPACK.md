@@ -45,6 +45,32 @@ status. Normal transcription does not scan every weight first;
 it validates the complete directory structure and then pages weights in on
 demand.
 
+## X-ASR ONNX graph packing
+
+X-ASR ONNX directories are supported as executable graphs, not as opaque ONNX
+file blobs. Conversion parses the protobuf structure of
+`encoder*.onnx`/`decoder*.onnx`/`joiner*.onnx` (or CTC `model.onnx`), copies the
+complete graph structure, and removes only the `raw_data` payload of large fp32
+initializers. Those initializers are written as namespaced `.zpack` tensors such
+as `xasr/encoder/onnx::MatMul_14956`; eligible matrices use the selected q4/q8
+encoding, while small tensors, integer tensors and irregular shapes remain dense
+or embedded in the slim graph.
+
+At load time zstt parses the slim graph with the same ONNX-subset interpreter as
+the original directory. When an initializer has no embedded payload, the runtime
+resolves the corresponding namespaced `.zpack` tensor by name, validates rank,
+shape and dtype, and materializes the same logical fp32 tensor before execution.
+Thus no ONNX operator semantics are rewritten or approximated beyond the chosen
+weight quantization itself.
+
+This is still a v1 `.zpack`: the container format did not need a version bump
+because fixed tensors and blobs already carry the representation. Current memory
+behavior is conservative: external quantized initializers are dequantized to
+fp32 when an ONNX session starts, and the existing interpreter may additionally
+pack hot MatMul weights for speed. The compressed mmap therefore substantially
+reduces file size and file-backed bytes, but runtime RAM does not shrink by the
+full q4/q8 compression ratio yet.
+
 ## Binary layout, version 1
 
 All integers are little endian. All payload offsets are absolute file offsets
@@ -116,9 +142,12 @@ must be two-dimensional and their inner dimension must be divisible by 32.
   precision conversions rather than block quantization.
 - Native tensor models using safetensors or `.pt` are supported, including
   config-less Zipformer checkpoints whose layout can be inferred.
-- X-ASR ONNX runtime directories are intentionally not converted yet because
-  they contain executable ONNX graphs rather than a plain tensor table; their
-  existing directory loading path remains supported.
+- X-ASR ONNX transducer directories using encoder/decoder/joiner graphs are
+  converted as executable graphs. The same initializer-extraction mechanism is
+  implemented for CTC `model.onnx` deployments, although the real-model smoke
+  measurements below are for the transducer fixture. Very long initializer names
+  that do not fit the 111-byte tensor-name limit are rejected rather than
+  silently truncated.
 
 ## Measurements on one Apple M5 Pro host
 
@@ -130,6 +159,7 @@ These are single-machine smoke measurements, not a formal accuracy benchmark:
 | Qwen3-ASR-0.6B | 1.88 GB | 0.54 GB | 3.48x smaller |
 | Whisper large-v3 Turbo | 1.62 GB | 0.47 GB | 3.47x smaller |
 | Cohere Transcribe Nano | 0.91 GB | 0.34 GB | 2.68x smaller |
+| X-ASR ONNX transducer | 586 MiB ONNX graph bytes | 96 MiB | 6.09x smaller |
 
 Examples with 4 threads:
 
@@ -137,6 +167,11 @@ Examples with 4 threads:
   q4 0.59 GB max RSS / 0.87 s, identical transcript.
 - Qwen3-ASR-0.6B Chinese utterance: original 3.03 GB max RSS / 2.27 s;
   q4 0.58 GB max RSS / 2.11 s, identical transcript.
+- X-ASR ONNX Chinese utterance, ReleaseFast with 4 threads: original directory
+  about 1.8 GB max RSS / 0.48-0.51 s; q4 `.zpack` about 1.3 GB max RSS /
+  0.46-0.49 s; q8 `.zpack` about 1.35 GB max RSS / 0.48-0.49 s. q4 and q8
+  transcripts both matched the original exactly in this smoke test. The q8
+  artifact was 168 MiB (3.50x smaller than the ONNX files).
 - Fast structural `inspect` of the 568 MB Fun-ASR q4 artifact completed in
   about 0.01 s with about 5 MB max RSS because the payload is only mapped.
 

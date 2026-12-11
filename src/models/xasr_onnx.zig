@@ -7,6 +7,7 @@ const melmod = @import("../frontend/mel.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
 const common = @import("common.zig");
 const dt = @import("../loader/dtype.zig");
+const st = @import("../loader/safetensors.zig");
 const zipformer = @import("zipformer.zig");
 
 const LoadError = dt.LoadError;
@@ -55,6 +56,10 @@ pub const XasrOnnx = struct {
     model_bytes: [3][]const u8,
 
     pub fn load(alloc: std.mem.Allocator, enc_bytes: []const u8, dec_bytes: []const u8, join_bytes: []const u8, cfg: Cfg) LoadError!XasrOnnx {
+        return loadWithExternal(alloc, enc_bytes, dec_bytes, join_bytes, cfg, null);
+    }
+
+    pub fn loadWithExternal(alloc: std.mem.Allocator, enc_bytes: []const u8, dec_bytes: []const u8, join_bytes: []const u8, cfg: Cfg, external_table: ?st.TensorTable) LoadError!XasrOnnx {
         const eg = try onnx.parse(alloc, enc_bytes);
         var self = XasrOnnx{
             .cfg = cfg,
@@ -67,6 +72,9 @@ pub const XasrOnnx = struct {
             .enc_out_dim = 0,
             .model_bytes = .{ enc_bytes, dec_bytes, join_bytes },
         };
+        if (external_table) |table| {
+            self.enc.setExternalInits(table, if (cfg.is_ctc) "xasr/model/" else "xasr/encoder/");
+        }
         for (eg.inputs) |vi| {
             if (std.mem.eql(u8, vi.name, "x") and vi.dims.len == 3 and vi.dims[1] > 0) self.t_in = @intCast(vi.dims[1]);
         }
@@ -95,6 +103,10 @@ pub const XasrOnnx = struct {
         self.join_graph = try onnx.parse(alloc, join_bytes);
         self.dec = try onnx_run.Session.init(alloc, self.dec_graph.?);
         self.join = try onnx_run.Session.init(alloc, self.join_graph.?);
+        if (external_table) |table| {
+            self.dec.?.setExternalInits(table, "xasr/decoder/");
+            self.join.?.setExternalInits(table, "xasr/joiner/");
+        }
         for (self.join_graph.?.inputs, 0..) |vi, i| {
             const d = if (vi.dims.len > 0 and vi.dims[vi.dims.len - 1] > 0) @as(usize, @intCast(vi.dims[vi.dims.len - 1])) else 0;
             if (i == 0) self.enc_dim = d else self.join_dim = d;
