@@ -67,7 +67,9 @@ config/tokenizer blobs, keeps tensor payloads 64-byte aligned for mmap loading,
 and uses q4_0 blocks by default for small artifacts. X-ASR ONNX directories are
 repacked as executable slim ONNX graphs plus external quantized initializers,
 not as opaque blobs. Use `--quant q8` for a larger accuracy margin or
-`f16`/`bf16`/`f32` for dense output. `verify` checks the structural directory
+`f16`/`bf16`/`f32` for dense output. `--quant-keep-q8 <glob>` and
+`--quant-keep-f32 <glob>` can be repeated for explicit mixed-precision tensor
+overrides. `verify` checks the structural directory
 and all payload CRC32s. See [docs/ZPACK.md](docs/ZPACK.md).
 
 Useful CLI options include `--threads N`, `--lang auto|xx`, `--max-tokens N`, `--hotword <text>` (repeatable, where supported), `--hotword-boost N`, `--trim-padding`, `--no-gpu`, and `--debug`.
