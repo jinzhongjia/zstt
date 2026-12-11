@@ -74,11 +74,20 @@ input A, the runtime uses the dense fallback. This keeps correctness independent
 of conversion-time assumptions about the graph.
 
 This is still a v1 `.zpack`: the container format did not need a version bump
-because fixed tensors and blobs already carry the representation. Direct
-quantized execution trades speed for memory in streaming X-ASR: weights are
-decoded again for each small streaming step rather than once at session startup.
-The mmap and RAM footprint drop dramatically, while wall-clock inference is
-currently slower than the original fp32-packed interpreter on a fast desktop CPU.
+because fixed tensors and blobs already carry the representation. The direct
+kernel is specialized for q4_0 and q8_0 at compile time. For the dominant
+streaming GEMV case it processes four adjacent 32-column blocks with independent
+vector accumulators, folds each block scale into the scalar activation, and
+factors the constant q4/q8 integer offset out of the whole k accumulation. This
+avoids both per-weight scale multiplication and the expensive signed integer
+conversion path while preserving the same mathematical result up to normal
+floating-point reassociation.
+
+Direct quantized execution still repeats decode work for every small streaming
+step, so total user CPU is higher than the fp32-packed interpreter. The much
+smaller memory footprint and memory traffic nevertheless make wall-clock time
+competitive on a fast desktop; in single-threaded operation the q4 path can be
+faster than the original fp32 path because it reads about 4x fewer weight bytes.
 
 ## Binary layout, version 1
 
@@ -176,14 +185,15 @@ Examples with 4 threads:
   q4 0.59 GB max RSS / 0.87 s, identical transcript.
 - Qwen3-ASR-0.6B Chinese utterance: original 3.03 GB max RSS / 2.27 s;
   q4 0.58 GB max RSS / 2.11 s, identical transcript.
-- X-ASR ONNX Chinese utterance, ReleaseFast with 4 threads and direct quantized
-  MatMul execution: original directory about 1.76 GiB max RSS / 0.47-0.50 s
-  warm; q4 `.zpack` about 210 MiB max RSS / 1.03-1.04 s; q8 `.zpack` about
-  281 MiB max RSS / 1.10 s. q4 and q8 transcripts both matched the original
-  exactly in this smoke test. The q4 artifact was 96 MiB (6.09x smaller than
-  the ONNX files); q8 was 168 MiB (3.50x smaller). The speed regression is the
-  deliberate streaming trade-off described above: compressed weights are decoded
-  during every small streaming step instead of being expanded and packed once.
+- X-ASR ONNX Chinese utterance, ReleaseFast with 4 threads and optimized direct
+  quantized MatMul execution: original directory about 1.76 GiB max RSS /
+  0.48-0.51 s warm (about 1.4 s user CPU); q4 `.zpack` about 210 MiB max RSS /
+  0.54-0.55 s (about 2.0 s user CPU); q8 `.zpack` about 281 MiB max RSS /
+  0.62 s (about 2.3 s user CPU). q4 and q8 transcripts both matched the
+  original exactly in this smoke test. The q4 artifact was 96 MiB (6.09x
+  smaller than the ONNX files); q8 was 168 MiB (3.50x smaller). With one
+  thread, the same utterance was about 0.77 s for q4, 0.83 s for q8 and 0.98 s
+  for the original fp32 directory in this measurement.
 - Fast structural `inspect` of the 568 MB Fun-ASR q4 artifact completed in
   about 0.01 s with about 5 MB max RSS because the payload is only mapped.
 
