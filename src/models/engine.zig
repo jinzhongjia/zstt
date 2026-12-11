@@ -2,7 +2,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const dt = @import("../loader/dtype.zig");
 const st = @import("../loader/safetensors.zig");
+const onnx = @import("../loader/onnx.zig");
 const gguf = @import("../loader/gguf.zig");
+const onnxpack = @import("../loader/onnxpack.zig");
+const zpack = @import("../loader/zpack.zig");
 const cfgmod = @import("../loader/config.zig");
 const json = @import("../loader/json.zig");
 const wav = @import("../frontend/wav.zig");
@@ -84,6 +87,16 @@ fn findOnnxFile(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, candidate
     for (candidates) |name| {
         const p = try pathJoin(alloc, dir, name);
         if (tryMapFile(io, alloc, p)) |m| return m;
+    }
+    return null;
+}
+
+const NamedOnnxFile = struct { name: []const u8, mapped: platform.Mapped };
+
+fn findOnnxFileNamed(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, candidates: []const []const u8) LoadError!?NamedOnnxFile {
+    for (candidates) |name| {
+        const p = try pathJoin(alloc, dir, name);
+        if (tryMapFile(io, alloc, p)) |m| return .{ .name = name, .mapped = m };
     }
     return null;
 }
@@ -392,6 +405,69 @@ fn loadFunAsrNanoTokenizer(io: std.Io, alloc: std.mem.Allocator, dir: []const u8
     return error.MissingTensor;
 }
 
+fn zpackBlobAny(parsed: *const zpack.Parsed, names: []const []const u8) ?[]const u8 {
+    for (names) |name| {
+        if (parsed.blob(name)) |bytes| return bytes;
+    }
+    return null;
+}
+
+fn tokenizerFromZpack(alloc: std.mem.Allocator, parsed: *const zpack.Parsed, family: cfgmod.Family) LoadError!tokenizer_mod.Tokenizer {
+    if (family == .fun_asr_nano) {
+        if (parsed.blob("Qwen3-0.6B/tokenizer.json")) |bytes| {
+            return tokenizer_mod.loadTokenizerJson(alloc, bytes);
+        }
+    }
+    if (parsed.blob("tokenizer.json")) |bytes| {
+        var tok = try tokenizer_mod.loadTokenizerJson(alloc, bytes);
+        if (parsed.blob("tokenizer_config.json")) |cbytes| try tokenizer_mod.mergeAddedTokens(&tok, cbytes);
+        return tok;
+    }
+    for (parsed.blobs) |b| {
+        if (std.mem.endsWith(u8, b.name, ".bpe.model")) {
+            return tokenizer_mod.loadSentencePiece(alloc, b.bytes);
+        }
+    }
+    if (parsed.blob("tokens.txt")) |bytes| return tokenizer_mod.loadTokensTxt(alloc, bytes);
+    const vb = parsed.blob("vocab.json") orelse return error.MissingTensor;
+    const mb = parsed.blob("merges.txt") orelse return error.MissingTensor;
+    var tok = try tokenizer_mod.loadVocabMerges(alloc, vb, mb);
+    if (parsed.blob("tokenizer_config.json")) |cbytes| try tokenizer_mod.mergeAddedTokens(&tok, cbytes);
+    return tok;
+}
+
+fn configFromZpack(alloc: std.mem.Allocator, parsed: *const zpack.Parsed) LoadError!cfgmod.ModelConfig {
+    var cfg: cfgmod.ModelConfig = undefined;
+    if (parsed.blob("config.json")) |bytes| {
+        cfg = try cfgmod.parseConfig(alloc, bytes);
+    } else if (parsed.blob("config.yaml")) |bytes| {
+        cfg = if (std.mem.indexOf(u8, bytes, "FunASRNano") != null)
+            try cfgmod.parseFunAsrNanoYaml(alloc, bytes)
+        else
+            try cfgmod.parseSenseVoiceYaml(alloc, bytes);
+    } else {
+        return error.InvalidConfig;
+    }
+    if (cfg.family == .nemotron_asr) {
+        if (parsed.blob("processor_config.json")) |pb| {
+            if (cfgmod.parsePromptDictionary(alloc, pb)) |dict| {
+                cfg.nemotron.prompt_dict = dict;
+            } else |_| {}
+        }
+    }
+    if (parsed.blob("preprocessor_config.json")) |pp| applyPreprocessor(&cfg, pp, alloc);
+    if (parsed.blob("generation_config.json")) |gb| {
+        if (cfgmod.parseGenerationLists(alloc, gb)) |gl| {
+            cfg.eos_ids = gl.eos;
+            cfg.suppress_ids = gl.suppress;
+            cfg.begin_suppress_ids = gl.begin_suppress;
+            if (gl.max_new_tokens > 0) cfg.max_new_tokens = gl.max_new_tokens;
+            if (gl.no_repeat_ngram) |n| cfg.no_repeat_ngram = n;
+        } else |_| {}
+    }
+    return cfg;
+}
+
 pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, options: Options) LoadError!Engine {
     vulkan.setEnabled(options.use_gpu);
     var mapped: std.ArrayList(platform.Mapped) = .empty;
@@ -402,6 +478,52 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
     var table = st.TensorTable.init(alloc);
     errdefer table.deinit();
 
+    if (std.mem.endsWith(u8, path, ".zpack")) {
+        var m = tryMapFile(io, alloc, path) orelse return error.InvalidHeader;
+        try mapped.append(alloc, m);
+        m = mapped.items[mapped.items.len - 1];
+        const parsed = try zpack.parseIntoTable(alloc, m.bytes, &table);
+        const cfg = configFromZpack(alloc, &parsed) catch |e| switch (e) {
+            error.InvalidConfig => try inferZipformerConfig(alloc, table),
+            else => return e,
+        };
+        const tok = try tokenizerFromZpack(alloc, &parsed, cfg.family);
+        var eng = Engine{
+            .io = io,
+            .alloc = alloc,
+            .table = table,
+            .config = cfg,
+            .tokenizer = tok,
+            .mapped = try mapped.toOwnedSlice(alloc),
+            .options = options,
+        };
+        if (cfg.family == .xasr_onnx) {
+            const is_ctc = cfg.xasr_onnx.is_ctc;
+            const enc_bytes = if (is_ctc)
+                zpackBlobAny(&parsed, &.{"model.onnx"}) orelse return error.InvalidHeader
+            else
+                zpackBlobAny(&parsed, &.{ "encoder.onnx", "encoder-160ms.onnx" }) orelse return error.InvalidHeader;
+            var dec_bytes: []const u8 = "";
+            var join_bytes: []const u8 = "";
+            if (!is_ctc) {
+                dec_bytes = zpackBlobAny(&parsed, &.{ "decoder.onnx", "decoder-160ms.onnx" }) orelse return error.InvalidHeader;
+                join_bytes = zpackBlobAny(&parsed, &.{ "joiner.onnx", "joiner-160ms.onnx" }) orelse return error.InvalidHeader;
+            }
+            eng.xasr_onnx_model = try xasr_onnx.XasrOnnx.loadWithExternal(eng.alloc, enc_bytes, dec_bytes, join_bytes, .{
+                .chunk_frames = cfg.xasr_onnx.chunk_frames,
+                .left_context_frames = cfg.xasr_onnx.left_context_frames,
+                .blank_id = cfg.xasr_onnx.blank_id,
+                .context_size = cfg.xasr_onnx.context_size,
+                .vocab_size = cfg.xasr_onnx.vocab_size,
+                .feature_dim = cfg.xasr_onnx.feature_dim,
+                .tail_padding = cfg.xasr_onnx.tail_padding,
+                .is_ctc = is_ctc,
+            }, eng.table);
+            return eng;
+        }
+        try loadModelStructs(&eng);
+        return eng;
+    }
     if (std.mem.endsWith(u8, path, ".gguf")) {
         var m = tryMapFile(io, alloc, path) orelse return error.InvalidHeader;
         try mapped.append(alloc, m);
@@ -430,43 +552,43 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
         const yaml_path = try pathJoin(alloc, path, "config.yaml");
         const yaml_bytes_opt = tryReadFile(io, alloc, yaml_path);
         if (yaml_bytes_opt) |yaml_bytes| {
-        if (std.mem.indexOf(u8, yaml_bytes, "FunASRNano") != null) {
-            // Native Fun-ASR-Nano directory: config.yaml + model.pt + Qwen3-0.6B/tokenizer.json.
-            const fcfg = try cfgmod.parseFunAsrNanoYaml(alloc, yaml_bytes);
+            if (std.mem.indexOf(u8, yaml_bytes, "FunASRNano") != null) {
+                // Native Fun-ASR-Nano directory: config.yaml + model.pt + Qwen3-0.6B/tokenizer.json.
+                const fcfg = try cfgmod.parseFunAsrNanoYaml(alloc, yaml_bytes);
+                const pt_path = try pathJoin(alloc, path, "model.pt");
+                const pt_map = tryMapFile(io, alloc, pt_path) orelse return error.InvalidHeader;
+                try mapped.append(alloc, pt_map);
+                try torchzip.loadTorchZip(alloc, mapped.items[mapped.items.len - 1].bytes, &table);
+                const tok2 = try loadFunAsrNanoTokenizer(io, alloc, path);
+                var eng2 = Engine{
+                    .io = io,
+                    .alloc = alloc,
+                    .table = table,
+                    .config = fcfg,
+                    .tokenizer = tok2,
+                    .mapped = try mapped.toOwnedSlice(alloc),
+                    .options = options,
+                };
+                try loadModelStructs(&eng2);
+                return eng2;
+            }
+            const ncfg = try cfgmod.parseSenseVoiceYaml(alloc, yaml_bytes);
             const pt_path = try pathJoin(alloc, path, "model.pt");
             const pt_map = tryMapFile(io, alloc, pt_path) orelse return error.InvalidHeader;
             try mapped.append(alloc, pt_map);
             try torchzip.loadTorchZip(alloc, mapped.items[mapped.items.len - 1].bytes, &table);
-            const tok2 = try loadFunAsrNanoTokenizer(io, alloc, path);
+            const tok2 = (try loadSentencePieceForDir(io, alloc, path)) orelse return error.MissingTensor;
             var eng2 = Engine{
                 .io = io,
                 .alloc = alloc,
                 .table = table,
-                .config = fcfg,
+                .config = ncfg,
                 .tokenizer = tok2,
                 .mapped = try mapped.toOwnedSlice(alloc),
                 .options = options,
             };
             try loadModelStructs(&eng2);
             return eng2;
-        }
-        const ncfg = try cfgmod.parseSenseVoiceYaml(alloc, yaml_bytes);
-        const pt_path = try pathJoin(alloc, path, "model.pt");
-        const pt_map = tryMapFile(io, alloc, pt_path) orelse return error.InvalidHeader;
-        try mapped.append(alloc, pt_map);
-        try torchzip.loadTorchZip(alloc, mapped.items[mapped.items.len - 1].bytes, &table);
-        const tok2 = (try loadSentencePieceForDir(io, alloc, path)) orelse return error.MissingTensor;
-        var eng2 = Engine{
-            .io = io,
-            .alloc = alloc,
-            .table = table,
-            .config = ncfg,
-            .tokenizer = tok2,
-            .mapped = try mapped.toOwnedSlice(alloc),
-            .options = options,
-        };
-        try loadModelStructs(&eng2);
-        return eng2;
         }
         // Preset inference for icefall Zipformer `.pt` directories
         // shipped without config.json (see inferZipformerConfig).
@@ -1558,7 +1680,53 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
     return full;
 }
 
-pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: *std.Io.Writer) !void {
+pub fn verifyZpackPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8) LoadError!bool {
+    var mapped_file = tryMapFile(io, alloc, path) orelse return error.InvalidHeader;
+    defer mapped_file.deinit(alloc);
+    var table = st.TensorTable.init(alloc);
+    defer table.deinit();
+    const parsed = try zpack.parseIntoTable(alloc, mapped_file.bytes, &table);
+    return zpack.verifyPayloads(&parsed);
+}
+
+pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: *std.Io.Writer, verify_checksums: bool) !void {
+    if (std.mem.endsWith(u8, path, ".zpack")) {
+        var mapped_file = tryMapFile(io, alloc, path) orelse return error.InvalidHeader;
+        defer mapped_file.deinit(alloc);
+        const bytes = mapped_file.bytes;
+        var table = st.TensorTable.init(alloc);
+        defer table.deinit();
+        const parsed = zpack.parseIntoTable(alloc, bytes, &table) catch |e| {
+            try out.print("zpack: parse error {s}\n", .{@errorName(e)});
+            return;
+        };
+        var payload_bytes: u64 = 0;
+        var q4_bytes: u64 = 0;
+        var q8_bytes: u64 = 0;
+        var dense_bytes: u64 = 0;
+        for (parsed.tensors) |t| {
+            payload_bytes += t.bytes.len;
+            switch (t.dtype) {
+                .q4_0 => q4_bytes += t.bytes.len,
+                .q8_0 => q8_bytes += t.bytes.len,
+                else => dense_bytes += t.bytes.len,
+            }
+        }
+        try out.print("format: zpack v{d}\n", .{zpack.version});
+        try out.print("tensors: {d}\n", .{parsed.tensors.len});
+        try out.print("blobs: {d}\n", .{parsed.blobs.len});
+        try out.print("payload: {d} bytes (q4={d} q8={d} dense={d})\n", .{ payload_bytes, q4_bytes, q8_bytes, dense_bytes });
+        if (verify_checksums) {
+            try out.print("integrity: {s}\n", .{if (zpack.verifyPayloads(&parsed)) "ok" else "crc mismatch"});
+        } else {
+            try out.writeAll("integrity: not checked (use `zstt verify`)\n");
+        }
+        if (parsed.blob("config.json") != null or parsed.blob("config.yaml") != null) {
+            const cfg = configFromZpack(alloc, &parsed) catch return;
+            try out.print("family: {s}\n", .{@tagName(cfg.family)});
+        }
+        return;
+    }
     if (std.mem.endsWith(u8, path, ".gguf")) {
         const bytes = try platform.readFileAlloc(io, alloc, path);
         var table = st.TensorTable.init(alloc);
@@ -1695,6 +1863,257 @@ fn appendIdListStr(alloc: std.mem.Allocator, list: *std.ArrayList(gguf.MetaStr),
 
 fn appendFloatStr(alloc: std.mem.Allocator, list: *std.ArrayList(gguf.MetaStr), key: []const u8, v: f64) LoadError!void {
     try list.append(alloc, .{ .k = key, .v = std.fmt.allocPrint(alloc, "{d}", .{v}) catch return error.OutOfMemory });
+}
+
+fn appendZpackBlobIfExists(io: std.Io, alloc: std.mem.Allocator, list: *std.ArrayList(zpack.BlobWrite), dir: []const u8, name: []const u8) LoadError!void {
+    const p = try pathJoin(alloc, dir, name);
+    if (tryReadFile(io, alloc, p)) |bytes| {
+        if (bytes.len > 0 and name.len <= zpack.blob_name_max) {
+            for (list.items) |existing| if (std.mem.eql(u8, existing.name, name)) return;
+            try list.append(alloc, .{ .name = name, .bytes = bytes });
+        }
+    }
+}
+
+fn zpackTensorLess(_: void, a: zpack.TensorWrite, b: zpack.TensorWrite) bool {
+    return std.mem.lessThan(u8, a.name, b.name);
+}
+
+fn zpackTargetDtype(v: dt.TensorView, mode: zpack.QuantMode) dt.DType {
+    switch (mode) {
+        .q8_0, .q4_0 => {
+            if (v.ndim == 2 and v.dim(1) % 32 == 0) return mode.targetDtype();
+            // Unlike the GGUF exporter, do not inflate small fp16/bf16
+            // tensors to f32.  Keeping their source width preserves accuracy
+            // and avoids needlessly growing norms, biases and frontend tables.
+            if (v.dtype == .f16 or v.dtype == .bf16) return v.dtype;
+            return .f32;
+        },
+        else => return mode.targetDtype(),
+    }
+}
+
+fn appendOnnxExtractedTensor(
+    alloc: std.mem.Allocator,
+    tensors: *std.ArrayList(zpack.TensorWrite),
+    extracted_names: *std.ArrayList([]const u8),
+    component: []const u8,
+    tp: onnx.TensorProto,
+    mode: zpack.QuantMode,
+) LoadError!void {
+    if (tp.dtype != 1 or tp.dims.len == 0 or tp.dims.len > zpack.max_ndim) return;
+    const raw = tp.raw orelse return;
+    if (raw.len < 4096) return;
+    var n: usize = 1;
+    var shape4: [4]usize = .{ 0, 0, 0, 0 };
+    for (tp.dims, 0..) |d, i| {
+        if (d == 0) return;
+        const product = @mulWithOverflow(n, d);
+        if (product[1] != 0) return error.ShapeOverflow;
+        n = product[0];
+        shape4[i] = d;
+    }
+    const bytes_need = @mulWithOverflow(n, @as(usize, 4));
+    if (bytes_need[1] != 0) return error.ShapeOverflow;
+    if (raw.len != bytes_need[0]) return error.InvalidHeader;
+    const full_name = std.fmt.allocPrint(alloc, "xasr/{s}/{s}", .{ component, tp.name }) catch return error.OutOfMemory;
+    if (full_name.len > zpack.tensor_name_max) return error.InvalidHeader;
+    const shape = alloc.dupe(usize, tp.dims) catch return error.OutOfMemory;
+    const view = dt.TensorView{ .bytes = raw, .dtype = .f32, .shape = shape4, .ndim = @intCast(tp.dims.len) };
+    try tensors.append(alloc, .{
+        .name = full_name,
+        .shape = shape,
+        .view = view,
+        .dtype = zpackTargetDtype(view, mode),
+    });
+    try extracted_names.append(alloc, tp.name);
+}
+
+fn packXasrOnnxPart(
+    alloc: std.mem.Allocator,
+    tensors: *std.ArrayList(zpack.TensorWrite),
+    blobs: *std.ArrayList(zpack.BlobWrite),
+    component: []const u8,
+    file: NamedOnnxFile,
+    mode: zpack.QuantMode,
+) LoadError!void {
+    const graph = try onnx.parse(alloc, file.mapped.bytes);
+    var extracted: std.ArrayList([]const u8) = .empty;
+    for (graph.initializers) |tp| {
+        try appendOnnxExtractedTensor(alloc, tensors, &extracted, component, tp, mode);
+    }
+    const slim = try onnxpack.slimModel(alloc, file.mapped.bytes, extracted.items);
+    // Conversion-time validation: the slimmed protobuf must still expose the
+    // same executable graph structure to the existing ONNX parser.
+    const slim_graph = try onnx.parse(alloc, slim);
+    if (slim_graph.nodes.len != graph.nodes.len or slim_graph.initializers.len != graph.initializers.len or
+        slim_graph.inputs.len != graph.inputs.len or slim_graph.outputs.len != graph.outputs.len) return error.InvalidHeader;
+    try blobs.append(alloc, .{ .name = file.name, .bytes = slim });
+}
+
+fn appendXasrConfigBlobs(io: std.Io, alloc: std.mem.Allocator, blobs: *std.ArrayList(zpack.BlobWrite), in_dir: []const u8) LoadError!void {
+    const names = [_][]const u8{
+        "config.json",
+        "generation_config.json",
+        "preprocessor_config.json",
+        "processor_config.json",
+        "configuration.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "vocab.json",
+        "merges.txt",
+        "tokens.txt",
+    };
+    for (names) |name| try appendZpackBlobIfExists(io, alloc, blobs, in_dir, name);
+}
+
+fn packXasrOnnx(io: std.Io, alloc: std.mem.Allocator, in_dir: []const u8, out_path: []const u8, mode: zpack.QuantMode, cfg: cfgmod.ModelConfig) LoadError!void {
+    var mapped: std.ArrayList(platform.Mapped) = .empty;
+    defer {
+        for (mapped.items) |*mm| mm.deinit(alloc);
+        mapped.deinit(alloc);
+    }
+    var tensors: std.ArrayList(zpack.TensorWrite) = .empty;
+    var blobs: std.ArrayList(zpack.BlobWrite) = .empty;
+
+    if (cfg.xasr_onnx.is_ctc) {
+        const model = (try findOnnxFileNamed(io, alloc, in_dir, &.{"model.onnx"})) orelse return error.InvalidHeader;
+        try mapped.append(alloc, model.mapped);
+        try packXasrOnnxPart(alloc, &tensors, &blobs, "model", model, mode);
+    } else {
+        const enc = (try findOnnxFileNamed(io, alloc, in_dir, &.{ "encoder.onnx", "encoder-160ms.onnx" })) orelse return error.InvalidHeader;
+        const dec = (try findOnnxFileNamed(io, alloc, in_dir, &.{ "decoder.onnx", "decoder-160ms.onnx" })) orelse return error.InvalidHeader;
+        const join = (try findOnnxFileNamed(io, alloc, in_dir, &.{ "joiner.onnx", "joiner-160ms.onnx" })) orelse return error.InvalidHeader;
+        try mapped.append(alloc, enc.mapped);
+        try mapped.append(alloc, dec.mapped);
+        try mapped.append(alloc, join.mapped);
+        try packXasrOnnxPart(alloc, &tensors, &blobs, "encoder", enc, mode);
+        try packXasrOnnxPart(alloc, &tensors, &blobs, "decoder", dec, mode);
+        try packXasrOnnxPart(alloc, &tensors, &blobs, "joiner", join, mode);
+    }
+    std.mem.sort(zpack.TensorWrite, tensors.items, {}, zpackTensorLess);
+    try appendXasrConfigBlobs(io, alloc, &blobs, in_dir);
+    const scratch = try std.heap.page_allocator.alloc(f32, 65536);
+    defer std.heap.page_allocator.free(scratch);
+    try zpack.writeFile(io, alloc, out_path, tensors.items, blobs.items, scratch);
+}
+
+/// Export a supported tensor-model directory as a `.zpack` single-file
+/// artifact.  This is deliberately separate from GGUF export: the container is
+/// simpler, stores original config/tokenizer files as verifiable blobs, and
+/// defaults to q4_0/q8_0 payloads that remain directly mmap-able at runtime.
+pub fn packPath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_path: []const u8, mode: zpack.QuantMode) LoadError!void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+
+    const cfg_path = try pathJoin(aalloc, in_dir, "config.json");
+    var cfg_bytes = tryReadFile(io, aalloc, cfg_path);
+    var native_sensevoice = false;
+    var native_funasr = false;
+    if (cfg_bytes == null) {
+        const yaml_path = try pathJoin(aalloc, in_dir, "config.yaml");
+        if (tryReadFile(io, aalloc, yaml_path)) |yb| {
+            cfg_bytes = yb;
+            if (std.mem.indexOf(u8, yb, "FunASRNano") != null) {
+                native_funasr = true;
+            } else {
+                native_sensevoice = true;
+            }
+        }
+    }
+    var cfg_opt: ?cfgmod.ModelConfig = null;
+    if (cfg_bytes) |cb| {
+        cfg_opt = if (native_funasr)
+            try cfgmod.parseFunAsrNanoYaml(aalloc, cb)
+        else if (native_sensevoice)
+            try cfgmod.parseSenseVoiceYaml(aalloc, cb)
+        else
+            try cfgmod.parseConfig(aalloc, cb);
+    }
+
+    if (cfg_opt) |cfg0| {
+        if (cfg0.family == .xasr_onnx) return packXasrOnnx(io, aalloc, in_dir, out_path, mode, cfg0);
+    }
+
+    var table = st.TensorTable.init(aalloc);
+    defer table.deinit();
+    var mapped: std.ArrayList(platform.Mapped) = .empty;
+    defer {
+        for (mapped.items) |*mm| mm.deinit(aalloc);
+        mapped.deinit(aalloc);
+    }
+    if (native_sensevoice or native_funasr) {
+        const pt_path = try pathJoin(aalloc, in_dir, "model.pt");
+        const pt_map = tryMapFile(io, aalloc, pt_path) orelse return error.InvalidHeader;
+        try mapped.append(aalloc, pt_map);
+        try torchzip.loadTorchZip(aalloc, mapped.items[mapped.items.len - 1].bytes, &table);
+    } else {
+        try loadDirWeights(io, aalloc, in_dir, &table, &mapped);
+    }
+    var tensors: std.ArrayList(zpack.TensorWrite) = .empty;
+    var it = table.map.iterator();
+    while (it.next()) |e| {
+        var v = e.value_ptr.*;
+        const shape = if (v.ndim == 0)
+            try aalloc.dupe(usize, &.{1})
+        else
+            try aalloc.dupe(usize, v.shape[0..v.ndim]);
+        if (v.ndim == 0) {
+            v.shape = .{ 1, 0, 0, 0 };
+            v.ndim = 1;
+        }
+        try tensors.append(aalloc, .{
+            .name = e.key_ptr.*,
+            .shape = shape,
+            .view = v,
+            .dtype = zpackTargetDtype(v, mode),
+        });
+    }
+    std.mem.sort(zpack.TensorWrite, tensors.items, {}, zpackTensorLess);
+
+    var blobs: std.ArrayList(zpack.BlobWrite) = .empty;
+    const blob_names = [_][]const u8{
+        "config.json",
+        "config.yaml",
+        "generation_config.json",
+        "preprocessor_config.json",
+        "processor_config.json",
+        "configuration.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "vocab.json",
+        "merges.txt",
+        "tokens.txt",
+        "chn_jpn_yue_eng_ko_spectok.bpe.model",
+        "sensevoice.bpe.model",
+        "tokens.bpe.model",
+        "Qwen3-0.6B/tokenizer.json",
+        "Qwen3-0.6B/tokenizer_config.json",
+    };
+    for (blob_names) |name| try appendZpackBlobIfExists(io, aalloc, &blobs, in_dir, name);
+    // Native SenseVoice packages may name their SentencePiece model through
+    // configuration.json rather than using one of the conventional filenames.
+    // Mirror the directory loader's discovery rule so the single file remains
+    // self-contained for those packages too.
+    const configuration_path = try pathJoin(aalloc, in_dir, "configuration.json");
+    if (tryReadFile(io, aalloc, configuration_path)) |conf| {
+        if (std.mem.indexOf(u8, conf, ".bpe.model")) |end| {
+            var start = end;
+            while (start > 0) {
+                const c = conf[start - 1];
+                if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.') {
+                    start -= 1;
+                } else break;
+            }
+            const sp_name = conf[start .. end + ".bpe.model".len];
+            try appendZpackBlobIfExists(io, aalloc, &blobs, in_dir, sp_name);
+        }
+    }
+
+    const scratch = try std.heap.page_allocator.alloc(f32, 65536);
+    defer std.heap.page_allocator.free(scratch);
+    try zpack.writeFile(io, aalloc, out_path, tensors.items, blobs.items, scratch);
 }
 
 pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_path: []const u8, quantize_q8: bool) LoadError!void {
