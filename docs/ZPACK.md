@@ -12,6 +12,12 @@ zig-out/bin/zstt convert --model models/Fun-ASR-Nano --out funasr-q4.zpack
 # Higher accuracy margin, larger artifact
 zig-out/bin/zstt convert --model models/Fun-ASR-Nano --out funasr-q8.zpack --quant q8
 
+# Mixed precision: q4 by default, with sensitive tensor groups kept at q8/f32.
+# Patterns use * and ? globs matched against complete tensor names and may be repeated.
+zig-out/bin/zstt convert --model models/Moonshine --out moonshine-mixed.zpack --quant q4 \
+  --quant-keep-q8 'model.decoder.layers.*.self_attn.*.weight' \
+  --quant-keep-q8 'model.decoder.layers.*.encoder_attn.*.weight'
+
 # Other width-preserving modes
 zig-out/bin/zstt convert --model model-dir --out model.zpack --quant f16
 zig-out/bin/zstt convert --model model-dir --out model.zpack --quant bf16
@@ -24,6 +30,14 @@ zig-out/bin/zstt transcribe --model funasr-q4.zpack --audio input.wav --lang zh
 
 The same file works through `serve` and the C ABI because it is handled by the
 normal `loadFromPath` engine entry point.
+
+`--quant-keep-q8` upgrades matching q4 candidate tensors to q8_0;
+`--quant-keep-f32` keeps matching quantized candidates dense and takes precedence
+when both patterns match. The overrides only apply to tensors that already satisfy
+the quantized-matrix shape rule; irregular small tensors are not forced into a
+quantized layout. Mixed precision is intentionally explicit because the sensitive
+tensor groups are model-dependent: measure transcript accuracy on a representative
+set rather than assuming that any one tensor or layer is universally sensitive.
 
 ## Design
 

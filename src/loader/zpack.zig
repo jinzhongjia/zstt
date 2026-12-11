@@ -44,6 +44,42 @@ pub const QuantMode = enum {
     }
 };
 
+/// Match `text` against a small shell-style glob language containing only
+/// literal bytes, `?` (one byte) and `*` (zero or more bytes).  Tensor names
+/// are ASCII in practice, but the matcher deliberately operates on bytes so it
+/// remains deterministic for any future UTF-8 names.
+pub fn globMatch(pattern: []const u8, text: []const u8) bool {
+    var p: usize = 0;
+    var t: usize = 0;
+    var star: ?usize = null;
+    var star_text: usize = 0;
+    while (t < text.len) {
+        if (p < pattern.len and (pattern[p] == '?' or pattern[p] == text[t])) {
+            p += 1;
+            t += 1;
+        } else if (p < pattern.len and pattern[p] == '*') {
+            star = p;
+            p += 1;
+            star_text = t;
+        } else if (star) |sp| {
+            p = sp + 1;
+            star_text += 1;
+            t = star_text;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.len and pattern[p] == '*') p += 1;
+    return p == pattern.len;
+}
+
+pub fn matchesAnyGlob(patterns: []const []const u8, text: []const u8) bool {
+    for (patterns) |pattern| {
+        if (globMatch(pattern, text)) return true;
+    }
+    return false;
+}
+
 pub const TensorWrite = struct {
     name: []const u8,
     shape: []const usize,
@@ -534,4 +570,15 @@ test "q4 encode matches dequantizer" {
     for (dec, vals) |got, src| {
         try std.testing.expect(@abs(got - src) <= 0.07);
     }
+}
+
+test "glob tensor name matching" {
+    try std.testing.expect(globMatch("model.decoder.*.self_attn.*.weight", "model.decoder.layers.3.self_attn.v_proj.weight"));
+    try std.testing.expect(!globMatch("model.decoder.*.self_attn.*.weight", "model.decoder.layers.3.encoder_attn.v_proj.weight"));
+    try std.testing.expect(globMatch("layers.1?.feed_forward", "layers.16.feed_forward"));
+    try std.testing.expect(!globMatch("layers.1?.feed_forward", "layers.1.feed_forward"));
+    try std.testing.expect(globMatch("exact.name", "exact.name"));
+    try std.testing.expect(!globMatch("exact.name", "xexact.name"));
+    try std.testing.expect(matchesAnyGlob(&.{ "*.encoder_attn.*", "*.self_attn.*" }, "model.decoder.layers.0.self_attn.q_proj.weight"));
+    try std.testing.expect(!matchesAnyGlob(&.{ "*.encoder_attn.*", "*.self_attn.*" }, "model.encoder.layers.0.mlp.weight"));
 }
