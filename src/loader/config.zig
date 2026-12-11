@@ -11,6 +11,7 @@ pub const FrontendCfg = struct {
     n_fft: u32 = 400,
     hop: u32 = 160,
     n_mels: u32 = 80,
+    max_frames: u32 = 0,
 };
 
 pub const WhisperCfg = struct {
@@ -24,6 +25,12 @@ pub const WhisperCfg = struct {
     max_source_positions: u32 = 1500,
     max_target_positions: u32 = 448,
     d_ff: u32 = 0,
+    decoder_d_ff: u32 = 0,
+    decoder_start_token_id: ?u32 = null,
+    default_language_token_id: ?u32 = null,
+    task_token_id: ?u32 = null,
+    no_timestamps_token_id: ?u32 = null,
+    return_timestamps: bool = false,
 };
 
 pub const CohereCfg = struct {
@@ -198,6 +205,8 @@ pub const ModelConfig = struct {
     suppress_ids: []const u32 = &.{},
     begin_suppress_ids: []const u32 = &.{},
     max_new_tokens: u32 = 224,
+    max_length: u32 = 0,
+    max_new_tokens_explicit: bool = false,
     no_repeat_ngram: u32 = 0,
     num_beams_note: u32 = 1,
 };
@@ -227,6 +236,12 @@ fn uintAny(root: json.Value, keys: []const []const u8, def: u32) LoadError!u32 {
         }
     }
     return def;
+}
+
+fn uintOptField(root: json.Value, key: []const u8) LoadError!?u32 {
+    const v = intField(root, key) orelse return null;
+    if (v < 0 or v > 1_000_000) return error.InvalidConfig;
+    return @intCast(v);
 }
 
 pub fn detectFamily(root: json.Value) Family {
@@ -306,6 +321,8 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
                 .max_source_positions = try uintField(root, "max_source_positions", 1500),
                 .max_target_positions = try uintField(root, "max_target_positions", 448),
                 .d_ff = try uintAny(root, &.{ "encoder_ffn_dim", "d_ff" }, 0),
+                .decoder_d_ff = try uintAny(root, &.{ "decoder_ffn_dim", "encoder_ffn_dim", "d_ff" }, 0),
+                .decoder_start_token_id = try uintOptField(root, "decoder_start_token_id"),
             };
             if (cfg.whisper.encoder_heads == 0 or cfg.whisper.decoder_heads == 0 or cfg.whisper.vocab_size == 0) return error.InvalidConfig;
             if (d_model % cfg.whisper.encoder_heads != 0) return error.InvalidConfig;
@@ -553,7 +570,14 @@ pub const GenerationLists = struct {
     suppress: []const u32 = &.{},
     begin_suppress: []const u32 = &.{},
     max_new_tokens: u32 = 0,
+    max_length: u32 = 0,
+    max_new_tokens_explicit: bool = false,
     no_repeat_ngram: ?u32 = null,
+    decoder_start_token_id: ?u32 = null,
+    default_language_token_id: ?u32 = null,
+    task_token_id: ?u32 = null,
+    no_timestamps_token_id: ?u32 = null,
+    return_timestamps: ?bool = null,
 };
 
 fn intListField(alloc: std.mem.Allocator, root: json.Value, key: []const u8) LoadError![]const u32 {
@@ -575,6 +599,31 @@ fn intListField(alloc: std.mem.Allocator, root: json.Value, key: []const u8) Loa
     return &.{};
 }
 
+fn optionalTokenId(v: json.Value) ?u32 {
+    const x = v.asInt() orelse return null;
+    if (x < 0 or x > 1_000_000) return null;
+    return @intCast(x);
+}
+
+/// Resolve Whisper generation-config indirection of the form
+/// `language` + `lang_to_id` or `task` + `task_to_id`. Language map keys
+/// are angle-bracketed (`<|fi|>`); task map keys are bare (`transcribe`).
+fn mappedGenerationId(alloc: std.mem.Allocator, root: json.Value, scalar_key: []const u8, map_key: []const u8, angle_brackets: bool) LoadError!?u32 {
+    const scalar_v = root.get(scalar_key) orelse return null;
+    const scalar_raw = scalar_v.asString() orelse return null;
+    const scalar = json.decodeString(alloc, scalar_raw) catch |e| switch (e) {
+        error.InvalidJson => return error.InvalidHeader,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    const map = subObj(root, map_key) orelse return null;
+    const lookup = if (angle_brackets)
+        std.fmt.allocPrint(alloc, "<|{s}|>", .{scalar}) catch return error.OutOfMemory
+    else
+        scalar;
+    const id_v = map.get(lookup) orelse return null;
+    return optionalTokenId(id_v.*);
+}
+
 pub fn parseGenerationLists(alloc: std.mem.Allocator, src: []const u8) LoadError!GenerationLists {
     const root = json.parse(alloc, src) catch |e| switch (e) {
         error.InvalidJson => return error.InvalidHeader,
@@ -586,10 +635,19 @@ pub fn parseGenerationLists(alloc: std.mem.Allocator, src: []const u8) LoadError
     out.begin_suppress = try intListField(alloc, root, "begin_suppress_tokens");
     if (root.get("max_new_tokens")) |v| if (v.asInt()) |x| if (x > 0) {
         out.max_new_tokens = @intCast(x);
+        out.max_new_tokens_explicit = true;
+    };
+    if (root.get("max_length")) |v| if (v.asInt()) |x| if (x > 0) {
+        out.max_length = @intCast(x);
     };
     if (root.get("no_repeat_ngram_size")) |v| if (v.asInt()) |x| if (x >= 0) {
         out.no_repeat_ngram = @intCast(x);
     };
+    if (root.get("decoder_start_token_id")) |v| out.decoder_start_token_id = optionalTokenId(v.*);
+    if (root.get("no_timestamps_token_id")) |v| out.no_timestamps_token_id = optionalTokenId(v.*);
+    if (root.get("return_timestamps")) |v| out.return_timestamps = v.asBool();
+    out.default_language_token_id = try mappedGenerationId(alloc, root, "language", "lang_to_id", true);
+    out.task_token_id = try mappedGenerationId(alloc, root, "task", "task_to_id", false);
     return out;
 }
 
@@ -758,6 +816,34 @@ test "detect families" {
     try std.testing.expectEqual(@as(u32, 896), q.qwen.audio_d_model);
     try std.testing.expectEqual(@as(u32, 151936), q.qwen.vocab_size);
     try std.testing.expectError(error.InvalidConfig, parseConfig(a, "{\"model_type\":\"whisper\",\"d_model\":100,\"encoder_attention_heads\":3,\"decoder_attention_heads\":3,\"vocab_size\":100}"));
+}
+
+
+test "whisper large-v3 family and generation metadata parsing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg = try parseConfig(a,
+        \\{"model_type":"whisper","d_model":1280,"encoder_layers":32,"decoder_layers":4,"encoder_attention_heads":20,"decoder_attention_heads":20,"encoder_ffn_dim":5120,"decoder_ffn_dim":5120,"num_mel_bins":128,"vocab_size":51866,"max_source_positions":1500,"max_target_positions":448,"decoder_start_token_id":50258}
+    );
+    try std.testing.expectEqual(@as(u32,1280),cfg.whisper.d_model);
+    try std.testing.expectEqual(@as(u32,32),cfg.whisper.encoder_layers);
+    try std.testing.expectEqual(@as(u32,4),cfg.whisper.decoder_layers);
+    try std.testing.expectEqual(@as(u32,128),cfg.whisper.n_mels);
+    try std.testing.expectEqual(@as(u32,5120),cfg.whisper.d_ff);
+    try std.testing.expectEqual(@as(u32,5120),cfg.whisper.decoder_d_ff);
+    try std.testing.expectEqual(@as(?u32,50258),cfg.whisper.decoder_start_token_id);
+
+    const gl = try parseGenerationLists(a,
+        \\{"eos_token_id":51865,"decoder_start_token_id":51866,"language":"fi","lang_to_id":{"<|fi|>":51885},"task":"transcribe","task_to_id":{"transcribe":51968,"translate":51967},"no_timestamps_token_id":51972,"suppress_tokens":[],"begin_suppress_tokens":[220,50257],"max_length":448}
+    );
+    try std.testing.expectEqualSlices(u32,&.{51865},gl.eos);
+    try std.testing.expectEqual(@as(usize,0),gl.suppress.len);
+    try std.testing.expectEqualSlices(u32,&.{ 220, 50257 },gl.begin_suppress);
+    try std.testing.expectEqual(@as(?u32,51866),gl.decoder_start_token_id);
+    try std.testing.expectEqual(@as(?u32,51885),gl.default_language_token_id);
+    try std.testing.expectEqual(@as(?u32,51968),gl.task_token_id);
+    try std.testing.expectEqual(@as(?u32,51972),gl.no_timestamps_token_id);
 }
 
 test "no_repeat_ngram parsing" {

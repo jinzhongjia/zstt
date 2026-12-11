@@ -1,5 +1,6 @@
 const std = @import("std");
 const fft = @import("fft.zig");
+const torch_rng = @import("torch_rng.zig");
 
 pub const PadMode = enum { zero, reflect_start, reflect_both };
 
@@ -25,6 +26,7 @@ pub const Params = struct {
     snip_edges: bool = false,
     remove_dc_frame: bool = false,
     input_scale: f32 = 1.0,
+    dither: f32 = 0,
 };
 
 pub const LogKind = enum { log10, ln, ln_clamp };
@@ -180,15 +182,22 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
     const win_len: usize = win_len0;
     var src_samples = samples;
     var emphasized: ?[]f32 = null;
-    if (p.input_scale != 1.0 or (p.preemphasis != 0 and !p.remove_dc_frame)) {
+    if (p.input_scale != 1.0 or p.dither != 0 or (p.preemphasis != 0 and !p.remove_dc_frame)) {
         const buf = try alloc.alloc(f32, samples.len);
         emphasized = buf;
+        // Use the preprocessing buffer itself for the seeded noise sequence,
+        // then overwrite it in-place with the dithered/pre-emphasized signal.
+        if (p.dither != 0 and samples.len != 0) torch_rng.torchRandn(buf, samples.len);
+        var prev_base: f32 = 0;
         for (samples, 0..) |v, i| {
-            var scaled = v * p.input_scale;
+            var base = v * p.input_scale;
+            if (p.dither != 0) base += p.dither * buf[i];
+            var scaled = base;
             if (p.preemphasis != 0 and !p.remove_dc_frame) {
-                scaled = if (i == 0) scaled else scaled - p.preemphasis * samples[i - 1] * p.input_scale;
+                scaled = if (i == 0) scaled else scaled - p.preemphasis * prev_base;
             }
             buf[i] = scaled;
+            prev_base = base;
         }
         src_samples = buf;
     }

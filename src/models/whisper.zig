@@ -53,8 +53,11 @@ pub const WhisperModel = struct {
     embed: dt.TensorView,
     lm_head: ?dt.TensorView,
 
-    pub fn dFF(self: WhisperModel) usize {
+    pub fn encoderFF(self: WhisperModel) usize {
         return if (self.cfg.d_ff != 0) self.cfg.d_ff else @as(usize, self.cfg.d_model) * 4;
+    }
+    pub fn decoderFF(self: WhisperModel) usize {
+        return if (self.cfg.decoder_d_ff != 0) self.cfg.decoder_d_ff else self.encoderFF();
     }
 };
 
@@ -196,7 +199,7 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
     const scores_h = try alloc.alloc(f32, t2 * t2);
     const out_h = try alloc.alloc(f32, t2 * (d / @max(self.cfg.encoder_heads, 1)));
     const vt = try alloc.alloc(f32, t2 * (d / @max(self.cfg.encoder_heads, 1)));
-    const ff = self.dFF();
+    const ff = self.encoderFF();
     const fbuf = try alloc.alloc(f32, t2 * ff);
     if (debug_dump) dumpStats("enc.conv+pos", x);
     for (self.enc_layers, 0..) |*layer, li| {
@@ -289,7 +292,7 @@ fn decStep(
     const att = try alloc.alloc(f32, d);
     const tmp = try alloc.alloc(f32, d);
     const scores = try alloc.alloc(f32, @max(@as(usize, self.cfg.max_target_positions), enc.len));
-    const ff = self.dFF();
+    const ff = self.decoderFF();
     const fbuf = try alloc.alloc(f32, ff);
     const layer_d = d;
     _ = layer_d;
@@ -327,25 +330,46 @@ fn decStep(
     stt.pos = pos + 1;
 }
 
-pub fn buildPrompt(tok: *tokenizer_mod.Tokenizer, lang: []const u8) LoadError![]const u32 {
+fn promptToken(tok: *tokenizer_mod.Tokenizer, configured: ?u32, fallback_name: []const u8) LoadError!u32 {
+    if (configured) |id| return id;
+    return tok.findSpecial(fallback_name);
+}
+
+pub fn buildPrompt(tok: *tokenizer_mod.Tokenizer, lang: []const u8, cfg: Cfg) LoadError![]const u32 {
     var lang_id: ?u32 = null;
     if (!std.mem.eql(u8, lang, "auto") and lang.len > 0) {
         var buf: [64]u8 = undefined;
         const name_str = std.fmt.bufPrint(&buf, "<|{s}|>", .{lang}) catch return error.MissingSpecialToken;
-        lang_id = tok.findSpecialOpt(name_str);
+        // HF raises for a language tag the checkpoint does not support;
+        // silently dropping the tag would change the decoder prompt instead.
+        lang_id = try tok.findSpecial(name_str);
     }
-    return buildPromptWithLang(tok, lang_id);
+    return buildPromptWithLang(tok, lang_id, cfg);
 }
 
-fn buildPromptWithLang(tok: *tokenizer_mod.Tokenizer, lang_id: ?u32) LoadError![]const u32 {
+fn buildPromptWithLang(tok: *tokenizer_mod.Tokenizer, lang_id: ?u32, cfg: Cfg) LoadError![]const u32 {
     const alloc = tok.alloc;
     var ids: std.ArrayList(u32) = .empty;
     errdefer ids.deinit(alloc);
-    try ids.append(alloc, try tok.findSpecial("<|startoftranscript|>"));
+    try ids.append(alloc, try promptToken(tok, cfg.decoder_start_token_id, "<|startoftranscript|>"));
     if (lang_id) |lid| try ids.append(alloc, lid);
-    try ids.append(alloc, try tok.findSpecial("<|transcribe|>"));
-    if (tok.findSpecialOpt("<|notimestamps|>")) |nt| try ids.append(alloc, nt);
+    try ids.append(alloc, try promptToken(tok, cfg.task_token_id, "<|transcribe|>"));
+    if (!cfg.return_timestamps) {
+        if (cfg.no_timestamps_token_id orelse tok.findSpecialOpt("<|notimestamps|>")) |nt| try ids.append(alloc, nt);
+    }
     return ids.toOwnedSlice(alloc) catch return error.OutOfMemory;
+}
+
+fn isLanguageTokenName(tok_name: []const u8) bool {
+    // Whisper uses two-letter tags for most languages but three-letter
+    // tags for a few (notably <|yue|> and <|haw|>). Control/task tokens
+    // are longer, so they are naturally excluded.
+    if (tok_name.len < 6 or tok_name.len > 7) return false;
+    if (tok_name[0] != '<' or tok_name[1] != '|' or tok_name[tok_name.len - 2] != '|' or tok_name[tok_name.len - 1] != '>') return false;
+    for (tok_name[2 .. tok_name.len - 2]) |c| {
+        if (!std.ascii.isAlphabetic(c) or !std.ascii.isLower(c)) return false;
+    }
+    return true;
 }
 
 fn detectLanguage(tok: *tokenizer_mod.Tokenizer, logits: []const f32) ?u32 {
@@ -354,9 +378,7 @@ fn detectLanguage(tok: *tokenizer_mod.Tokenizer, logits: []const f32) ?u32 {
     var it = tok.specials.iterator();
     while (it.next()) |e| {
         const tok_name = e.key_ptr.*;
-        if (tok_name.len != 6) continue;
-        if (tok_name[0] != '<' or tok_name[1] != '|' or tok_name[4] != '|' or tok_name[5] != '>') continue;
-        if (!std.ascii.isAlphabetic(tok_name[2]) or !std.ascii.isAlphabetic(tok_name[3])) continue;
+        if (!isLanguageTokenName(tok_name)) continue;
         const id = e.value_ptr.*;
         if (id >= logits.len) continue;
         if (logits[id] > best_v) {
@@ -395,13 +417,20 @@ pub fn transcribe(
     const logits = try alloc.alloc(f32, vocab);
     var prompt: []const u32 = undefined;
     if (std.mem.eql(u8, lang, "auto") or lang.len == 0) {
-        try decStep(self, alloc, &stt, enc, try tok.findSpecial("<|startoftranscript|>"), logits, params.threads);
-        const detected = detectLanguage(tok, logits);
-        if (params.debug_dump) common.dbgPrint("[dump] detected lang id={?d}\n", .{detected});
-        stt.pos = 0;
-        prompt = try buildPromptWithLang(tok, detected);
+        if (self.cfg.default_language_token_id) |fixed_lang| {
+            // Monolingual language-pack checkpoints bake their language
+            // into generation_config; HF does not run detection for them.
+            prompt = try buildPromptWithLang(tok, fixed_lang, self.cfg);
+        } else {
+            const start_id = try promptToken(tok, self.cfg.decoder_start_token_id, "<|startoftranscript|>");
+            try decStep(self, alloc, &stt, enc, start_id, logits, params.threads);
+            const detected = detectLanguage(tok, logits);
+            if (params.debug_dump) common.dbgPrint("[dump] detected lang id={?d}\n", .{detected});
+            stt.pos = 0;
+            prompt = try buildPromptWithLang(tok, detected, self.cfg);
+        }
     } else {
-        prompt = try buildPrompt(tok, lang);
+        prompt = try buildPrompt(tok, lang, self.cfg);
     }
     var history: std.ArrayList(u32) = .empty;
     errdefer history.deinit(alloc);
@@ -421,8 +450,9 @@ pub fn transcribe(
     }
     var out_ids: std.ArrayList(u32) = .empty;
     errdefer out_ids.deinit(alloc);
-    var step: u32 = 0;
-    while (step < params.max_new_tokens) : (step += 1) {
+    const max_new = common.generationNewTokenCap(params, prompt.len);
+    var step: usize = 0;
+    while (step < max_new) : (step += 1) {
         if (stt.pos >= max_pos) break;
         common.applySuppress(logits, params, step == 0);
         common.applyNoRepeatNgram(logits, history.items, params.no_repeat_ngram);
@@ -455,4 +485,59 @@ pub fn transcribe(
         }
     }
     return out_ids.toOwnedSlice(alloc) catch return error.OutOfMemory;
+}
+
+fn testCfg() Cfg {
+    return .{
+        .d_model = 1280,
+        .encoder_layers = 32,
+        .decoder_layers = 32,
+        .encoder_heads = 20,
+        .decoder_heads = 20,
+        .n_mels = 128,
+        .vocab_size = 53474,
+    };
+}
+
+fn testTokenizer(alloc: std.mem.Allocator) !tokenizer_mod.Tokenizer {
+    return tokenizer_mod.loadTokenizerJson(alloc,
+        \\{"model":{"vocab":{"a":0},"merges":[]},"added_tokens":[
+        \\{"content":"<|en|>","id":50259,"special":true},
+        \\{"content":"<|yue|>","id":50358,"special":true},
+        \\{"content":"<|startoftranscript|>","id":50258,"special":true},
+        \\{"content":"<|transcribe|>","id":50360,"special":true},
+        \\{"content":"<|notimestamps|>","id":50364,"special":true}
+        \\]}
+    );
+}
+
+test "whisper prompt uses exact generation ids" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tok = try testTokenizer(alloc);
+    var cfg = testCfg();
+    cfg.decoder_start_token_id = 51866;
+    cfg.task_token_id = 51968;
+    cfg.no_timestamps_token_id = 51972;
+    const ids = try buildPromptWithLang(&tok, 51885, cfg);
+    try std.testing.expectEqualSlices(u32,&.{ 51866, 51885, 51968, 51972 },ids);
+    cfg.return_timestamps = true;
+    const ts_ids = try buildPromptWithLang(&tok, 51885, cfg);
+    try std.testing.expectEqualSlices(u32,&.{ 51866, 51885, 51968 },ts_ids);
+}
+
+test "whisper language detection accepts three letter tags" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tok = try testTokenizer(alloc);
+    const logits = try alloc.alloc(f32,50365);
+    @memset(logits,-100);
+    logits[50259]=1;
+    logits[50358]=2;
+    try std.testing.expectEqual(@as(?u32,50358),detectLanguage(&tok,logits));
+    try std.testing.expect(isLanguageTokenName("<|fi|>"));
+    try std.testing.expect(isLanguageTokenName("<|haw|>"));
+    try std.testing.expect(!isLanguageTokenName("<|transcribe|>"));
 }
