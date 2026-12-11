@@ -854,7 +854,7 @@ pub fn streamCreate(self: *const MoonshineStreamingModel, alloc: std.mem.Allocat
             .att = alloc.alloc(f32, qdim) catch return error.OutOfMemory,
             .tmp = alloc.alloc(f32, dd) catch return error.OutOfMemory,
             .fbuf = alloc.alloc(f32, 2 * @as(usize, cfg.dec_intermediate)) catch return error.OutOfMemory,
-            .scores = alloc.alloc(f32, @max(max_decode_pos, @as(usize, 4096))) catch return error.OutOfMemory,
+            .scores = alloc.alloc(f32, @max(max_decode_pos, @as(usize, cfg.max_position_embeddings))) catch return error.OutOfMemory,
         },
         .logits = alloc.alloc(f32, cfg.vocab_size) catch return error.OutOfMemory,
         .max_decode_pos = max_decode_pos,
@@ -955,6 +955,17 @@ fn streamDrainLayer(sess: *StreamSession, li: usize, final: bool) LoadError!void
     }
 }
 
+fn streamDrainLayerFinal(sess: *StreamSession, li: usize) LoadError!void {
+    const layer = &sess.layers[li];
+    while (try layer.computeNext(sess.model.cfg, true)) {
+        if (li + 1 == sess.layers.len) {
+            try streamEmitEncoderRow(sess, layer.output_count - 1, layer.outrow);
+        } else {
+            try sess.layers[li + 1].appendInput(sess.model.cfg, layer.outrow);
+        }
+    }
+}
+
 fn streamAppendLayerInput(sess: *StreamSession, li: usize, row: []const f32, final: bool) LoadError!void {
     try sess.layers[li].appendInput(sess.model.cfg, row);
     try streamDrainLayer(sess, li, final);
@@ -989,7 +1000,9 @@ pub fn streamFinalizeEncoder(sess: *StreamSession) LoadError!void {
         try streamProcessFrame(sess, sess.sample_buf, false);
         sess.sample_len = 0;
     }
-    try streamDrainLayer(sess, 0, true);
+    for (0..sess.layers.len) |li| {
+        try streamDrainLayerFinal(sess, li);
+    }
     sess.finalized = true;
 }
 
