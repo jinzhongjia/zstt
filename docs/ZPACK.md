@@ -58,18 +58,27 @@ or embedded in the slim graph.
 
 At load time zstt parses the slim graph with the same ONNX-subset interpreter as
 the original directory. When an initializer has no embedded payload, the runtime
-resolves the corresponding namespaced `.zpack` tensor by name, validates rank,
-shape and dtype, and materializes the same logical fp32 tensor before execution.
-Thus no ONNX operator semantics are rewritten or approximated beyond the chosen
-weight quantization itself.
+resolves the corresponding namespaced `.zpack` tensor by name and validates rank,
+shape and dtype. Initializers consumed by anything other than MatMul right-hand
+weights are still materialized as normal fp32 tensors, preserving the conservative
+fallback. An eligible q4/q8 initializer whose every use is the right-hand input of
+a MatMul is kept compressed in the mmap instead: the fused kernel dequantizes one
+32-weight block in registers and immediately multiplies it into the activation,
+without creating either a full fp32 initializer or the interpreter's additional
+packed fp32 MatMul copy. Thus no ONNX operator semantics are rewritten or
+approximated beyond the chosen weight quantization itself.
+
+This direct path is deliberately narrow. If the same tensor is consumed by Add,
+Slice, Gather, Conv, Gemm, a graph output, a shadowing subgraph value or MatMul
+input A, the runtime uses the dense fallback. This keeps correctness independent
+of conversion-time assumptions about the graph.
 
 This is still a v1 `.zpack`: the container format did not need a version bump
-because fixed tensors and blobs already carry the representation. Current memory
-behavior is conservative: external quantized initializers are dequantized to
-fp32 when an ONNX session starts, and the existing interpreter may additionally
-pack hot MatMul weights for speed. The compressed mmap therefore substantially
-reduces file size and file-backed bytes, but runtime RAM does not shrink by the
-full q4/q8 compression ratio yet.
+because fixed tensors and blobs already carry the representation. Direct
+quantized execution trades speed for memory in streaming X-ASR: weights are
+decoded again for each small streaming step rather than once at session startup.
+The mmap and RAM footprint drop dramatically, while wall-clock inference is
+currently slower than the original fp32-packed interpreter on a fast desktop CPU.
 
 ## Binary layout, version 1
 
@@ -167,11 +176,14 @@ Examples with 4 threads:
   q4 0.59 GB max RSS / 0.87 s, identical transcript.
 - Qwen3-ASR-0.6B Chinese utterance: original 3.03 GB max RSS / 2.27 s;
   q4 0.58 GB max RSS / 2.11 s, identical transcript.
-- X-ASR ONNX Chinese utterance, ReleaseFast with 4 threads: original directory
-  about 1.8 GB max RSS / 0.48-0.51 s; q4 `.zpack` about 1.3 GB max RSS /
-  0.46-0.49 s; q8 `.zpack` about 1.35 GB max RSS / 0.48-0.49 s. q4 and q8
-  transcripts both matched the original exactly in this smoke test. The q8
-  artifact was 168 MiB (3.50x smaller than the ONNX files).
+- X-ASR ONNX Chinese utterance, ReleaseFast with 4 threads and direct quantized
+  MatMul execution: original directory about 1.76 GiB max RSS / 0.47-0.50 s
+  warm; q4 `.zpack` about 210 MiB max RSS / 1.03-1.04 s; q8 `.zpack` about
+  281 MiB max RSS / 1.10 s. q4 and q8 transcripts both matched the original
+  exactly in this smoke test. The q4 artifact was 96 MiB (6.09x smaller than
+  the ONNX files); q8 was 168 MiB (3.50x smaller). The speed regression is the
+  deliberate streaming trade-off described above: compressed weights are decoded
+  during every small streaming step instead of being expanded and packed once.
 - Fast structural `inspect` of the 568 MB Fun-ASR q4 artifact completed in
   about 0.01 s with about 5 MB max RSS because the payload is only mapped.
 
