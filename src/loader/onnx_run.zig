@@ -2983,9 +2983,19 @@ const QuantKnCtx = struct {
     m: usize,
     kdim: usize,
     n: usize,
+    blocks: usize,
 };
 
-fn dequantQuantKnBlockVec(dtype: dt.DType, src: []const u8) @Vector(32, f32) {
+const QuantKnDecoded = struct {
+    values: @Vector(32, f32),
+    scale: f32,
+};
+
+/// Decode integer codes and their scale, but do not yet apply either the
+/// scale or the integer zero offset. The offset is constant for every lane
+/// (8 for q4, 128 for sign-flipped q8); because activation and scale are
+/// scalar within one block, it can be factored out of the k accumulation.
+fn decodeQuantKnBlockVec(comptime dtype: dt.DType, src: []const u8) QuantKnDecoded {
     const scale_bits = std.mem.readInt(u16, src[0..2], .little);
     const scale: f32 = @floatCast(@as(f16, @bitCast(scale_bits)));
     const V32f = @Vector(32, f32);
@@ -2995,71 +3005,152 @@ fn dequantQuantKnBlockVec(dtype: dt.DType, src: []const u8) @Vector(32, f32) {
             const lo = packed_nibbles & @as(@Vector(16, u8), @splat(0x0f));
             const hi = packed_nibbles >> @as(@Vector(16, u8), @splat(4));
             const q_u8 = std.simd.join(lo, hi);
-            const q_i8: @Vector(32, i8) = @intCast(q_u8);
-            const centered = q_i8 - @as(@Vector(32, i8), @splat(8));
-            const qf: V32f = @floatFromInt(centered);
-            return qf * @as(V32f, @splat(scale));
+            const qf: V32f = @floatFromInt(q_u8);
+            return .{ .values = qf, .scale = scale };
         },
         .q8_0 => {
-            const q_u8: @Vector(32, u8) = src[2..34].*;
-            const q_i8: @Vector(32, i8) = @bitCast(q_u8);
-            const qf: V32f = @floatFromInt(q_i8);
-            return qf * @as(V32f, @splat(scale));
+            const raw: @Vector(32, u8) = src[2..34].*;
+            // xoring the sign bit maps signed q to unsigned q+128 exactly.
+            // As with q4's +8 bias, the constant subtraction is factored out
+            // of the whole k accumulation instead of happening per lane.
+            const q_u8 = raw ^ @as(@Vector(32, u8), @splat(0x80));
+            const qf: V32f = @floatFromInt(q_u8);
+            return .{ .values = qf, .scale = scale };
         },
         else => unreachable,
     }
 }
 
-fn quantKnRowTile(comptime rows: usize, ctx: *const QuantKnCtx, row0: usize, block: usize) void {
+fn quantKnOffset(comptime dtype: dt.DType) f32 {
+    return switch (dtype) {
+        .q4_0 => 8,
+        .q8_0 => 128,
+        else => unreachable,
+    };
+}
+
+fn quantKnRowTile(comptime rows: usize, comptime dtype: dt.DType, ctx: *const QuantKnCtx, row0: usize, block: usize) void {
     const V32f = @Vector(32, f32);
     const c0 = block * 32;
-    const info = ctx.w.dtype.blockInfo().?;
+    const info = comptime dtype.blockInfo().?;
     const row_stride = (ctx.n / 32) * info.bytes;
     var acc: [rows]V32f = undefined;
-    inline for (0..rows) |r| acc[r] = @splat(0);
+    var scaled_sum: [rows]f32 = undefined;
+    inline for (0..rows) |r| {
+        acc[r] = @splat(0);
+        scaled_sum[r] = 0;
+    }
     for (0..ctx.kdim) |k| {
         const src = ctx.w.bytes[k * row_stride + block * info.bytes ..][0..info.bytes];
-        const wv = dequantQuantKnBlockVec(ctx.w.dtype, src);
+        const dec = decodeQuantKnBlockVec(dtype, src);
         inline for (0..rows) |r| {
-            const av: V32f = @splat(ctx.a[(row0 + r) * ctx.kdim + k]);
-            acc[r] = @mulAdd(V32f, av, wv, acc[r]);
+            const asc = ctx.a[(row0 + r) * ctx.kdim + k] * dec.scale;
+            scaled_sum[r] += asc;
+            const av: V32f = @splat(asc);
+            acc[r] = @mulAdd(V32f, av, dec.values, acc[r]);
         }
     }
     inline for (0..rows) |r| {
-        ctx.out[(row0 + r) * ctx.n + c0 ..][0..32].* = acc[r];
+        const correction: V32f = @splat(quantKnOffset(dtype) * scaled_sum[r]);
+        ctx.out[(row0 + r) * ctx.n + c0 ..][0..32].* = acc[r] - correction;
     }
 }
 
-/// One 32-column block of A[M,K] x W[K,N], where W is q4_0/q8_0 row-major
-/// [K,N]. A four-row tile reuses every dequantized 32-weight block in vector
-/// registers, so the hot loop neither materializes the whole weight matrix nor
-/// round-trips partial sums through memory for every k.
-fn quantKnBlock(ctx: *QuantKnCtx, block: usize) void {
-    var row: usize = 0;
-    while (row + 4 <= ctx.m) : (row += 4) quantKnRowTile(4, ctx, row, block);
-    const rem = ctx.m - row;
-    if (rem >= 3) {
-        quantKnRowTile(3, ctx, row, block);
-        row += 3;
+/// Four adjacent 32-column blocks for the dominant streaming GEMV case
+/// (M=1). The four independent accumulator chains hide dequantization and FMA
+/// latency, and the four blocks are contiguous within every compressed row.
+fn quantKnGemv4(comptime dtype: dt.DType, ctx: *const QuantKnCtx, block0: usize) void {
+    const V32f = @Vector(32, f32);
+    const info = comptime dtype.blockInfo().?;
+    const row_stride = (ctx.n / 32) * info.bytes;
+    var acc: [4]V32f = undefined;
+    var scaled_sum: [4]f32 = .{ 0, 0, 0, 0 };
+    inline for (0..4) |b| acc[b] = @splat(0);
+    for (0..ctx.kdim) |k| {
+        const row = ctx.w.bytes[k * row_stride ..];
+        const x = ctx.a[k];
+        inline for (0..4) |b| {
+            const block = block0 + b;
+            const src = row[block * info.bytes ..][0..info.bytes];
+            const dec = decodeQuantKnBlockVec(dtype, src);
+            const asc = x * dec.scale;
+            scaled_sum[b] += asc;
+            const av: V32f = @splat(asc);
+            acc[b] = @mulAdd(V32f, av, dec.values, acc[b]);
+        }
     }
-    if (ctx.m - row >= 2) {
-        quantKnRowTile(2, ctx, row, block);
-        row += 2;
+    inline for (0..4) |b| {
+        const correction: V32f = @splat(quantKnOffset(dtype) * scaled_sum[b]);
+        ctx.out[(block0 + b) * 32 ..][0..32].* = acc[b] - correction;
     }
-    if (row < ctx.m) quantKnRowTile(1, ctx, row, block);
+}
+
+fn quantKnGemv1(comptime dtype: dt.DType, ctx: *const QuantKnCtx, block: usize) void {
+    quantKnRowTile(1, dtype, ctx, 0, block);
+}
+
+/// One task covers up to four 32-column blocks. The M=1 fast path keeps four
+/// independent accumulators; wider M uses row tiles per block to bound register
+/// pressure.
+fn quantKnBlock(comptime dtype: dt.DType, ctx: *QuantKnCtx, task: usize) void {
+    const block0 = task * 4;
+    if (ctx.m == 1) {
+        if (block0 + 4 <= ctx.blocks) {
+            quantKnGemv4(dtype, ctx, block0);
+        } else {
+            var block = block0;
+            while (block < ctx.blocks) : (block += 1) quantKnGemv1(dtype, ctx, block);
+        }
+        return;
+    }
+    var block = block0;
+    const end = @min(ctx.blocks, block0 + 4);
+    while (block < end) : (block += 1) {
+        var row: usize = 0;
+        while (row + 4 <= ctx.m) : (row += 4) quantKnRowTile(4, dtype, ctx, row, block);
+        const rem = ctx.m - row;
+        if (rem >= 3) {
+            quantKnRowTile(3, dtype, ctx, row, block);
+            row += 3;
+        }
+        if (ctx.m - row >= 2) {
+            quantKnRowTile(2, dtype, ctx, row, block);
+            row += 2;
+        }
+        if (row < ctx.m) quantKnRowTile(1, dtype, ctx, row, block);
+    }
+}
+
+fn quantKnBlockQ4(ctx: *QuantKnCtx, task: usize) void {
+    quantKnBlock(.q4_0, ctx, task);
+}
+
+fn quantKnBlockQ8(ctx: *QuantKnCtx, task: usize) void {
+    quantKnBlock(.q8_0, ctx, task);
 }
 
 /// Direct quantized A[M,K] x W[K,N] without materializing W. Quantized
 /// zpack tensors are guaranteed rank-2 with N divisible by 32.
 fn matmulQuantKN(a: []const f32, w: dt.TensorView, out: []f32, m: usize, kdim: usize, n: usize, threads: usize) void {
-    var ctx = QuantKnCtx{ .a = a, .w = w, .out = out, .m = m, .kdim = kdim, .n = n };
     const blocks = n / 32;
+    var ctx = QuantKnCtx{ .a = a, .w = w, .out = out, .m = m, .kdim = kdim, .n = n, .blocks = blocks };
+    const tasks = (blocks + 3) / 4;
     const work = @as(u128, m) * kdim * n;
-    if (work < (1 << 20) or blocks == 1) {
-        for (0..blocks) |b| quantKnBlock(&ctx, b);
+    if (work < (1 << 20) or tasks == 1) {
+        for (0..tasks) |b| {
+            switch (w.dtype) {
+                .q4_0 => quantKnBlockQ4(&ctx, b),
+                .q8_0 => quantKnBlockQ8(&ctx, b),
+                else => unreachable,
+            }
+        }
         return;
     }
-    pool.parRows(QuantKnCtx, &ctx, blocks, parThreads(threads), quantKnBlock);
+    switch (w.dtype) {
+        .q4_0 => pool.parRows(QuantKnCtx, &ctx, tasks, parThreads(threads), quantKnBlockQ4),
+        .q8_0 => pool.parRows(QuantKnCtx, &ctx, tasks, parThreads(threads), quantKnBlockQ8),
+        else => unreachable,
+    }
 }
 
 /// Matrix-vector [K] x [K,N] -> [N], vectorized over the contiguous N axis.
@@ -3982,6 +4073,89 @@ test "onnx interpreter resolves an external quantized initializer" {
     for (y.kind.f32) |v| try std.testing.expectApproxEqAbs(@as(f32, 3), v, 1e-3);
 }
 
+
+test "direct q4 matmul matches scalar dequantized reference" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = 5;
+    const kdim = 256;
+    const n = 1024;
+    const qbytes = try a.alloc(u8, kdim * (n / 32) * 18);
+    var seed: u32 = 0x12345678;
+    var pos: usize = 0;
+    while (pos < qbytes.len) : (pos += 18) {
+        seed = seed *% 1664525 +% 1013904223;
+        const scale = @as(f32, @floatFromInt((seed >> 8) % 37 + 3)) / 512.0;
+        std.mem.writeInt(u16, qbytes[pos..][0..2], dt.f32ToF16(scale), .little);
+        for (pos + 2..pos + 18) |i| {
+            seed = seed *% 1664525 +% 1013904223;
+            qbytes[i] = @truncate(seed >> 16);
+        }
+    }
+    const w: dt.TensorView = .{ .bytes = qbytes, .dtype = .q4_0, .shape = .{ kdim, n, 0, 0 }, .ndim = 2 };
+    const x = try a.alloc(f32, m * kdim);
+    for (x, 0..) |*v, i| {
+        v.* = @as(f32, @floatFromInt((i * 19 + 7) % 41)) / 32.0 - 0.625;
+    }
+    const out = try a.alloc(f32, m * n);
+    matmulQuantKN(x, w, out, m, kdim, n, 4);
+
+    for (0..m) |row| {
+        for (0..n) |col| {
+            var expect: f32 = 0;
+            const block_in_row = col / 32;
+            const lane = col % 32;
+            for (0..kdim) |k| {
+                const block = qbytes[(k * (n / 32) + block_in_row) * 18 ..][0..18];
+                const scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
+                const byte = block[2 + lane % 16];
+                const unsigned: i32 = if (lane < 16) byte & 0x0f else byte >> 4;
+                const weight = @as(f32, @floatFromInt(unsigned - 8)) * scale;
+                expect += x[row * kdim + k] * weight;
+            }
+            try std.testing.expectApproxEqAbs(expect, out[row * n + col], 1e-3);
+        }
+    }
+}
+
+test "direct q8 matmul matches scalar dequantized reference" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const kdim = 256;
+    const n = 1024;
+    const qbytes = try a.alloc(u8, kdim * (n / 32) * 34);
+    var seed: u32 = 0x87654321;
+    var pos: usize = 0;
+    while (pos < qbytes.len) : (pos += 34) {
+        seed = seed *% 1664525 +% 1013904223;
+        const scale = @as(f32, @floatFromInt((seed >> 8) % 31 + 2)) / 1024.0;
+        std.mem.writeInt(u16, qbytes[pos..][0..2], dt.f32ToF16(scale), .little);
+        for (pos + 2..pos + 34) |i| {
+            seed = seed *% 1664525 +% 1013904223;
+            qbytes[i] = @truncate(seed >> 16);
+        }
+    }
+    const w: dt.TensorView = .{ .bytes = qbytes, .dtype = .q8_0, .shape = .{ kdim, n, 0, 0 }, .ndim = 2 };
+    const x = try a.alloc(f32, kdim);
+    for (x, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 13 + 5) % 37)) / 29.0 - 0.6;
+    const out = try a.alloc(f32, n);
+    matmulQuantKN(x, w, out, 1, kdim, n, 4);
+
+    for (0..n) |col| {
+        var expect: f32 = 0;
+        const block_in_row = col / 32;
+        const lane = col % 32;
+        for (0..kdim) |k| {
+            const block = qbytes[(k * (n / 32) + block_in_row) * 34 ..][0..34];
+            const scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
+            const q: i8 = @bitCast(block[2 + lane]);
+            expect += x[k] * (@as(f32, @floatFromInt(q)) * scale);
+        }
+        try std.testing.expectApproxEqAbs(expect, out[col], 1e-3);
+    }
+}
 
 test "onnx direct q4 matmul covers row tiles and parallel blocks" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
