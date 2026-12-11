@@ -1185,6 +1185,9 @@ fn tokenizerFromGguf(alloc: std.mem.Allocator, parsed: *gguf.Parsed) LoadError!t
     if (parsed.getMeta("zstt.tokenizer_byte_bpe")) |v| {
         if (v.asInt()) |x| tok.byte_bpe = x != 0;
     }
+    if (parsed.getMeta("zstt.tokenizer_nfc")) |v| {
+        if (v.asInt()) |x| tok.normalize_nfc = x != 0;
+    }
     return tok;
 }
 
@@ -2728,6 +2731,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.tokenizer_byte_level", .v = if (tok.byte_level) 1 else 0 });
         try metas.append(aalloc, .{ .k = "zstt.tokenizer_sentencepiece", .v = if (tok.sentencepiece) 1 else 0 });
         try metas.append(aalloc, .{ .k = "zstt.tokenizer_byte_bpe", .v = if (tok.byte_bpe) 1 else 0 });
+        try metas.append(aalloc, .{ .k = "zstt.tokenizer_nfc", .v = if (tok.normalize_nfc) 1 else 0 });
         var tok_mut = tok;
         const tokens = try aalloc.alloc([]const u8, tok_mut.tokens_by_id.len);
         for (tok_mut.tokens_by_id, 0..) |t, idx| tokens[idx] = t orelse "";
