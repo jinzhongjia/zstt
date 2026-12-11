@@ -1301,6 +1301,11 @@ fn melParamsFor(self: *Engine) melmod.Params {
         .whisper => {
             p.n_mels = self.config.whisper.n_mels;
             p.target_frames = if (self.options.trim_padding) 0 else 3000;
+            // Whisper's feature extractor counts hop-aligned input frames rather
+            // than the final center-padded STFT frame. Without this, exact 30 s
+            // input in trim mode produces 1501 encoder positions for a 1500-row
+            // positional table.
+            p.drop_last_frame = true;
             p.pad_mode = .reflect_start;
         },
         .cohere_asr_v2 => {
