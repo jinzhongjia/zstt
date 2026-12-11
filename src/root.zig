@@ -55,7 +55,7 @@ export fn zstt_transcribe_pcm(
     return engine.cTranscribePcm(eng, samples, sample_count, sample_rate, out_text);
 }
 
-export fn zstt_stream_create(eng: ?*CEngine, out_stream: *?*engine.CStream) i32 {
+export fn zstt_stream_create(eng: ?*CEngine, out_stream: ?*?*engine.CStream) i32 {
     return engine.cStreamCreate(eng, out_stream);
 }
 
@@ -63,15 +63,15 @@ export fn zstt_stream_destroy(stream: ?*engine.CStream) void {
     engine.cStreamDestroy(stream);
 }
 
-export fn zstt_stream_feed_pcm(stream: ?*engine.CStream, samples: [*]const f32, sample_count: usize, sample_rate: u32) i32 {
+export fn zstt_stream_feed_pcm(stream: ?*engine.CStream, samples: ?[*]const f32, sample_count: usize, sample_rate: u32) i32 {
     return engine.cStreamFeed(stream, samples, sample_count, sample_rate);
 }
 
-export fn zstt_stream_partial(stream: ?*engine.CStream, out_text: *?[*:0]u8) i32 {
+export fn zstt_stream_partial(stream: ?*engine.CStream, out_text: ?*?[*:0]u8) i32 {
     return engine.cStreamPartial(stream, out_text);
 }
 
-export fn zstt_stream_finalize(stream: ?*engine.CStream, out_text: *?[*:0]u8) i32 {
+export fn zstt_stream_finalize(stream: ?*engine.CStream, out_text: ?*?[*:0]u8) i32 {
     return engine.cStreamFinalize(stream, out_text);
 }
 

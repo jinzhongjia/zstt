@@ -2457,8 +2457,9 @@ pub const CStream = struct {
     ids: []u32,
 };
 
-pub fn cStreamCreate(eng: ?*CEngine, out_stream: *?*CStream) i32 {
+pub fn cStreamCreate(eng: ?*CEngine, out_stream_opt: ?*?*CStream) i32 {
     const e = eng orelse return 1;
+    const out_stream = out_stream_opt orelse return 1;
     if (e.config.family != .moonshine_streaming) return 3;
     const model = &(e.moonshine_streaming_model orelse return 3);
     var arena_ptr = std.heap.page_allocator.create(std.heap.ArenaAllocator) catch return 6;
@@ -2498,14 +2499,17 @@ pub fn cStreamDestroy(stream: ?*CStream) void {
     std.heap.page_allocator.destroy(cs);
 }
 
-pub fn cStreamFeed(stream: ?*CStream, samples: [*]const f32, sample_count: usize, sample_rate: u32) i32 {
+pub fn cStreamFeed(stream: ?*CStream, samples_opt: ?[*]const f32, sample_count: usize, sample_rate: u32) i32 {
     const cs = stream orelse return 1;
     if (sample_rate != 16000) return 3;
-    moonshine_streaming.streamFeed(cs.session, samples[0..sample_count]) catch |e| return errCode(e);
+    if (sample_count != 0 and samples_opt == null) return 1;
+    const samples = if (sample_count == 0) &[_]f32{} else samples_opt.?[0..sample_count];
+    moonshine_streaming.streamFeed(cs.session, samples) catch |e| return errCode(e);
     return 0;
 }
 
-fn cStreamDecodeText(cs: *CStream, final: bool, out_text: *?[*:0]u8) i32 {
+fn cStreamDecodeText(cs: *CStream, final: bool, out_text_opt: ?*?[*:0]u8) i32 {
+    const out_text = out_text_opt orelse return 1;
     if (final) moonshine_streaming.streamFinalizeEncoder(cs.session) catch |e| return errCode(e);
     const e = cs.eng;
     const params = common.DecodeParams{
@@ -2523,7 +2527,9 @@ fn cStreamDecodeText(cs: *CStream, final: bool, out_text: *?[*:0]u8) i32 {
     var decode_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer decode_arena.deinit();
     const alloc = decode_arena.allocator();
-    const raw = decodeSkippingSpecials(alloc, &e.tokenizer, cs.ids[0..n]) catch |er| return errCode(er);
+    var tok = e.tokenizer;
+    tok.alloc = alloc;
+    const raw = decodeSkippingSpecials(alloc, &tok, cs.ids[0..n]) catch |er| return errCode(er);
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     const sbuf = std.heap.page_allocator.allocSentinel(u8, trimmed.len, 0) catch return 6;
     @memcpy(sbuf[0..trimmed.len], trimmed);
@@ -2531,12 +2537,12 @@ fn cStreamDecodeText(cs: *CStream, final: bool, out_text: *?[*:0]u8) i32 {
     return 0;
 }
 
-pub fn cStreamPartial(stream: ?*CStream, out_text: *?[*:0]u8) i32 {
+pub fn cStreamPartial(stream: ?*CStream, out_text: ?*?[*:0]u8) i32 {
     const cs = stream orelse return 1;
     return cStreamDecodeText(cs, false, out_text);
 }
 
-pub fn cStreamFinalize(stream: ?*CStream, out_text: *?[*:0]u8) i32 {
+pub fn cStreamFinalize(stream: ?*CStream, out_text: ?*?[*:0]u8) i32 {
     const cs = stream orelse return 1;
     return cStreamDecodeText(cs, true, out_text);
 }
