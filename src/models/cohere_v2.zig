@@ -118,7 +118,7 @@ fn foldBatchNorm(
     const beta = try loadF32Field(alloc, table, prefix, "conv.batch_norm.bias");
     const mean = try loadF32Field(alloc, table, prefix, "conv.batch_norm.running_mean");
     const varr = try loadF32Field(alloc, table, prefix, "conv.batch_norm.running_var");
-    if (dw_w.len != channels * kernel) return error.DimensionMismatch;
+    if (dw_w.len != channels * kernel or dw_b.len != channels or gamma.len != channels or beta.len != channels or mean.len != channels or varr.len != channels) return error.DimensionMismatch;
     const eps_bn: f32 = 1e-5;
     const w = try alloc.alloc(f32, dw_w.len);
     const b = try alloc.alloc(f32, channels);
@@ -128,6 +128,104 @@ fn foldBatchNorm(
         b[c] = (dw_b[c] - mean[c]) * s + beta[c];
     }
     return .{ .w = w, .b = b };
+}
+
+fn expectMat(v: dt.TensorView, rows: usize, cols: usize) LoadError!void {
+    if (v.ndim != 2 or v.dim(0) != rows or v.dim(1) != cols) return error.DimensionMismatch;
+}
+
+fn expectLen(v: []const f32, n: usize) LoadError!void {
+    if (v.len != n) return error.DimensionMismatch;
+}
+
+fn validateModelShapes(m: *const CohereModel) LoadError!void {
+    const cfg = m.cfg;
+    const d: usize = cfg.d_model;
+    const td: usize = cfg.dec_d_model;
+    const heads: usize = cfg.encoder_heads;
+    const dh: usize = if (cfg.enc_head_dim != 0) cfg.enc_head_dim else d / @max(heads, 1);
+    const qd: usize = cfg.decoder_heads * cfg.head_dim;
+    const kvd: usize = cfg.decoder_kv_heads * cfg.head_dim;
+    const ch: usize = cfg.subsample_channels;
+    const sk: usize = cfg.subsample_kernel;
+    if (d == 0 or td == 0 or heads == 0 or dh == 0 or d != heads * dh or cfg.decoder_heads == 0 or cfg.decoder_kv_heads == 0 or cfg.head_dim == 0) return error.InvalidConfig;
+    try expectLen(m.sub_c0_w, ch * sk * sk);
+    try expectLen(m.sub_c0_b, ch);
+    try expectLen(m.sub_dw1_w, ch * sk * sk);
+    try expectLen(m.sub_dw1_b, ch);
+    try expectLen(m.sub_pw1_w, ch * ch);
+    try expectLen(m.sub_pw1_b, ch);
+    try expectLen(m.sub_dw2_w, ch * sk * sk);
+    try expectLen(m.sub_dw2_b, ch);
+    try expectLen(m.sub_pw2_w, ch * ch);
+    try expectLen(m.sub_pw2_b, ch);
+    var freq: usize = cfg.n_mels;
+    for (0..3) |_| {
+        const pad = (sk - 1) / 2;
+        if (freq + 2 * pad < sk) return error.InvalidConfig;
+        freq = (freq + 2 * pad - sk) / cfg.subsample_stride + 1;
+    }
+    try expectMat(m.sub_out_w, d, ch * freq);
+    try expectLen(m.sub_out_b, d);
+    try expectLen(m.enc_final_w, d);
+    try expectMat(m.embed, cfg.vocab_size, td);
+    try expectMat(m.bridge_w, td, d);
+    try expectLen(m.dec_final_w, td);
+    for (m.enc_layers) |layer| {
+        const ff = layer.ff1_gate_w.dim(0);
+        if (cfg.enc_intermediate != 0 and ff != cfg.enc_intermediate) return error.DimensionMismatch;
+        try expectMat(layer.ff1_gate_w, ff, d);
+        try expectMat(layer.ff1_up_w, ff, d);
+        try expectMat(layer.ff1_down_w, d, ff);
+        try expectMat(layer.ff2_gate_w, ff, d);
+        try expectMat(layer.ff2_up_w, ff, d);
+        try expectMat(layer.ff2_down_w, d, ff);
+        try expectLen(layer.ff1_gate_b, ff);
+        try expectLen(layer.ff1_up_b, ff);
+        try expectLen(layer.ff1_down_b, d);
+        try expectLen(layer.ff2_gate_b, ff);
+        try expectLen(layer.ff2_up_b, ff);
+        try expectLen(layer.ff2_down_b, d);
+        try expectMat(layer.q_w, d, d);
+        try expectMat(layer.k_w, d, d);
+        try expectMat(layer.v_w, d, d);
+        try expectMat(layer.o_w, d, d);
+        try expectLen(layer.o_b, d);
+        try expectLen(layer.q_norm_w, dh);
+        try expectLen(layer.k_norm_w, dh);
+        if (layer.pw1_w.ndim != 3 or layer.pw1_w.dim(0) != 2 * d or layer.pw1_w.dim(1) != d or layer.pw1_w.dim(2) != 1) return error.DimensionMismatch;
+        if (layer.pw2_w.ndim != 3 or layer.pw2_w.dim(0) != d or layer.pw2_w.dim(1) != d or layer.pw2_w.dim(2) != 1) return error.DimensionMismatch;
+        try expectLen(layer.pw1_b, 2 * d);
+        try expectLen(layer.pw2_b, d);
+        try expectLen(layer.dw_w, d * cfg.conv_kernel);
+        try expectLen(layer.dw_b, d);
+        try expectLen(layer.ln_ff1_w, d);
+        try expectLen(layer.ln_att_w, d);
+        try expectLen(layer.ln_conv_w, d);
+        try expectLen(layer.ln_ff2_w, d);
+    }
+    for (m.dec_layers) |layer| {
+        const ff = layer.gate_w.dim(0);
+        if (cfg.dec_intermediate != 0 and ff != cfg.dec_intermediate) return error.DimensionMismatch;
+        try expectMat(layer.q_w, qd, td);
+        try expectMat(layer.k_w, kvd, td);
+        try expectMat(layer.v_w, kvd, td);
+        try expectMat(layer.o_w, td, qd);
+        try expectMat(layer.cq_w, qd, td);
+        try expectMat(layer.ck_w, qd, td);
+        try expectMat(layer.cv_w, qd, td);
+        try expectMat(layer.co_w, td, qd);
+        try expectMat(layer.gate_w, ff, td);
+        try expectMat(layer.up_w, ff, td);
+        try expectMat(layer.down_w, td, ff);
+        try expectLen(layer.q_norm_w, cfg.head_dim);
+        try expectLen(layer.k_norm_w, cfg.head_dim);
+        try expectLen(layer.cq_norm_w, cfg.head_dim);
+        try expectLen(layer.ck_norm_w, cfg.head_dim);
+        try expectLen(layer.self_norm_w, td);
+        try expectLen(layer.cross_norm_w, td);
+        try expectLen(layer.ffn_norm_w, td);
+    }
 }
 
 fn loadEncLayer(alloc: std.mem.Allocator, table: st.TensorTable, i: usize, channels: usize, kernel: usize) LoadError!EncLayer {
@@ -195,7 +293,7 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
             .down_w = try loadViewField(alloc, table, p, "ffn.down_proj.weight"),
         };
     }
-    return .{
+    const model = CohereModel{
         .cfg = cfg,
         .sub_c0_w = try loadF32(table, alloc, "encoder.pre_encode.conv.0.weight"),
         .sub_c0_b = try loadF32(table, alloc, "encoder.pre_encode.conv.0.bias"),
@@ -216,6 +314,8 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         .embed = try req(table, "transf_decoder._decoder.embedding.token_embedding.weight"),
         .bridge_w = try req(table, "transf_decoder._decoder.encoder_bridge.weight"),
     };
+    try validateModelShapes(&model);
+    return model;
 }
 
 fn swigluFFN(
@@ -376,16 +476,23 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
     const tmp = try alloc.alloc(f32, t * d);
     const scores = try alloc.alloc(f32, t);
     const cos_sin = try alloc.alloc(f32, dh);
+    // Encoder-layer temporaries are large (especially the two SwiGLU
+    // workspaces, which scale with width x frames x layers). They are dead
+    // before the next layer, so recycle one retained-capacity scratch arena
+    // rather than accumulating hundreds of MiB in the caller's arena.
+    var layer_scratch_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer layer_scratch_arena.deinit();
     for (self.enc_layers, 0..) |*layer, li| {
+        const scratch_alloc = layer_scratch_arena.allocator();
         dispatch.rmsNormRows(hbuf, x, layer.ln_ff1_w, eps, d, threads);
-        try swigluFFNBatch(alloc, layer.ff1_gate_w, layer.ff1_gate_b, layer.ff1_up_w, layer.ff1_up_b, layer.ff1_down_w, layer.ff1_down_b, hbuf, tmp, t, d, threads);
+        try swigluFFNBatch(scratch_alloc, layer.ff1_gate_w, layer.ff1_gate_b, layer.ff1_up_w, layer.ff1_up_b, layer.ff1_down_w, layer.ff1_down_b, hbuf, tmp, t, d, threads);
         dispatch.addScaled(x, tmp[0 .. t * d], 0.5);
         dispatch.rmsNormRows(hbuf, x, layer.ln_att_w, eps, d, threads);
         dispatch.matMulPar(hbuf, d, d, layer.q_w, null, qbuf, threads);
         dispatch.matMulPar(hbuf, d, d, layer.k_w, null, kbuf, threads);
         dispatch.matMulPar(hbuf, d, d, layer.v_w, null, vbuf, threads);
-        try perHeadNorm(alloc, qbuf, t, heads, dh, layer.q_norm_w, eps);
-        try perHeadNorm(alloc, kbuf, t, heads, dh, layer.k_norm_w, eps);
+        try perHeadNorm(scratch_alloc, qbuf, t, heads, dh, layer.q_norm_w, eps);
+        try perHeadNorm(scratch_alloc, kbuf, t, heads, dh, layer.k_norm_w, eps);
         for (0..t) |i| {
             ropeTable(i, dh, cfg.rope_theta, cos_sin[0 .. dh / 2], cos_sin[dh / 2 ..][0 .. dh / 2]);
             for (0..heads) |hd| {
@@ -397,9 +504,9 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
         dispatch.matMulPar(abuf, d, d, layer.o_w, layer.o_b, tmp, threads);
         dispatch.addInPlace(x, tmp[0 .. t * d]);
         dispatch.rmsNormRows(hbuf, x, layer.ln_conv_w, eps, d, threads);
-        const pw1_out = try alloc.alloc(f32, t * 2 * d);
+        const pw1_out = try scratch_alloc.alloc(f32, t * 2 * d);
         dispatch.matMulPar(hbuf, d, 2 * d, layer.pw1_w, layer.pw1_b, pw1_out, threads);
-        const dw_in = try alloc.alloc(f32, d * t);
+        const dw_in = try scratch_alloc.alloc(f32, d * t);
         for (0..t) |i| {
             for (0..d) |c| {
                 const a = pw1_out[i * 2 * d + c];
@@ -407,7 +514,7 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
                 dw_in[c * t + i] = a / (1.0 + @exp(-g));
             }
         }
-        const dw_out = try alloc.alloc(f32, d * t);
+        const dw_out = try scratch_alloc.alloc(f32, d * t);
         dispatch.depthwiseConv1d(dw_out, dw_in, layer.dw_w, d, t, cfg.conv_kernel, 1, cfg.conv_kernel / 2, layer.dw_b, t);
         dispatch.siluInPlace(dw_out);
         for (0..t) |i| {
@@ -416,13 +523,14 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
         dispatch.matMulPar(hbuf, d, d, layer.pw2_w, layer.pw2_b, tmp, threads);
         dispatch.addInPlace(x, tmp[0 .. t * d]);
         dispatch.rmsNormRows(hbuf, x, layer.ln_ff2_w, eps, d, threads);
-        try swigluFFNBatch(alloc, layer.ff2_gate_w, layer.ff2_gate_b, layer.ff2_up_w, layer.ff2_up_b, layer.ff2_down_w, layer.ff2_down_b, hbuf, tmp, t, d, threads);
+        try swigluFFNBatch(scratch_alloc, layer.ff2_gate_w, layer.ff2_gate_b, layer.ff2_up_w, layer.ff2_up_b, layer.ff2_down_w, layer.ff2_down_b, hbuf, tmp, t, d, threads);
         dispatch.addScaled(x, tmp[0 .. t * d], 0.5);
         if (debug_dump and (li == 0 or li == 1 or li == self.enc_layers.len - 1)) {
             var tag_buf: [32]u8 = undefined;
             const tag = std.fmt.bufPrint(&tag_buf, "enc.layer{d}", .{li}) catch "enc.layer?";
             dumpStats(tag, x);
         }
+        _ = layer_scratch_arena.reset(.retain_capacity);
     }
     if (self.enc_final_w.len == d) {
         dispatch.rmsNormRows(tmp, x, self.enc_final_w, eps, d, threads);
@@ -507,8 +615,16 @@ pub fn transcribe(
     const kv_heads: usize = cfg.decoder_kv_heads;
     const head_dim: usize = cfg.head_dim;
     const vocab: usize = if (cfg.vocab_size != 0) cfg.vocab_size else self.embed.dim(0);
-    const prompt = try buildPrompt(tok, lang, "verbatim");
-    const max_pos: usize = 4096;
+    if (!std.mem.eql(u8, params.cohere_mode, "verbatim") and !std.mem.eql(u8, params.cohere_mode, "clean")) return error.InvalidConfig;
+    const prompt = try buildPrompt(tok, lang, params.cohere_mode);
+    // KV storage only needs the positions this invocation can actually
+    // visit. In particular, do not allocate the checkpoint's full 4096-pos
+    // cache for a typical bounded greedy decode (the full model's cache is
+    // otherwise 128 MiB per transcription).
+    const max_new = common.generationNewTokenCap(params, prompt.len);
+    const needed_pos = prompt.len + max_new;
+    const max_pos: usize = @min(@as(usize, cfg.max_position_embeddings), needed_pos);
+    if (max_pos < prompt.len) return error.InvalidConfig;
     const bridged = try alloc.alloc(f32, enc.len * text_d);
     for (0..enc.len) |t| {
         dispatch.matVec(self.bridge_w, enc.data[t * cfg.d_model ..][0..cfg.d_model], null, bridged[t * text_d ..][0..text_d], params.threads);
@@ -536,6 +652,7 @@ pub fn transcribe(
     const stepOne = struct {
         self_m: *const CohereModel,
         alloc: std.mem.Allocator,
+        scratch_arena: *std.heap.ArenaAllocator,
         enc_len: usize,
         cross_k: []const f32,
         cross_v: []const f32,
@@ -550,19 +667,21 @@ pub fn transcribe(
         eps: f32,
         threads: u32,
         fn run(s: *@This(), token: u32, lg: []f32) LoadError!void {
+            defer _ = s.scratch_arena.reset(.retain_capacity);
+            const scratch_alloc = s.scratch_arena.allocator();
             const p = s.pos.*;
             if (p >= s.max_pos) return error.DimensionMismatch;
             const d = s.text_d;
-            const x = try s.alloc.alloc(f32, d);
+            const x = try scratch_alloc.alloc(f32, d);
             dispatch.copyRow(x, s.self_m.embed, token);
-            const h = try s.alloc.alloc(f32, d);
-            const q = try s.alloc.alloc(f32, s.q_heads * s.head_dim);
-            const kk = try s.alloc.alloc(f32, s.kv_heads * s.head_dim);
-            const vv = try s.alloc.alloc(f32, s.kv_heads * s.head_dim);
-            const att = try s.alloc.alloc(f32, s.q_heads * s.head_dim);
-            const tmp = try s.alloc.alloc(f32, d);
-            const scores = try s.alloc.alloc(f32, @max(s.max_pos, s.enc_len));
-            const cos_sin = try s.alloc.alloc(f32, s.head_dim);
+            const h = try scratch_alloc.alloc(f32, d);
+            const q = try scratch_alloc.alloc(f32, s.q_heads * s.head_dim);
+            const kk = try scratch_alloc.alloc(f32, s.kv_heads * s.head_dim);
+            const vv = try scratch_alloc.alloc(f32, s.kv_heads * s.head_dim);
+            const att = try scratch_alloc.alloc(f32, s.q_heads * s.head_dim);
+            const tmp = try scratch_alloc.alloc(f32, d);
+            const scores = try scratch_alloc.alloc(f32, @max(s.max_pos, s.enc_len));
+            const cos_sin = try scratch_alloc.alloc(f32, s.head_dim);
             ropeTable(p, s.head_dim, s.self_m.cfg.rope_theta, cos_sin[0 .. s.head_dim / 2], cos_sin[s.head_dim / 2 ..][0 .. s.head_dim / 2]);
             const cs = cos_sin[0 .. s.head_dim / 2];
             const sn = cos_sin[s.head_dim / 2 ..][0 .. s.head_dim / 2];
@@ -571,8 +690,8 @@ pub fn transcribe(
                 dispatch.matVec(layer.q_w, h, null, q, s.threads);
                 dispatch.matVec(layer.k_w, h, null, kk, s.threads);
                 dispatch.matVec(layer.v_w, h, null, vv, s.threads);
-                try perHeadNorm(s.alloc, q, 1, s.q_heads, s.head_dim, layer.q_norm_w, s.eps);
-                try perHeadNorm(s.alloc, kk, 1, s.kv_heads, s.head_dim, layer.k_norm_w, s.eps);
+                try perHeadNorm(scratch_alloc, q, 1, s.q_heads, s.head_dim, layer.q_norm_w, s.eps);
+                try perHeadNorm(scratch_alloc, kk, 1, s.kv_heads, s.head_dim, layer.k_norm_w, s.eps);
                 for (0..s.q_heads) |hd| ropeNeoX(q[hd * s.head_dim ..][0..s.head_dim], cs, sn);
                 for (0..s.kv_heads) |hd| ropeNeoX(kk[hd * s.head_dim ..][0..s.head_dim], cs, sn);
                 @memcpy(s.self_k[(li * s.max_pos + p) * s.kv_heads * s.head_dim ..][0..s.kv_heads * s.head_dim], kk);
@@ -584,14 +703,14 @@ pub fn transcribe(
                 dispatch.addInPlace(x, tmp);
                 dispatch.rmsNorm(h, x, layer.cross_norm_w, s.eps);
                 dispatch.matVec(layer.cq_w, h, null, q, s.threads);
-                try perHeadNorm(s.alloc, q, 1, s.q_heads, s.head_dim, layer.cq_norm_w, s.eps);
+                try perHeadNorm(scratch_alloc, q, 1, s.q_heads, s.head_dim, layer.cq_norm_w, s.eps);
                 const ck = s.cross_k[li * s.enc_len * s.q_heads * s.head_dim ..][0..s.enc_len * s.q_heads * s.head_dim];
                 const cv = s.cross_v[li * s.enc_len * s.q_heads * s.head_dim ..][0..s.enc_len * s.q_heads * s.head_dim];
                 attentionGQA(att, q, ck, cv, 1, s.enc_len, s.q_heads, s.q_heads, s.head_dim, false, 0, scores);
                 dispatch.matVec(layer.co_w, att, null, tmp, s.threads);
                 dispatch.addInPlace(x, tmp);
                 dispatch.rmsNorm(h, x, layer.ffn_norm_w, s.eps);
-                try swigluFFN(s.alloc, layer.gate_w, null, layer.up_w, null, layer.down_w, null, h, tmp, s.threads);
+                try swigluFFN(scratch_alloc, layer.gate_w, null, layer.up_w, null, layer.down_w, null, h, tmp, s.threads);
                 dispatch.addInPlace(x, tmp);
             }
             dispatch.rmsNorm(h, x, s.self_m.dec_final_w, s.eps);
@@ -599,9 +718,12 @@ pub fn transcribe(
             s.pos.* = p + 1;
         }
     };
+    var step_scratch_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer step_scratch_arena.deinit();
     var ctx = stepOne{
         .self_m = self,
         .alloc = alloc,
+        .scratch_arena = &step_scratch_arena,
         .enc_len = enc.len,
         .cross_k = cross_k,
         .cross_v = cross_v,
@@ -619,8 +741,8 @@ pub fn transcribe(
     for (prompt) |pid| try ctx.run(pid, logits);
     var out_ids: std.ArrayList(u32) = .empty;
     errdefer out_ids.deinit(alloc);
-    var step: u32 = 0;
-    while (step < params.max_new_tokens and pos < max_pos) : (step += 1) {
+    var step: usize = 0;
+    while (step < max_new and pos < max_pos) : (step += 1) {
         common.applySuppress(logits, params, step == 0);
         common.applyNoRepeatNgram(logits, history.items, params.no_repeat_ngram);
         const next = common.argmaxPenalty(logits, history.items, params.repetition_penalty);

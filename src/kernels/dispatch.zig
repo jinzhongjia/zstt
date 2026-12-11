@@ -159,11 +159,36 @@ fn packWeight(w: dt.TensorView, k: usize, n: usize) ?[]f32 {
     if (total > (1 << 31)) return null;
     const pkd = std.heap.page_allocator.alloc(f32, @intCast(total)) catch return null;
     @memset(pkd, 0);
-    for (0..n) |j| {
-        const cb = j / 2;
-        const jj = j % 2;
-        for (0..k) |kk| {
-            pkd[((cb * kb_count) + kk / 8) * 16 + jj * 8 + (kk % 8)] = w.valueAtF32(j * k + kk);
+    if (w.dtype == .bf16 and comptime @import("builtin").cpu.arch.endian() == .little) {
+        // Every full eight-element K group is contiguous in the packed
+        // panel too. Convert BF16 eight lanes at a time rather than running
+        // the dtype switch in valueAtF32 once per element; packing happens
+        // for every large encoder GEMM, so the scalar conversion loop is a
+        // measurable fraction of Cohere full-model transcription.
+        const wu: []const align(1) u16 = @ptrCast(w.bytes[0 .. n * k * 2]);
+        for (0..n) |j| {
+            const cb = j / 2;
+            const jj = j % 2;
+            var kk: usize = 0;
+            while (kk + 8 <= k) : (kk += 8) {
+                const raw: @Vector(8, u16) = wu[j * k + kk ..][0..8].*;
+                const widened: @Vector(8, u32) = @intCast(raw);
+                const shifted: @Vector(8, u32) = widened *% @as(@Vector(8, u32), @splat(65536));
+                const vals: @Vector(8, f32) = @bitCast(shifted);
+                const out_off = ((cb * kb_count) + kk / 8) * 16 + jj * 8;
+                pkd[out_off..][0..8].* = vals;
+            }
+            while (kk < k) : (kk += 1) {
+                pkd[((cb * kb_count) + kk / 8) * 16 + jj * 8 + (kk % 8)] = dt.bf16ToF32(std.mem.readInt(u16, w.bytes[(j * k + kk) * 2 ..][0..2], .little));
+            }
+        }
+    } else {
+        for (0..n) |j| {
+            const cb = j / 2;
+            const jj = j % 2;
+            for (0..k) |kk| {
+                pkd[((cb * kb_count) + kk / 8) * 16 + jj * 8 + (kk % 8)] = w.valueAtF32(j * k + kk);
+            }
         }
     }
     return pkd;

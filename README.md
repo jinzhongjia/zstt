@@ -12,7 +12,7 @@
 ## Supported models
 
 - **Whisper** — validated with `whisper-tiny`; multilingual transcription with automatic language detection.
-- **Cohere Transcribe 2.0** — validated with `cohere-transcribe-2.0-nano`.
+- **Cohere Transcribe 2.0** — validated with the full 2B `cohere-transcribe-2.0` and `cohere-transcribe-2.0-nano`; native safetensors and zstt Q8 GGUF, explicit or automatic language prompting, and verbatim/clean transcript modes. Word timestamps/forced alignment are not currently exposed.
 - **Qwen3-ASR** — validated with `Qwen3-ASR-0.6B`.
 - **Nemotron 3.5 ASR** — validated with `nemotron-3.5-asr-streaming-0.6b`; streaming FastConformer-RNNT architecture with language prompting.
 - **SenseVoiceSmall** — SAN-M encoder + CTC; validated on English, Chinese, Japanese, Korean, and Cantonese.
@@ -70,7 +70,7 @@ not as opaque blobs. Use `--quant q8` for a larger accuracy margin or
 `f16`/`bf16`/`f32` for dense output. `verify` checks the structural directory
 and all payload CRC32s. See [docs/ZPACK.md](docs/ZPACK.md).
 
-Useful CLI options include `--threads N`, `--lang auto|xx`, `--max-tokens N`, `--hotword <text>` (repeatable, where supported), `--hotword-boost N`, `--trim-padding`, `--no-gpu`, and `--debug`.
+Useful CLI options include `--threads N`, `--lang auto|xx`, `--mode verbatim|clean` (Cohere), `--max-tokens N`, `--hotword <text>` (repeatable, where supported), `--hotword-boost N`, `--trim-padding`, `--no-gpu`, and `--debug`.
 
 ## Platforms and build options
 

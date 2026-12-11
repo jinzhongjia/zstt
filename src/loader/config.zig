@@ -47,6 +47,7 @@ pub const CohereCfg = struct {
     n_mels: u32 = 128,
     vocab_size: u32 = 0,
     rope_theta: f64 = 10000,
+    max_position_embeddings: u32 = 4096,
     subsample_strides: []const u32 = &.{ 2, 2, 2 },
     num_languages: u32 = 14,
 };
@@ -198,6 +199,8 @@ pub const ModelConfig = struct {
     suppress_ids: []const u32 = &.{},
     begin_suppress_ids: []const u32 = &.{},
     max_new_tokens: u32 = 224,
+    max_length: u32 = 0,
+    max_new_tokens_explicit: bool = false,
     no_repeat_ngram: u32 = 0,
     num_beams_note: u32 = 1,
 };
@@ -338,6 +341,7 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
                 .n_mels = try uintAny(ac, &.{"num_mel_bins"}, 128),
                 .vocab_size = try uintAny(tc, &.{"vocab_size"}, try uintField(root, "vocab_size", 0)),
                 .rope_theta = rope_theta_enc,
+                .max_position_embeddings = try uintAny(tc, &.{"max_position_embeddings"}, 4096),
             };
             if (cfg.cohere.head_dim == 0 and cfg.cohere.decoder_heads != 0 and cfg.cohere.dec_d_model != 0) {
                 cfg.cohere.head_dim = cfg.cohere.dec_d_model / cfg.cohere.decoder_heads;
@@ -553,6 +557,8 @@ pub const GenerationLists = struct {
     suppress: []const u32 = &.{},
     begin_suppress: []const u32 = &.{},
     max_new_tokens: u32 = 0,
+    max_length: u32 = 0,
+    max_new_tokens_explicit: bool = false,
     no_repeat_ngram: ?u32 = null,
 };
 
@@ -586,6 +592,10 @@ pub fn parseGenerationLists(alloc: std.mem.Allocator, src: []const u8) LoadError
     out.begin_suppress = try intListField(alloc, root, "begin_suppress_tokens");
     if (root.get("max_new_tokens")) |v| if (v.asInt()) |x| if (x > 0) {
         out.max_new_tokens = @intCast(x);
+        out.max_new_tokens_explicit = true;
+    };
+    if (root.get("max_length")) |v| if (v.asInt()) |x| if (x > 0) {
+        out.max_length = @intCast(x);
     };
     if (root.get("no_repeat_ngram_size")) |v| if (v.asInt()) |x| if (x >= 0) {
         out.no_repeat_ngram = @intCast(x);
@@ -758,6 +768,24 @@ test "detect families" {
     try std.testing.expectEqual(@as(u32, 896), q.qwen.audio_d_model);
     try std.testing.expectEqual(@as(u32, 151936), q.qwen.vocab_size);
     try std.testing.expectError(error.InvalidConfig, parseConfig(a, "{\"model_type\":\"whisper\",\"d_model\":100,\"encoder_attention_heads\":3,\"decoder_attention_heads\":3,\"vocab_size\":100}"));
+}
+
+test "cohere full nested config parsing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = try parseConfig(a,
+        \\{"model_type":"cohere_asr_v2","encoder_config":{"hidden_size":1280,"num_hidden_layers":48,"num_attention_heads":8,"intermediate_size":3840,"rms_norm_eps":2.44140625e-10,"rope_parameters":{"rope_type":"default","rope_theta":10000.0},"conv_kernel_size":9,"subsampling_conv_channels":256,"subsampling_conv_kernel_size":3,"subsampling_conv_stride":2,"num_mel_bins":128},"decoder_config":{"vocab_size":16384,"hidden_size":1024,"num_hidden_layers":8,"num_attention_heads":8,"num_key_value_heads":4,"head_dim":128,"intermediate_size":3072,"rms_norm_eps":2.44140625e-10,"max_position_embeddings":4096,"encoder_hidden_size":1280},"alignment_head_config":{"word_timestamp_layer":8,"word_boundary_layer":24,"hidden_size":256}}
+    );
+    try std.testing.expectEqual(Family.cohere_asr_v2, c.family);
+    try std.testing.expectEqual(@as(u32, 1280), c.cohere.d_model);
+    try std.testing.expectEqual(@as(u32, 48), c.cohere.encoder_layers);
+    try std.testing.expectEqual(@as(u32, 8), c.cohere.decoder_layers);
+    try std.testing.expectEqual(@as(u32, 160), c.cohere.enc_head_dim);
+    try std.testing.expectEqual(@as(u32, 1024), c.cohere.dec_d_model);
+    try std.testing.expectEqual(@as(u32, 128), c.cohere.head_dim);
+    try std.testing.expectEqual(@as(u32, 4096), c.cohere.max_position_embeddings);
+    try std.testing.expectEqual(@as(u32, 128), c.frontend.n_mels);
 }
 
 test "no_repeat_ngram parsing" {

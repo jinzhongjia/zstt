@@ -7,6 +7,8 @@ pub const LoadError = dt.LoadError;
 
 pub const DecodeParams = struct {
     max_new_tokens: u32 = 224,
+    max_length: u32 = 0,
+    max_new_tokens_explicit: bool = false,
     hotword_seqs: []const []const u32 = &.{},
     hotword_boost: f32 = 0,
     eos_ids: []const u32 = &.{},
@@ -15,9 +17,19 @@ pub const DecodeParams = struct {
     repetition_penalty: f32 = 1.0,
     no_repeat_ngram: u32 = 0,
     threads: u32 = 0,
+    cohere_mode: []const u8 = "verbatim",
     debug_dump: bool = false,
     io: ?std.Io = null,
 };
+
+
+pub fn generationNewTokenCap(params: DecodeParams, prompt_len: usize) usize {
+    const configured_new: usize = params.max_new_tokens;
+    if (params.max_new_tokens_explicit or params.max_length == 0) return configured_new;
+    const total: usize = params.max_length;
+    if (total <= prompt_len) return 0;
+    return @min(configured_new, total - prompt_len);
+}
 
 pub fn applySuppress(logits: []f32, params: DecodeParams, first_step: bool) void {
     for (params.suppress_ids) |s| {
@@ -208,6 +220,7 @@ pub fn attention(
         80 => attentionDH(80, out, q, kk, vv, tq, tk, d, heads, causal, q_offset, scores),
         96 => attentionDH(96, out, q, kk, vv, tq, tk, d, heads, causal, q_offset, scores),
         128 => attentionDH(128, out, q, kk, vv, tq, tk, d, heads, causal, q_offset, scores),
+        160 => attentionDH(160, out, q, kk, vv, tq, tk, d, heads, causal, q_offset, scores),
         else => attentionGeneric(out, q, kk, vv, tq, tk, d, heads, dh, causal, q_offset, scores),
     }
 }
