@@ -196,3 +196,37 @@ is ~50 ms. Decode-only, sherpa's MLAS kernels still lead (~0.31 s vs ~0.54 s
 of compute here). The q8 GGUF halves RSS and slightly beats the `.pt` load
 on wall time (quarter weight traffic in the logits GEMV); its lm_head is
 deduplicated against the tied embedding at export.
+
+## Fun-ASR-MLT-Nano-2512 validation (Apple M5 Pro, macOS, 4 threads)
+
+`Fun-ASR-MLT-Nano-2512` uses the same native directory format and tensor
+architecture as Fun-ASR-Nano-2512. Both the official BF16 `.pt` directory
+and a zstt-exported Q8_0 GGUF produced transcripts byte-identical to greedy
+upstream FunASR `text` output for all five published examples: Chinese,
+English, Japanese, Korean, and Cantonese. The same was true for three
+Chinese hotword probes. `tools/parity_funasr_mlt.py` reproduces this check;
+it converts the upstream MP3 examples to 16 kHz mono WAV with ffmpeg first
+because the zstt CLI consumes WAV. The comparison intentionally uses raw
+`text`, not FunASR's separately post-processed `text_tn` ITN field.
+
+Single cold-start CLI measurements (not medians) for the q8 GGUF,
+`ReleaseFast`, including process startup and model load:
+
+| Example | Audio (s) | Time (s) | RTF | Peak RSS |
+|---|---:|---:|---:|---:|
+| zh | 5.616 | 0.74 | 0.132 | 987 MB |
+| en | 7.176 | 1.11 | 0.155 | 1002 MB |
+| ja | 7.224 | 1.29 | 0.179 | 1004 MB |
+| ko | 4.644 | 0.94 | 0.202 | 983 MB |
+| yue | 5.184 | 0.84 | 0.162 | 984 MB |
+
+The 851 MiB Q8_0 export completed in ~1.0 s with ~91 MB maximum RSS in the
+same single observation. These are not speed-up claims: upstream FunASR's
+recorded generation times excluded its ~8-9 s Python model load and used a
+different process/lifetime boundary.
+
+Coverage limits: only the five published examples were end-to-end
+transcription-validated; the other 26 language prompts have construction
+coverage but no language-specific recognition-quality validation. The
+published MLT checkpoint omits CTC decoder weights, so neither upstream
+FunASR nor zstt can provide CTC timestamps from it.

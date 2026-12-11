@@ -16,7 +16,7 @@
 - **Qwen3-ASR** — validated with `Qwen3-ASR-0.6B`.
 - **Nemotron 3.5 ASR** — validated with `nemotron-3.5-asr-streaming-0.6b`; streaming FastConformer-RNNT architecture with language prompting.
 - **SenseVoiceSmall** — SAN-M encoder + CTC; validated on English, Chinese, Japanese, Korean, and Cantonese.
-- **Fun-ASR-Nano-2512** — SenseVoice encoder/adaptor + Qwen3-0.6B decoder; hotwords can be used as prompt context.
+- **Fun-ASR-Nano family** — SenseVoice encoder/adaptor + Qwen3-0.6B decoder; validated with `Fun-ASR-Nano-2512` and multilingual `Fun-ASR-MLT-Nano-2512`. Hotwords can be used as prompt context. The MLT model supports prompts for 31 languages; end-to-end transcript parity was validated on the five published examples (Chinese, English, Japanese, Korean, and Cantonese). zstt returns the model text directly and does not implement FunASR's separate optional ITN post-processing. The published MLT checkpoint does not contain CTC decoder weights, so CTC timestamps are unavailable (upstream FunASR disables them for the same reason).
 - **Moonshine** — validated with tiny and base checkpoints; raw-waveform convolutional frontend.
 - **Zipformer / X-ASR** — icefall/k2 Zipformer2 CTC and RNNT transducer checkpoints, including X-ASR ONNX deployment graphs; decode-time hotword boosting. Use the token table that matches each checkpoint.
 
@@ -25,7 +25,7 @@ Real-weight validation compares transcripts (and, where available, intermediate 
 ### Weight formats
 
 - Model directories with `.safetensors` weights (single or sharded) or supported PyTorch zip checkpoints (`.pt`), plus the model config and tokenizer files.
-- Native FunASR/FunAudioLLM directories for SenseVoiceSmall and Fun-ASR-Nano-2512 (`model.pt` + `config.yaml` + tokenizer files).
+- Native FunASR/FunAudioLLM directories for SenseVoiceSmall, Fun-ASR-Nano-2512, and Fun-ASR-MLT-Nano-2512 (`model.pt` + `config.yaml` + tokenizer files).
 - GGUF v2/v3 inference (F32/F16/BF16/Q8_0/Q4_0/Q4_K) and zstt GGUF export (Q8_0 by default, F32 with `--f32`). The llama.cpp SenseVoice and NeMo-Speech.cpp Nemotron GGUF layouts are also recognized.
 - Built-in ONNX-subset interpreter for supported Zipformer/X-ASR encoder/decoder/joiner and CTC graphs; no ONNX Runtime dependency.
 
