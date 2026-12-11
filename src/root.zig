@@ -13,7 +13,9 @@ pub const safetensors = @import("loader/safetensors.zig");
 pub const torchzip = @import("loader/torchzip.zig");
 pub const onnx = @import("loader/onnx.zig");
 pub const onnx_run = @import("loader/onnx_run.zig");
+pub const onnxpack = @import("loader/onnxpack.zig");
 pub const gguf = @import("loader/gguf.zig");
+pub const zpack = @import("loader/zpack.zig");
 pub const config_mod = @import("loader/config.zig");
 pub const json_mod = @import("loader/json.zig");
 pub const dtype = @import("loader/dtype.zig");
@@ -21,7 +23,7 @@ pub const wav = @import("frontend/wav.zig");
 pub const fft = @import("frontend/fft.zig");
 pub const mel = @import("frontend/mel.zig");
 pub const tokenizer_mod = @import("tokenizer/tokenizer.zig");
-
+pub const platform = @import("platform/platform.zig");
 
 export fn zstt_version() [*:0]const u8 {
     const s: [*:0]const u8 = "0.1.0";

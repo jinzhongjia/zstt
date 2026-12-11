@@ -670,3 +670,161 @@ test "toy omniasr ctc end-to-end and thread determinism" {
     const t4 = try zstt.engine.transcribe(&e4, samples, 16000, "auto");
     try std.testing.expectEqualStrings(t1, t4);
 }
+
+fn appendPbVarint(out: *std.ArrayList(u8), alloc: std.mem.Allocator, value: u64) !void {
+    var v = value;
+    while (v >= 0x80) {
+        try out.append(alloc, @as(u8, @intCast(v & 0x7f)) | 0x80);
+        v >>= 7;
+    }
+    try out.append(alloc, @intCast(v));
+}
+
+fn appendPbLen(out: *std.ArrayList(u8), alloc: std.mem.Allocator, field: u32, payload: []const u8) !void {
+    try appendPbVarint(out, alloc, (@as(u64, field) << 3) | 2);
+    try appendPbVarint(out, alloc, payload.len);
+    try out.appendSlice(alloc, payload);
+}
+
+fn buildTinyOnnxWithRawInit(alloc: std.mem.Allocator) ![]u8 {
+    const raw = try alloc.alloc(u8, 32 * 128 * 4);
+    for (raw, 0..) |*b, i| b.* = @intCast(i % 251);
+
+    var tensor: std.ArrayList(u8) = .empty;
+    // TensorProto dims=[32,128], data_type=f32, name="w", raw_data=raw.
+    try appendPbVarint(&tensor, alloc, (1 << 3) | 0);
+    try appendPbVarint(&tensor, alloc, 32);
+    try appendPbVarint(&tensor, alloc, (1 << 3) | 0);
+    try appendPbVarint(&tensor, alloc, 128);
+    try appendPbVarint(&tensor, alloc, (2 << 3) | 0);
+    try appendPbVarint(&tensor, alloc, 1);
+    try appendPbLen(&tensor, alloc, 8, "w");
+    try appendPbLen(&tensor, alloc, 9, raw);
+
+    var graph: std.ArrayList(u8) = .empty;
+    try appendPbLen(&graph, alloc, 5, tensor.items);
+    var model: std.ArrayList(u8) = .empty;
+    try appendPbLen(&model, alloc, 7, graph.items);
+    return model.toOwnedSlice(alloc);
+}
+
+test "zpack toy model conversion, strict parse and transcription" {
+    if (comptime @import("builtin").os.tag == .freestanding) return;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyWhisper(alloc);
+
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dir = ".zig-cache/zstt-zpack-toy-model";
+    const out_path = ".zig-cache/zstt-zpack-toy.zpack";
+    std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/config.json", .data = toy.config });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/model.safetensors", .data = toy.weights });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/tokenizer.json", .data = toy.tokenizer });
+
+    try zstt.engine.packPath(io, alloc, dir, out_path, .q4_0);
+    var eng = try zstt.engine.loadFromPath(io, alloc, out_path, .{ .threads = 1, .max_new_tokens = 8 });
+    const samples = try sineSamples(alloc);
+    _ = try zstt.engine.transcribe(&eng, samples, 16000, "auto");
+
+    const packed_bytes = try zstt.platform.readFileAlloc(io, alloc, out_path);
+    var table = zstt.safetensors.TensorTable.init(alloc);
+    defer table.deinit();
+    const parsed = try zstt.zpack.parseIntoTable(alloc, packed_bytes, &table);
+    try std.testing.expect(zstt.zpack.verifyPayloads(&parsed));
+    try std.testing.expect(parsed.blob("config.json") != null);
+    try std.testing.expect(parsed.blob("tokenizer.json") != null);
+
+    const bad_magic = try alloc.dupe(u8, packed_bytes);
+    bad_magic[0] ^= 1;
+    var bad_table = zstt.safetensors.TensorTable.init(alloc);
+    defer bad_table.deinit();
+    try std.testing.expectError(error.InvalidHeader, zstt.zpack.parseIntoTable(alloc, bad_magic, &bad_table));
+
+    var trunc_table = zstt.safetensors.TensorTable.init(alloc);
+    defer trunc_table.deinit();
+    try std.testing.expectError(error.InvalidHeader, zstt.zpack.parseIntoTable(alloc, packed_bytes[0 .. packed_bytes.len - 1], &trunc_table));
+}
+
+test "zpack converts synthetic X-ASR ONNX external initializers" {
+    if (comptime @import("builtin").os.tag == .freestanding) return;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = ".zig-cache/zstt-xasr-synth-model";
+    const out_path = ".zig-cache/zstt-xasr-synth.zpack";
+    std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+    const onnx_bytes = try buildTinyOnnxWithRawInit(alloc);
+    for ([_][]const u8{ "encoder.onnx", "decoder.onnx", "joiner.onnx" }) |name| {
+        const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, name });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = onnx_bytes });
+    }
+    const cfg =
+        \\{"model_type":"x-asr-zipformer-transducer","decode_chunk_len":16,"left_context_frames":96,"vocab_size":3,"blank_id":0,"context_size":2}
+    ;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/config.json", .data = cfg });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/tokens.txt", .data = "<blk> 0\na 1\nb 2\n" });
+
+    try zstt.engine.packPath(io, alloc, dir, out_path, .q4_0);
+    const packed_bytes = try zstt.platform.readFileAlloc(io, alloc, out_path);
+    var table = zstt.safetensors.TensorTable.init(alloc);
+    const parsed = try zstt.zpack.parseIntoTable(alloc, packed_bytes, &table);
+    try std.testing.expect(zstt.zpack.verifyPayloads(&parsed));
+
+    const view = table.get("xasr/encoder/w") orelse return error.MissingTensor;
+    try std.testing.expectEqual(zstt.dtype.DType.q4_0, view.dtype);
+    try std.testing.expectEqual(@as(usize, 32), view.shape[0]);
+    try std.testing.expectEqual(@as(usize, 128), view.shape[1]);
+    const slim_enc = parsed.blob("encoder.onnx") orelse return error.InvalidHeader;
+    const slim_graph = try zstt.onnx.parse(alloc, slim_enc);
+    try std.testing.expectEqual(@as(usize, 1), slim_graph.initializers.len);
+    try std.testing.expect(slim_graph.initializers[0].raw == null);
+    try std.testing.expectEqualStrings("w", slim_graph.initializers[0].name);
+}
+
+test "zpack converts X-ASR ONNX graphs with external initializers" {
+    if (comptime @import("builtin").os.tag == .freestanding) return;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const dir = std.testing.environ.getAlloc(alloc, "ZSTT_ONNX_DIR") catch "/private/var/folders/18/56mh_8j53vj704f_cfjpwcvw0000gn/T/opencode/models/x-asr/onnx";
+
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const enc_path = try std.fmt.allocPrint(alloc, "{s}/encoder-160ms.onnx", .{dir});
+    var probe = zstt.platform.mapFile(io, alloc, enc_path) catch return;
+    probe.deinit(alloc);
+
+    const out_path = ".zig-cache/zstt-xasr-test.zpack";
+    try zstt.engine.packPath(io, alloc, dir, out_path, .q4_0);
+
+    const packed_bytes = try zstt.platform.readFileAlloc(io, alloc, out_path);
+    var table = zstt.safetensors.TensorTable.init(alloc);
+    const parsed = try zstt.zpack.parseIntoTable(alloc, packed_bytes, &table);
+    try std.testing.expect(zstt.zpack.verifyPayloads(&parsed));
+    const slim_enc = parsed.blob("encoder-160ms.onnx") orelse return error.InvalidHeader;
+    const slim_graph = try zstt.onnx.parse(alloc, slim_enc);
+    var missing_raw: usize = 0;
+    for (slim_graph.initializers) |tp| {
+        if (tp.raw == null) missing_raw += 1;
+    }
+    try std.testing.expect(missing_raw > 100);
+    var external_count: usize = 0;
+    var it = table.map.keyIterator();
+    while (it.next()) |key| {
+        if (std.mem.startsWith(u8, key.*, "xasr/encoder/")) external_count += 1;
+    }
+    try std.testing.expect(external_count >= missing_raw);
+
+    // The complete artifact still parses as an executable X-ASR engine: the
+    // slim graph blobs, config and external tensor table all bind at load time.
+    _ = try zstt.engine.loadFromPath(io, alloc, out_path, .{ .threads = 1 });
+}
