@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const json = @import("../loader/json.zig");
 const dt = @import("../loader/dtype.zig");
 const unicode_tables = @import("unicode_tables.zig");
+const unicode_nfc = @import("unicode_nfc.zig");
 
 pub const LoadError = dt.LoadError;
 
@@ -12,6 +13,8 @@ fn decStr(alloc: std.mem.Allocator, raw: []const u8) LoadError![]const u8 {
         error.OutOfMemory => return error.OutOfMemory,
     };
 }
+
+const SpecialMatch = struct { id: u32, len: usize };
 
 pub const Tokenizer = struct {
     alloc: std.mem.Allocator,
@@ -24,6 +27,7 @@ pub const Tokenizer = struct {
     byte_level: bool = false,
     sentencepiece: bool = false,
     byte_bpe: bool = false,
+    normalize_nfc: bool = false,
 
     pub fn deinit(self: *Tokenizer) void {
         self.vocab.deinit();
@@ -55,6 +59,52 @@ pub const Tokenizer = struct {
     }
 
     pub fn encode(self: *Tokenizer, text: []const u8) LoadError![]const u32 {
+        var input = text;
+        var normalized: ?[]u8 = null;
+        if (self.normalize_nfc) {
+            normalized = unicode_nfc.normalizeNfc(self.alloc, text) catch return error.OutOfMemory;
+            input = normalized.?;
+        }
+        defer if (normalized) |buf| self.alloc.free(buf);
+        var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(self.alloc);
+        var pos: usize = 0;
+        var plain_start: usize = 0;
+        while (pos < input.len) {
+            if (self.matchSpecialAt(input, pos)) |special| {
+                if (plain_start < pos) {
+                    const ids = try self.encodePlain(input[plain_start..pos]);
+                    defer self.alloc.free(ids);
+                    try out.appendSlice(self.alloc, ids);
+                }
+                out.append(self.alloc, special.id) catch return error.OutOfMemory;
+                pos += special.len;
+                plain_start = pos;
+            } else {
+                pos += @min(utf8Len(input[pos]), input.len - pos);
+            }
+        }
+        if (plain_start < input.len) {
+            const ids = try self.encodePlain(input[plain_start..]);
+            defer self.alloc.free(ids);
+            try out.appendSlice(self.alloc, ids);
+        }
+        return out.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+    }
+
+    fn matchSpecialAt(self: *Tokenizer, text: []const u8, pos: usize) ?SpecialMatch {
+        var best: ?SpecialMatch = null;
+        var it = self.specials.iterator();
+        while (it.next()) |entry| {
+            const token = entry.key_ptr.*;
+            if (token.len == 0 or pos + token.len > text.len) continue;
+            if (!std.mem.eql(u8, text[pos..][0..token.len], token)) continue;
+            if (best == null or token.len > best.?.len) best = .{ .id = entry.value_ptr.*, .len = token.len };
+        }
+        return best;
+    }
+
+    fn encodePlain(self: *Tokenizer, text: []const u8) LoadError![]const u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(self.alloc);
         const chunks = try pretokenize(self.alloc, text);
@@ -633,6 +683,13 @@ pub fn fromTokenList(alloc: std.mem.Allocator, tokens: []const []const u8, merge
     return tok;
 }
 
+fn isNfcNormalizer(v: json.Value) bool {
+    if (v.get("type")) |t| {
+        if (t.asString()) |s| if (std.mem.eql(u8, s, "NFC")) return true;
+    }
+    return false;
+}
+
 fn isByteLevelPreTokenizer(v: json.Value) bool {
     if (v.get("type")) |t| {
         if (t.asString()) |s| if (std.mem.eql(u8, s, "ByteLevel")) return true;
@@ -657,6 +714,7 @@ pub fn loadTokenizerJson(alloc: std.mem.Allocator, src: []const u8) LoadError!To
     if (root != .object) return error.InvalidHeader;
     var tok = try emptyTokenizer(alloc);
     errdefer tok.deinit();
+    if (root.get("normalizer")) |norm| tok.normalize_nfc = isNfcNormalizer(norm.*);
     if (root.get("pre_tokenizer")) |pre| tok.byte_level = isByteLevelPreTokenizer(pre.*);
 
     const model = root.get("model") orelse return error.InvalidHeader;
@@ -674,12 +732,13 @@ pub fn loadTokenizerJson(alloc: std.mem.Allocator, src: []const u8) LoadError!To
                 var a_str: []const u8 = "";
                 var b_str: []const u8 = "";
                 if (m.asString()) |s| {
-                    const sp = std.mem.indexOfScalar(u8, s, ' ') orelse return error.InvalidHeader;
-                    a_str = s[0..sp];
-                    b_str = s[sp + 1 ..];
+                    const decoded = try decStr(alloc, s);
+                    const sp = std.mem.indexOfScalar(u8, decoded, ' ') orelse return error.InvalidHeader;
+                    a_str = decoded[0..sp];
+                    b_str = decoded[sp + 1 ..];
                 } else if (m == .array and m.array.len == 2) {
-                    a_str = m.array[0].asString() orelse return error.InvalidHeader;
-                    b_str = m.array[1].asString() orelse return error.InvalidHeader;
+                    a_str = try decStr(alloc, m.array[0].asString() orelse return error.InvalidHeader);
+                    b_str = try decStr(alloc, m.array[1].asString() orelse return error.InvalidHeader);
                 } else return error.InvalidHeader;
                 const key = try tok.pairKey(a_str, b_str);
                 tok.merges.put(key, @intCast(idx)) catch return error.OutOfMemory;
@@ -700,7 +759,7 @@ pub fn loadTokenizerJson(alloc: std.mem.Allocator, src: []const u8) LoadError!To
         if (at.* == .array) {
             for (at.array) |e| {
                 if (e.get("content")) |c| {
-                    const name = c.asString() orelse continue;
+                    const name = try decStr(alloc, c.asString() orelse continue);
                     const idv = e.get("id");
                     if (idv != null and idv.?.asInt() != null and idv.?.asInt().? >= 0) {
                         const ncopy = try alloc.dupe(u8, name);
@@ -953,6 +1012,39 @@ test "tokenizer.json Sequence ByteLevel pretokenizer sets byte_level" {
     var tok3 = try loadTokenizerJson(alloc, spaced);
     defer tok3.deinit();
     try std.testing.expect(!tok3.byte_level);
+}
+
+test "tokenizer.json decodes escaped merges and extracts added tokens" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const src =
+        \\{"normalizer":{"type":"NFC"},"pre_tokenizer":{"type":"ByteLevel"},
+        \\ "model":{"type":"BPE","vocab":{"\"":1,"\"\"":2,"x":3,"y":4,"<|im_start|>":5,"Ã":6,"©":7},"merges":["\" \""]},
+        \\ "added_tokens":[{"content":"<|im_start|>","id":5,"special":true}]}
+    ;
+    var tok = try loadTokenizerJson(alloc, src);
+    defer tok.deinit();
+    try std.testing.expect(tok.normalize_nfc);
+    const quoted = try tok.encode("\"\"");
+    try std.testing.expectEqualSlices(u32, &.{2}, quoted);
+    const embedded = try tok.encode("x<|im_start|>y");
+    try std.testing.expectEqualSlices(u32, &.{ 3, 5, 4 }, embedded);
+    const nfd = try tok.encode("e\u{301}");
+    const nfc = try tok.encode("é");
+    try std.testing.expectEqualSlices(u32, nfc, nfd);
+}
+
+test "qwen regex uses Unicode 16 categories" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const unicode16_letter = try pretokenize(alloc, "x\u{10570}y");
+    try std.testing.expectEqual(@as(usize, 1), unicode16_letter.len);
+    const unicode17_only = try pretokenize(alloc, "x\u{1CC00}y");
+    try std.testing.expectEqual(@as(usize, 2), unicode17_only.len);
+    const unicode16_number = try pretokenize(alloc, "x\u{116D0}y");
+    try std.testing.expectEqual(@as(usize, 3), unicode16_number.len);
 }
 
 test "qwen regex pretokenizer segmentation" {
