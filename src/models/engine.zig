@@ -1037,6 +1037,14 @@ fn tokenizerFromGguf(alloc: std.mem.Allocator, parsed: *gguf.Parsed) LoadError!t
         if (mm == .array and mm.array.elem_type == 8) merges_strs = mm.array.strings;
     }
     var tok = try tokenizer_mod.fromTokenList(alloc, arr.strings, merges_strs);
+    if (ggufIdList(alloc, parsed, "zstt.tokenizer_special_ids")) |special_ids| {
+        tok.specials.clearRetainingCapacity();
+        for (special_ids) |id| {
+            if (id < tok.tokens_by_id.len) {
+                if (tok.tokens_by_id[id]) |text| tok.specials.put(text, id) catch return error.OutOfMemory;
+            }
+        }
+    }
     if (parsed.getMeta("zstt.tokenizer_byte_level")) |v| {
         if (v.asInt()) |x| tok.byte_level = x != 0;
     }
@@ -2262,6 +2270,12 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
             const rendered = try std.fmt.allocPrint(aalloc, "{s} {s}", .{ key[0..sep], key[sep + 1 ..] });
             if (me.value_ptr.* < merges_list.len) merges_list[me.value_ptr.*] = rendered;
         }
+        var special_ids: std.ArrayList(u32) = .empty;
+        defer special_ids.deinit(aalloc);
+        for (tok_mut.tokens_by_id, 0..) |t, idx| {
+            if (t != null and tok_mut.isSpecial(@intCast(idx))) special_ids.append(aalloc, @intCast(idx)) catch return error.OutOfMemory;
+        }
+        try appendIdListStr(aalloc, &str_metas, "zstt.tokenizer_special_ids", special_ids.items);
         try str_arrays.append(aalloc, .{ .k = "tokenizer.ggml.tokens", .values = tokens });
         try str_arrays.append(aalloc, .{ .k = "tokenizer.ggml.merges", .values = merges_list });
     }
