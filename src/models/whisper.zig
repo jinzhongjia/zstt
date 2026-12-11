@@ -421,8 +421,9 @@ pub fn transcribe(
     }
     var out_ids: std.ArrayList(u32) = .empty;
     errdefer out_ids.deinit(alloc);
-    var step: u32 = 0;
-    while (step < params.max_new_tokens) : (step += 1) {
+    const max_new = common.generationNewTokenCap(params, prompt.len);
+    var step: usize = 0;
+    while (step < max_new) : (step += 1) {
         if (stt.pos >= max_pos) break;
         common.applySuppress(logits, params, step == 0);
         common.applyNoRepeatNgram(logits, history.items, params.no_repeat_ngram);

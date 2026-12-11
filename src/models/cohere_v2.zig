@@ -619,8 +619,9 @@ pub fn transcribe(
     for (prompt) |pid| try ctx.run(pid, logits);
     var out_ids: std.ArrayList(u32) = .empty;
     errdefer out_ids.deinit(alloc);
-    var step: u32 = 0;
-    while (step < params.max_new_tokens and pos < max_pos) : (step += 1) {
+    const max_new = common.generationNewTokenCap(params, prompt.len);
+    var step: usize = 0;
+    while (step < max_new and pos < max_pos) : (step += 1) {
         common.applySuppress(logits, params, step == 0);
         common.applyNoRepeatNgram(logits, history.items, params.no_repeat_ngram);
         const next = common.argmaxPenalty(logits, history.items, params.repetition_penalty);
