@@ -138,6 +138,17 @@ builds are CPU-only, since Zig's built-in ELF loader cannot resolve
   causal self-attention, cross-attention and a gated SiLU MLP
   (`fc1` 2× wide, first half up / second half gate). Greedy decoding from
   `<s>` to `</s>`; the LM head is tied to the token embedding.
+- **Meta Omnilingual ASR CTC (v2)**: raw 16 kHz waveform normalized to
+  zero mean/unit variance, seven valid strided convolutions with per-frame
+  LayerNorm and GELU, post-extraction LayerNorm and linear projection, grouped
+  positional convolution (even-kernel trailing-frame drop), a pre-norm
+  bidirectional transformer encoder, final LayerNorm and linear CTC head.
+  Decoding is raw-frame argmax, collapse of consecutive duplicate ids, then
+  removal of blank/special tokens. The frontend is evaluated in aligned
+  final-frame chunks so intermediate convolution scratch is bounded without
+  changing frame boundaries. Both the HF key layout and official fairseq2
+  checkpoint layout are supported; the latter's positional-conv weight norm
+  is folded during loading.
 - **Zipformer (icefall/k2)**: 80-dim Kaldi fbank (Povey window, per-frame DC
   removal + preemphasis, snip-edges=false with edge-repeating reflection) →
   Conv2dSubsampling (SwooshR, ConvNeXt with a streaming left pad, BiasNorm) →

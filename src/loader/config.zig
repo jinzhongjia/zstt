@@ -4,7 +4,7 @@ const dt = @import("dtype.zig");
 
 pub const LoadError = dt.LoadError;
 
-pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, nemotron_asr, sensevoice, fun_asr_nano, moonshine, zipformer, xasr_onnx, unknown };
+pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, nemotron_asr, sensevoice, fun_asr_nano, moonshine, zipformer, xasr_onnx, omniasr_ctc, unknown };
 
 pub const FrontendCfg = struct {
     sample_rate: u32 = 16000,
@@ -182,6 +182,23 @@ pub const XasrOnnxCfg = struct {
     is_ctc: bool = false,
 };
 
+pub const OmniAsrCtcCfg = struct {
+    hidden_size: u32 = 0,
+    encoder_layers: u32 = 0,
+    encoder_heads: u32 = 0,
+    intermediate: u32 = 0,
+    conv_layers: u32 = 0,
+    conv_dim: [8]u32 = @splat(0),
+    conv_kernel: [8]u32 = @splat(0),
+    conv_stride: [8]u32 = @splat(0),
+    conv_bias: bool = true,
+    pos_kernel: u32 = 128,
+    pos_groups: u32 = 16,
+    layer_norm_eps: f64 = 1e-5,
+    vocab_size: u32 = 0,
+    blank_id: u32 = 0,
+};
+
 pub const ModelConfig = struct {
     family: Family,
     frontend: FrontendCfg,
@@ -194,10 +211,13 @@ pub const ModelConfig = struct {
     moonshine: MoonshineCfg = .{},
     zipformer: ZipCfg = .{},
     xasr_onnx: XasrOnnxCfg = .{},
+    omniasr: OmniAsrCtcCfg = .{},
     eos_ids: []const u32 = &.{},
     suppress_ids: []const u32 = &.{},
     begin_suppress_ids: []const u32 = &.{},
     max_new_tokens: u32 = 224,
+    max_length: u32 = 0,
+    max_new_tokens_explicit: bool = false,
     no_repeat_ngram: u32 = 0,
     num_beams_note: u32 = 1,
 };
@@ -243,6 +263,7 @@ pub fn detectFamily(root: json.Value) Family {
         if (std.mem.indexOf(u8, s, "onnx") != null) return .xasr_onnx;
         if (std.mem.indexOf(u8, s, "x-asr") != null or std.mem.indexOf(u8, s, "x_asr") != null) return .xasr_onnx;
         if (std.mem.indexOf(u8, s, "zipformer") != null) return .zipformer;
+        if (std.mem.eql(u8, s, "omniasr_ctc") or std.mem.indexOf(u8, s, "omniASR") != null and std.mem.indexOf(u8, s, "CTC") != null) return .omniasr_ctc;
     }
     if (root.get("architectures")) |arch| {
         if (arch.* == .array) {
@@ -501,6 +522,52 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             cfg.zipformer = zc;
             cfg.frontend.n_mels = zc.feature_dim;
         },
+        .omniasr_ctc => {
+            const ac = subObj(root, "audio_config") orelse root;
+            var oc = OmniAsrCtcCfg{
+                .hidden_size = try uintAny(ac, &.{ "hidden_size", "d_model" }, 0),
+                .encoder_layers = try uintAny(ac, &.{ "num_hidden_layers", "encoder_layers", "num_layers" }, 0),
+                .encoder_heads = try uintAny(ac, &.{ "num_attention_heads", "encoder_attention_heads" }, 0),
+                .intermediate = try uintAny(ac, &.{"intermediate_size"}, 0),
+                .pos_kernel = try uintAny(ac, &.{"num_conv_pos_embeddings"}, 128),
+                .pos_groups = try uintAny(ac, &.{"num_conv_pos_embedding_groups"}, 16),
+                .layer_norm_eps = floatField(ac, "layer_norm_eps", 1e-5),
+                .vocab_size = try uintField(root, "vocab_size", 0),
+                .blank_id = try uintField(root, "blank_token_id", 0),
+            };
+            if (root.get("pad_token_id") == null and root.get("blank_token_id") == null) oc.blank_id = 0;
+            if (ac.get("conv_bias")) |v| if (v.asBool()) |b| {
+                oc.conv_bias = b;
+            };
+            const readArr = struct {
+                fn f(rootv: json.Value, key: []const u8, out: []u32) usize {
+                    const v = rootv.get(key) orelse return 0;
+                    if (v.* != .array) return 0;
+                    var n: usize = 0;
+                    for (v.array) |e| {
+                        if (n >= out.len) break;
+                        const x = e.asInt() orelse continue;
+                        if (x < 0 or x > 1_000_000) continue;
+                        out[n] = @intCast(x);
+                        n += 1;
+                    }
+                    return n;
+                }
+            }.f;
+            const nd = readArr(ac, "conv_dim", &oc.conv_dim);
+            const nk = readArr(ac, "conv_kernel", &oc.conv_kernel);
+            const ns = readArr(ac, "conv_stride", &oc.conv_stride);
+            if (nd == 0 or nk != nd or ns != nd) return error.InvalidConfig;
+            oc.conv_layers = @intCast(nd);
+            if (oc.hidden_size == 0 or oc.encoder_layers == 0 or oc.encoder_heads == 0 or oc.intermediate == 0 or oc.vocab_size == 0) return error.InvalidConfig;
+            if (oc.hidden_size % oc.encoder_heads != 0 or oc.pos_kernel == 0 or oc.pos_groups == 0 or oc.hidden_size % oc.pos_groups != 0) return error.InvalidConfig;
+            for (0..nd) |ci| {
+                if (oc.conv_dim[ci] == 0 or oc.conv_kernel[ci] == 0 or oc.conv_stride[ci] == 0) return error.InvalidConfig;
+            }
+            cfg.omniasr = oc;
+            cfg.frontend.sample_rate = 16000;
+            cfg.frontend.n_mels = 1;
+        },
         .xasr_onnx => {
             const dcl = try uintField(root, "decode_chunk_len", 0);
             cfg.xasr_onnx = .{
@@ -553,6 +620,8 @@ pub const GenerationLists = struct {
     suppress: []const u32 = &.{},
     begin_suppress: []const u32 = &.{},
     max_new_tokens: u32 = 0,
+    max_length: u32 = 0,
+    max_new_tokens_explicit: bool = false,
     no_repeat_ngram: ?u32 = null,
 };
 
@@ -586,6 +655,10 @@ pub fn parseGenerationLists(alloc: std.mem.Allocator, src: []const u8) LoadError
     out.begin_suppress = try intListField(alloc, root, "begin_suppress_tokens");
     if (root.get("max_new_tokens")) |v| if (v.asInt()) |x| if (x > 0) {
         out.max_new_tokens = @intCast(x);
+        out.max_new_tokens_explicit = true;
+    };
+    if (root.get("max_length")) |v| if (v.asInt()) |x| if (x > 0) {
+        out.max_length = @intCast(x);
     };
     if (root.get("no_repeat_ngram_size")) |v| if (v.asInt()) |x| if (x >= 0) {
         out.no_repeat_ngram = @intCast(x);

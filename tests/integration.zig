@@ -607,6 +607,70 @@ test "c abi from memory" {
     try std.testing.expectEqualStrings("0.1.0", zstt.version);
 }
 
+fn buildToyOmniAsr(alloc: std.mem.Allocator) !ToyBundle {
+    const d: usize = 8;
+    const ff: usize = 16;
+    const vocab: usize = 10;
+    var entries: std.ArrayList(zstt.safetensors.TestEntry) = .empty;
+    defer entries.deinit(alloc);
+    var seed: u32 = 918273;
+    for (0..2) |i| {
+        const p = try std.fmt.allocPrint(alloc, "model.audio_tower.subsampling.conv_layers.{d}.", .{i});
+        const cin: usize = if (i == 0) 1 else 8;
+        try toyAdd(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}conv.weight", .{p}), &.{ 8, cin, 3 }, 8 * cin * 3, &seed, 0.08);
+        try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}conv.bias", .{p}), 8, &seed, false);
+        try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}layer_norm.weight", .{p}), 8, &seed, true);
+        try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}layer_norm.bias", .{p}), 8, &seed, false);
+    }
+    try toyVec(&entries, alloc, "model.audio_tower.subsampling.layer_norm.weight", 8, &seed, true);
+    try toyVec(&entries, alloc, "model.audio_tower.subsampling.layer_norm.bias", 8, &seed, false);
+    try toyLin(&entries, alloc, "model.audio_tower.subsampling.projection.weight", d, 8, &seed);
+    try toyVec(&entries, alloc, "model.audio_tower.subsampling.projection.bias", d, &seed, false);
+    try toyAdd(&entries, alloc, "model.audio_tower.encode_positions.conv.weight", &.{ d, 4, 4 }, d * 4 * 4, &seed, 0.04);
+    try toyVec(&entries, alloc, "model.audio_tower.encode_positions.conv.bias", d, &seed, false);
+    const ep = "model.audio_tower.layers.0.";
+    inline for (.{ "q_proj", "k_proj", "v_proj", "out_proj" }) |pn| {
+        try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}attention.{s}.weight", .{ ep, pn }), d, d, &seed);
+        try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}attention.{s}.bias", .{ ep, pn }), d, &seed, false);
+    }
+    try toyVec(&entries, alloc, ep ++ "layer_norm.weight", d, &seed, true);
+    try toyVec(&entries, alloc, ep ++ "layer_norm.bias", d, &seed, false);
+    try toyVec(&entries, alloc, ep ++ "final_layer_norm.weight", d, &seed, true);
+    try toyVec(&entries, alloc, ep ++ "final_layer_norm.bias", d, &seed, false);
+    try toyLin(&entries, alloc, ep ++ "feed_forward.intermediate_dense.weight", ff, d, &seed);
+    try toyVec(&entries, alloc, ep ++ "feed_forward.intermediate_dense.bias", ff, &seed, false);
+    try toyLin(&entries, alloc, ep ++ "feed_forward.output_dense.weight", d, ff, &seed);
+    try toyVec(&entries, alloc, ep ++ "feed_forward.output_dense.bias", d, &seed, false);
+    try toyVec(&entries, alloc, "model.audio_tower.layer_norm.weight", d, &seed, true);
+    try toyVec(&entries, alloc, "model.audio_tower.layer_norm.bias", d, &seed, false);
+    try toyLin(&entries, alloc, "ctc_head.weight", vocab, d, &seed);
+    try toyVec(&entries, alloc, "ctc_head.bias", vocab, &seed, false);
+    const weights = try zstt.safetensors.writeSafetensorsForTest(alloc, entries.items);
+    const tokenizer =
+        \\{"model":{"type":"Unigram","unk_id":3,"vocab":[["<s>",0],["<pad>",0],["</s>",0],["<unk>",0],[" ",0],["a",0],["b",0],["c",0],["d",0],["e",0]]},"added_tokens":[{"content":"<s>","id":0,"special":true},{"content":"<pad>","id":1,"special":true},{"content":"</s>","id":2,"special":true},{"content":"<unk>","id":3,"special":true}]}
+    ;
+    return .{
+        .config =
+        \\{"model_type":"omniasr_ctc","vocab_size":10,"blank_token_id":0,"audio_config":{"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":16,"num_conv_pos_embeddings":4,"num_conv_pos_embedding_groups":2,"conv_dim":[8,8],"conv_kernel":[3,3],"conv_stride":[2,2],"conv_bias":true,"hidden_act":"gelu","layer_norm_eps":1e-5}}
+        ,
+        .weights = weights,
+        .tokenizer = tokenizer,
+    };
+}
+
+test "toy omniasr ctc end-to-end and thread determinism" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyOmniAsr(alloc);
+    const samples = try sineSamples(alloc);
+    var e1 = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1 });
+    const t1 = try zstt.engine.transcribe(&e1, samples, 16000, "auto");
+    var e4 = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 4 });
+    const t4 = try zstt.engine.transcribe(&e4, samples, 16000, "auto");
+    try std.testing.expectEqualStrings(t1, t4);
+}
+
 fn appendPbVarint(out: *std.ArrayList(u8), alloc: std.mem.Allocator, value: u64) !void {
     var v = value;
     while (v >= 0x80) {

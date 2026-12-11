@@ -42,7 +42,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn printHelp(out: *std.Io.Writer) !void {
     try out.writeAll(
-        \\zstt - pure-Zig offline speech-to-text (Whisper / Cohere Transcribe 2.0 / Qwen3-ASR / Nemotron 3.5 ASR / SenseVoice / Moonshine / Zipformer)
+        \\zstt - pure-Zig offline speech-to-text (Whisper / Cohere Transcribe 2.0 / Qwen3-ASR / Nemotron 3.5 ASR / SenseVoice / Moonshine / Zipformer / OmniASR CTC)
         \\
         \\Usage:
         \\  zstt transcribe --model <HF-dir|.gguf|.zpack|ONNX-dir> --audio <wav> [--lang auto|xx] [--threads N] [--max-tokens N]
