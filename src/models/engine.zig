@@ -500,7 +500,11 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
             cfg.eos_ids = gl.eos;
             cfg.suppress_ids = gl.suppress;
             cfg.begin_suppress_ids = gl.begin_suppress;
-            if (gl.max_new_tokens > 0) cfg.max_new_tokens = gl.max_new_tokens;
+            if (gl.max_new_tokens > 0) {
+                cfg.max_new_tokens = gl.max_new_tokens;
+                cfg.max_new_tokens_explicit = true;
+            }
+            if (gl.max_length > 0) cfg.max_length = gl.max_length;
             if (gl.no_repeat_ngram) |n| cfg.no_repeat_ngram = n;
         } else |_| {}
     }
@@ -624,6 +628,10 @@ fn applyGgufGenMetas(alloc: std.mem.Allocator, parsed: *gguf.Parsed, cfg: *cfgmo
     };
     if (ggufInt(parsed, "zstt.max_new_tokens")) |v| if (v > 0) {
         cfg.max_new_tokens = @intCast(v);
+        cfg.max_new_tokens_explicit = (ggufInt(parsed, "zstt.max_new_tokens_explicit") orelse 1) != 0;
+    };
+    if (ggufInt(parsed, "zstt.max_length")) |v| if (v > 0) {
+        cfg.max_length = @intCast(v);
     };
 }
 
@@ -1140,9 +1148,15 @@ fn melParamsFor(self: *Engine) melmod.Params {
 
 fn decodeParamsFor(self: *Engine, alloc: std.mem.Allocator, tok: *tokenizer_mod.Tokenizer) common.DecodeParams {
     var max_new: u32 = self.config.max_new_tokens;
-    if (self.options.max_new_tokens > 0) max_new = @intCast(self.options.max_new_tokens);
+    var max_new_explicit = self.config.max_new_tokens_explicit;
+    if (self.options.max_new_tokens > 0) {
+        max_new = @intCast(self.options.max_new_tokens);
+        max_new_explicit = true;
+    }
     var params = common.DecodeParams{
         .max_new_tokens = max_new,
+        .max_length = self.config.max_length,
+        .max_new_tokens_explicit = max_new_explicit,
         .eos_ids = self.config.eos_ids,
         .suppress_ids = self.config.suppress_ids,
         .begin_suppress_ids = self.config.begin_suppress_ids,
@@ -1719,7 +1733,11 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
             if (gl.eos.len > 0) cfg.eos_ids = gl.eos;
             if (gl.suppress.len > 0) cfg.suppress_ids = gl.suppress;
             if (gl.begin_suppress.len > 0) cfg.begin_suppress_ids = gl.begin_suppress;
-            if (gl.max_new_tokens > 0) cfg.max_new_tokens = gl.max_new_tokens;
+            if (gl.max_new_tokens > 0) {
+                cfg.max_new_tokens = gl.max_new_tokens;
+                cfg.max_new_tokens_explicit = true;
+            }
+            if (gl.max_length > 0) cfg.max_length = gl.max_length;
             if (gl.no_repeat_ngram) |n| cfg.no_repeat_ngram = n;
         } else |_| {}
     }
@@ -2238,6 +2256,8 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     }
     try metas.append(aalloc, .{ .k = "zstt.no_repeat_ngram", .v = cfg.no_repeat_ngram });
     try metas.append(aalloc, .{ .k = "zstt.max_new_tokens", .v = cfg.max_new_tokens });
+    try metas.append(aalloc, .{ .k = "zstt.max_new_tokens_explicit", .v = if (cfg.max_new_tokens_explicit) 1 else 0 });
+    try metas.append(aalloc, .{ .k = "zstt.max_length", .v = cfg.max_length });
     try appendIdListStr(aalloc, &str_metas, "zstt.eos_ids", cfg.eos_ids);
     try appendIdListStr(aalloc, &str_metas, "zstt.suppress_ids", cfg.suppress_ids);
     try appendIdListStr(aalloc, &str_metas, "zstt.begin_suppress_ids", cfg.begin_suppress_ids);
