@@ -1213,6 +1213,7 @@ fn melParamsFor(self: *Engine) melmod.Params {
             p.win_length = 400;
             p.window_periodic = false;
             p.preemphasis = 0.97;
+            p.dither = 0.00001;
             p.log_kind = .ln;
             p.normalize = false;
             p.per_bin_normalize = true;
