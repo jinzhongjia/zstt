@@ -7,6 +7,8 @@ pub const LoadError = dt.LoadError;
 
 pub const DecodeParams = struct {
     max_new_tokens: u32 = 224,
+    max_length: u32 = 0,
+    max_new_tokens_explicit: bool = false,
     hotword_seqs: []const []const u32 = &.{},
     hotword_boost: f32 = 0,
     eos_ids: []const u32 = &.{},
@@ -18,6 +20,15 @@ pub const DecodeParams = struct {
     debug_dump: bool = false,
     io: ?std.Io = null,
 };
+
+
+pub fn generationNewTokenCap(params: DecodeParams, prompt_len: usize) usize {
+    const configured_new: usize = params.max_new_tokens;
+    if (params.max_new_tokens_explicit or params.max_length == 0) return configured_new;
+    const total: usize = params.max_length;
+    if (total <= prompt_len) return 0;
+    return @min(configured_new, total - prompt_len);
+}
 
 pub fn applySuppress(logits: []f32, params: DecodeParams, first_step: bool) void {
     for (params.suppress_ids) |s| {
@@ -210,6 +221,28 @@ pub fn attention(
         128 => attentionDH(128, out, q, kk, vv, tq, tk, d, heads, causal, q_offset, scores),
         else => attentionGeneric(out, q, kk, vv, tq, tk, d, heads, dh, causal, q_offset, scores),
     }
+}
+
+/// Transformer-XL style relative sinusoidal positions for FastConformer
+/// encoders: row `p` of the (2*tokens-1) x d table holds interleaved
+/// sin/cos of relative position (tokens-1)-p at frequencies
+/// 10000^(-2i/d). Shared by Nemotron and Parakeet encoders, whose
+/// attention indexes row `k - t + tokens - 1` for query t, key k.
+pub fn relativePositions(alloc: std.mem.Allocator, tokens: usize, d: usize) LoadError![]const f32 {
+    const pe_len = 2 * tokens - 1;
+    const pe = try alloc.alloc(f32, pe_len * d);
+    const half = d / 2;
+    for (0..pe_len) |p| {
+        const pos_signed: i64 = @as(i64, @intCast(tokens - 1)) - @as(i64, @intCast(p));
+        const pos: f64 = @floatFromInt(pos_signed);
+        for (0..half) |i| {
+            const freq = std.math.pow(f64, 10000.0, -@as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(d)));
+            const ang = pos * freq;
+            pe[p * d + 2 * i] = @floatCast(@sin(ang));
+            pe[p * d + 2 * i + 1] = @floatCast(@cos(ang));
+        }
+    }
+    return pe;
 }
 
 pub fn dbgPrint(comptime fmt: []const u8, args: anytype) void {

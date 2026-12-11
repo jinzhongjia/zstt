@@ -16,6 +16,7 @@ const whisper = @import("whisper.zig");
 const cohere = @import("cohere_v2.zig");
 const qwen = @import("qwen3_asr.zig");
 const nemotron = @import("nemotron_asr.zig");
+const parakeet = @import("parakeet_tdt.zig");
 const sensevoice = @import("sensevoice.zig");
 const funasr_nano = @import("funasr_nano.zig");
 const moonshine = @import("moonshine.zig");
@@ -57,6 +58,7 @@ pub const Engine = struct {
     cohere_model: ?cohere.CohereModel = null,
     qwen_model: ?qwen.QwenModel = null,
     nemotron_model: ?nemotron.NemotronModel = null,
+    parakeet_model: ?parakeet.ParakeetModel = null,
     sensevoice_model: ?sensevoice.SenseVoiceModel = null,
     fun_model: ?funasr_nano.FunAsrNanoModel = null,
     moonshine_model: ?moonshine.MoonshineModel = null,
@@ -118,6 +120,7 @@ fn loadModelStructs(eng: *Engine) LoadError!void {
         .cohere_asr_v2 => eng.cohere_model = try cohere.load(eng.alloc, eng.table, eng.config.cohere),
         .qwen3_asr => eng.qwen_model = try qwen.load(eng.alloc, eng.table, eng.config.qwen),
         .nemotron_asr => eng.nemotron_model = try nemotron.load(eng.alloc, eng.table, eng.config.nemotron),
+        .parakeet_tdt => eng.parakeet_model = try parakeet.load(eng.alloc, eng.table, eng.config.parakeet),
         .sensevoice => {
             if (eng.config.sensevoice.vocab_size == 0) {
                 eng.config.sensevoice.vocab_size = @intCast(eng.tokenizer.vocabSize());
@@ -622,7 +625,11 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
             cfg.eos_ids = gl.eos;
             cfg.suppress_ids = gl.suppress;
             cfg.begin_suppress_ids = gl.begin_suppress;
-            if (gl.max_new_tokens > 0) cfg.max_new_tokens = gl.max_new_tokens;
+            if (gl.max_new_tokens > 0) {
+                cfg.max_new_tokens = gl.max_new_tokens;
+                cfg.max_new_tokens_explicit = true;
+            }
+            if (gl.max_length > 0) cfg.max_length = gl.max_length;
             if (gl.no_repeat_ngram) |n| cfg.no_repeat_ngram = n;
         } else |_| {}
     }
@@ -710,7 +717,9 @@ pub fn loadFromMemory(alloc: std.mem.Allocator, config_bytes: []const u8, weight
 
 fn ggufInt(parsed: *gguf.Parsed, k: []const u8) ?i64 {
     const v = parsed.getMeta(k) orelse return null;
-    return v.asInt();
+    const iv = v.asInt() orelse return null;
+    if (iv < 0 or iv > std.math.maxInt(u32)) return null;
+    return iv;
 }
 
 fn ggufFloat(parsed: *gguf.Parsed, k: []const u8) ?f64 {
@@ -744,6 +753,10 @@ fn applyGgufGenMetas(alloc: std.mem.Allocator, parsed: *gguf.Parsed, cfg: *cfgmo
     };
     if (ggufInt(parsed, "zstt.max_new_tokens")) |v| if (v > 0) {
         cfg.max_new_tokens = @intCast(v);
+        cfg.max_new_tokens_explicit = (ggufInt(parsed, "zstt.max_new_tokens_explicit") orelse 1) != 0;
+    };
+    if (ggufInt(parsed, "zstt.max_length")) |v| if (v > 0) {
+        cfg.max_length = @intCast(v);
     };
 }
 
@@ -891,6 +904,50 @@ fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed:
         }
         if (cfg.nemotron.d_model == 0 or cfg.nemotron.vocab_size == 0 or cfg.nemotron.decoder_hidden == 0) return error.UnsupportedFormat;
         cfg.frontend.n_mels = cfg.nemotron.n_mels;
+        applyGgufGenMetas(alloc, parsed, &cfg);
+        return cfg;
+    }
+    if (std.mem.eql(u8, arch, "parakeet_tdt")) {
+        var cfg = cfgmod.ModelConfig{ .family = .parakeet_tdt, .frontend = .{} };
+        const ui = struct {
+            fn f(p: *gguf.Parsed, k: []const u8) u32 {
+                const v = ggufInt(p, k) orelse return 0;
+                return if (v < 0) 0 else @intCast(v);
+            }
+        }.f;
+        cfg.parakeet = .{
+            .d_model = ui(parsed, "zstt.d_model"),
+            .encoder_layers = ui(parsed, "zstt.encoder_layers"),
+            .encoder_heads = ui(parsed, "zstt.encoder_heads"),
+            .intermediate = ui(parsed, "zstt.intermediate"),
+            .conv_kernel = if (ggufInt(parsed, "zstt.conv_kernel")) |v| @intCast(v) else 9,
+            .subsample_channels = if (ggufInt(parsed, "zstt.subsample_channels")) |v| @intCast(v) else 256,
+            .n_mels = if (ggufInt(parsed, "zstt.n_mels")) |v| @intCast(v) else 128,
+            .vocab_size = ui(parsed, "zstt.vocab_size"),
+            .blank_id = ui(parsed, "zstt.blank_id"),
+            .decoder_hidden = ui(parsed, "zstt.decoder_hidden"),
+            .decoder_layers = ui(parsed, "zstt.decoder_layers"),
+            .max_symbols_per_step = if (ggufInt(parsed, "zstt.max_symbols_per_step")) |v| @intCast(v) else 10,
+            .num_durations = if (ggufInt(parsed, "zstt.num_durations")) |v| @intCast(v) else 5,
+            .attention_bias = ui(parsed, "zstt.attention_bias") != 0,
+            .convolution_bias = ui(parsed, "zstt.convolution_bias") != 0,
+            .scale_input = ui(parsed, "zstt.scale_input") != 0,
+        };
+        if (parsed.getMeta("zstt.durations")) |v| {
+            if (v.asString()) |s| {
+                var n: u32 = 0;
+                var it = std.mem.splitScalar(u8, s, ',');
+                while (it.next()) |part| {
+                    if (part.len == 0 or n >= 8) continue;
+                    const dv = std.fmt.parseInt(u32, part, 10) catch continue;
+                    cfg.parakeet.durations[n] = dv;
+                    n += 1;
+                }
+                if (n > 0) cfg.parakeet.num_durations = n;
+            }
+        }
+        if (cfg.parakeet.d_model == 0 or cfg.parakeet.vocab_size == 0 or cfg.parakeet.decoder_hidden == 0) return error.UnsupportedFormat;
+        cfg.frontend.n_mels = cfg.parakeet.n_mels;
         applyGgufGenMetas(alloc, parsed, &cfg);
         return cfg;
     }
@@ -1155,6 +1212,14 @@ fn tokenizerFromGguf(alloc: std.mem.Allocator, parsed: *gguf.Parsed) LoadError!t
         if (mm == .array and mm.array.elem_type == 8) merges_strs = mm.array.strings;
     }
     var tok = try tokenizer_mod.fromTokenList(alloc, arr.strings, merges_strs);
+    if (ggufIdList(alloc, parsed, "zstt.tokenizer_special_ids")) |special_ids| {
+        tok.specials.clearRetainingCapacity();
+        for (special_ids) |id| {
+            if (id < tok.tokens_by_id.len) {
+                if (tok.tokens_by_id[id]) |text| tok.specials.put(text, id) catch return error.OutOfMemory;
+            }
+        }
+    }
     if (parsed.getMeta("zstt.tokenizer_byte_level")) |v| {
         if (v.asInt()) |x| tok.byte_level = x != 0;
     }
@@ -1163,6 +1228,9 @@ fn tokenizerFromGguf(alloc: std.mem.Allocator, parsed: *gguf.Parsed) LoadError!t
     }
     if (parsed.getMeta("zstt.tokenizer_byte_bpe")) |v| {
         if (v.asInt()) |x| tok.byte_bpe = x != 0;
+    }
+    if (parsed.getMeta("zstt.tokenizer_nfc")) |v| {
+        if (v.asInt()) |x| tok.normalize_nfc = x != 0;
     }
     return tok;
 }
@@ -1177,6 +1245,11 @@ fn melParamsFor(self: *Engine) melmod.Params {
         .whisper => {
             p.n_mels = self.config.whisper.n_mels;
             p.target_frames = if (self.options.trim_padding) 0 else 3000;
+            // Whisper's feature extractor counts hop-aligned input frames rather
+            // than the final center-padded STFT frame. Without this, exact 30 s
+            // input in trim mode produces 1501 encoder positions for a 1500-row
+            // positional table.
+            p.drop_last_frame = true;
             p.pad_mode = .reflect_start;
         },
         .cohere_asr_v2 => {
@@ -1187,6 +1260,7 @@ fn melParamsFor(self: *Engine) melmod.Params {
             p.win_length = 400;
             p.window_periodic = false;
             p.preemphasis = 0.97;
+            p.dither = 0.00001;
             p.log_kind = .ln;
             p.normalize = false;
             p.per_bin_normalize = true;
@@ -1207,6 +1281,20 @@ fn melParamsFor(self: *Engine) melmod.Params {
             p.log_kind = .ln;
             p.normalize = false;
             p.per_bin_normalize = false;
+        },
+        .parakeet_tdt => {
+            // NeMo/HF Parakeet frontend: same STFT/preemphasis/log-mel as
+            // Nemotron, plus per-utterance per-bin mean/var normalization.
+            p.n_mels = self.config.parakeet.n_mels;
+            p.drop_last_frame = true;
+            p.pad_mode = .zero;
+            p.n_fft = 512;
+            p.win_length = 400;
+            p.window_periodic = false;
+            p.preemphasis = 0.97;
+            p.log_kind = .ln;
+            p.normalize = false;
+            p.per_bin_normalize = true;
         },
         .sensevoice => {
             p.n_mels = self.config.sensevoice.n_mels;
@@ -1252,9 +1340,15 @@ fn melParamsFor(self: *Engine) melmod.Params {
 
 fn decodeParamsFor(self: *Engine, alloc: std.mem.Allocator, tok: *tokenizer_mod.Tokenizer) common.DecodeParams {
     var max_new: u32 = self.config.max_new_tokens;
-    if (self.options.max_new_tokens > 0) max_new = @intCast(self.options.max_new_tokens);
+    var max_new_explicit = self.config.max_new_tokens_explicit;
+    if (self.options.max_new_tokens > 0) {
+        max_new = @intCast(self.options.max_new_tokens);
+        max_new_explicit = true;
+    }
     var params = common.DecodeParams{
         .max_new_tokens = max_new,
+        .max_length = self.config.max_length,
+        .max_new_tokens_explicit = max_new_explicit,
         .eos_ids = self.config.eos_ids,
         .suppress_ids = self.config.suppress_ids,
         .begin_suppress_ids = self.config.begin_suppress_ids,
@@ -1323,6 +1417,7 @@ fn transcribeInternal(self: *Engine, samples_in: []const f32, sample_rate: u32, 
         if (self.config.family == .sensevoice and samples.len > 30 * 16000) break :blk 30 * 16000;
         if (self.config.family == .fun_asr_nano and samples.len > 30 * 16000) break :blk 30 * 16000;
         if (self.config.family == .nemotron_asr and samples.len > 240 * 16000) break :blk 240 * 16000;
+        if (self.config.family == .parakeet_tdt and samples.len > 30 * 16000) break :blk 30 * 16000;
         if (self.config.family == .moonshine and samples.len > 30 * 16000) break :blk 30 * 16000;
         if (self.config.family == .zipformer and samples.len > 30 * 16000) break :blk 30 * 16000;
         break :blk null;
@@ -1339,10 +1434,19 @@ const Range = struct { start: usize, end: usize };
 fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize) ![]Range {
     var ranges: std.ArrayList(Range) = .empty;
     defer ranges.deinit(alloc);
+    const min_tail = @max(@as(usize, 1600), max_len / 6);
     var start: usize = 0;
     while (start < samples.len) {
         var end = @min(start + max_len, samples.len);
         if (end < samples.len) {
+            // Do not leave a tiny final decoder input after this cut. Move the
+            // search endpoint early enough that the remainder can stand on its
+            // own; otherwise equal-energy audio degenerates into max_len plus
+            // a very short trailing chunk.
+            if (samples.len - end < min_tail and samples.len > min_tail) {
+                const latest_allowed = samples.len - min_tail;
+                if (latest_allowed > start) end = @min(end, latest_allowed);
+            }
             const search_start = @max(start + 1, end -| max_len / 3);
             var best = end;
             var best_rms: f32 = std.math.inf(f32);
@@ -1351,7 +1455,10 @@ fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize)
                 var ss: f32 = 0;
                 for (samples[pos .. pos + 1600]) |v| ss += v * v;
                 const rms = @sqrt(ss / 1600.0);
-                if (rms < best_rms) {
+                // Equal-energy candidates should prefer the latest permissible
+                // cut. Otherwise uniform audio is split at the beginning of
+                // the search window rather than near the architecture limit.
+                if (rms <= best_rms) {
                     best_rms = rms;
                     best = pos;
                 }
@@ -1504,6 +1611,12 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
         .nemotron_asr => {
             const m = &(self.nemotron_model orelse return error.UnsupportedFormat);
             ids = try nemotron.transcribe(m, alloc, mel, lang, params.threads, params.debug_dump);
+            const text = try decodeSkippingSpecials(alloc, &tok, ids);
+            return try trimText(result_alloc, text);
+        },
+        .parakeet_tdt => {
+            const m = &(self.parakeet_model orelse return error.UnsupportedFormat);
+            ids = try parakeet.transcribe(m, alloc, mel, params.threads, params.debug_dump);
             const text = try decodeSkippingSpecials(alloc, &tok, ids);
             return try trimText(result_alloc, text);
         },
@@ -1774,6 +1887,9 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
         }),
         .nemotron_asr => try out.print("d_model={d} enc_layers={d} heads={d} dec_hidden={d} dec_layers={d} blank={d} vocab={d} prompts={d}\n", .{
             cfg.nemotron.d_model, cfg.nemotron.encoder_layers, cfg.nemotron.encoder_heads, cfg.nemotron.decoder_hidden, cfg.nemotron.decoder_layers, cfg.nemotron.blank_id, cfg.nemotron.vocab_size, cfg.nemotron.num_prompts,
+        }),
+        .parakeet_tdt => try out.print("d_model={d} enc_layers={d} heads={d} dec_hidden={d} dec_layers={d} blank={d} vocab={d} durations={d}\n", .{
+            cfg.parakeet.d_model, cfg.parakeet.encoder_layers, cfg.parakeet.encoder_heads, cfg.parakeet.decoder_hidden, cfg.parakeet.decoder_layers, cfg.parakeet.blank_id, cfg.parakeet.vocab_size, cfg.parakeet.num_durations,
         }),
         .sensevoice => try out.print("input={d} output={d} blocks={d} tp_blocks={d} heads={d} linear={d} vocab={d}\n", .{
             cfg.sensevoice.input_size, cfg.sensevoice.output_size, cfg.sensevoice.num_blocks, cfg.sensevoice.tp_blocks, cfg.sensevoice.attention_heads, cfg.sensevoice.linear_units, cfg.sensevoice.vocab_size,
@@ -2128,7 +2244,11 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
             if (gl.eos.len > 0) cfg.eos_ids = gl.eos;
             if (gl.suppress.len > 0) cfg.suppress_ids = gl.suppress;
             if (gl.begin_suppress.len > 0) cfg.begin_suppress_ids = gl.begin_suppress;
-            if (gl.max_new_tokens > 0) cfg.max_new_tokens = gl.max_new_tokens;
+            if (gl.max_new_tokens > 0) {
+                cfg.max_new_tokens = gl.max_new_tokens;
+                cfg.max_new_tokens_explicit = true;
+            }
+            if (gl.max_length > 0) cfg.max_length = gl.max_length;
             if (gl.no_repeat_ngram) |n| cfg.no_repeat_ngram = n;
         } else |_| {}
     }
@@ -2485,6 +2605,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         .cohere_asr_v2 => "cohere_asr_v2",
         .qwen3_asr => "qwen3_asr",
         .nemotron_asr => "nemotron_asr",
+        .parakeet_tdt => "parakeet_tdt",
         .sensevoice => "sensevoice",
         .fun_asr_nano => "funasr_nano",
         .moonshine => "moonshine",
@@ -2576,6 +2697,33 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
             try str_metas.append(aalloc, .{ .k = "zstt.prompt_dict", .v = try aalloc.dupe(u8, buf.items) });
         }
     }
+    if (cfg.family == .parakeet_tdt) {
+        try metas.append(aalloc, .{ .k = "zstt.d_model", .v = cfg.parakeet.d_model });
+        try metas.append(aalloc, .{ .k = "zstt.encoder_layers", .v = cfg.parakeet.encoder_layers });
+        try metas.append(aalloc, .{ .k = "zstt.encoder_heads", .v = cfg.parakeet.encoder_heads });
+        try metas.append(aalloc, .{ .k = "zstt.intermediate", .v = cfg.parakeet.intermediate });
+        try metas.append(aalloc, .{ .k = "zstt.conv_kernel", .v = cfg.parakeet.conv_kernel });
+        try metas.append(aalloc, .{ .k = "zstt.subsample_channels", .v = cfg.parakeet.subsample_channels });
+        try metas.append(aalloc, .{ .k = "zstt.n_mels", .v = cfg.parakeet.n_mels });
+        try metas.append(aalloc, .{ .k = "zstt.vocab_size", .v = cfg.parakeet.vocab_size });
+        try metas.append(aalloc, .{ .k = "zstt.blank_id", .v = cfg.parakeet.blank_id });
+        try metas.append(aalloc, .{ .k = "zstt.decoder_hidden", .v = cfg.parakeet.decoder_hidden });
+        try metas.append(aalloc, .{ .k = "zstt.decoder_layers", .v = cfg.parakeet.decoder_layers });
+        try metas.append(aalloc, .{ .k = "zstt.max_symbols_per_step", .v = cfg.parakeet.max_symbols_per_step });
+        try metas.append(aalloc, .{ .k = "zstt.num_durations", .v = cfg.parakeet.num_durations });
+        var dbuf: std.ArrayList(u8) = .empty;
+        defer dbuf.deinit(aalloc);
+        for (cfg.parakeet.durations[0..cfg.parakeet.num_durations], 0..) |dv, idx| {
+            if (idx > 0) try dbuf.append(aalloc, ',');
+            const part = try std.fmt.allocPrint(aalloc, "{d}", .{dv});
+            defer aalloc.free(part);
+            try dbuf.appendSlice(aalloc, part);
+        }
+        try str_metas.append(aalloc, .{ .k = "zstt.durations", .v = try aalloc.dupe(u8, dbuf.items) });
+        try metas.append(aalloc, .{ .k = "zstt.attention_bias", .v = @intFromBool(cfg.parakeet.attention_bias) });
+        try metas.append(aalloc, .{ .k = "zstt.convolution_bias", .v = @intFromBool(cfg.parakeet.convolution_bias) });
+        try metas.append(aalloc, .{ .k = "zstt.scale_input", .v = @intFromBool(cfg.parakeet.scale_input) });
+    }
     if (cfg.family == .sensevoice) {
         try metas.append(aalloc, .{ .k = "zstt.input_size", .v = cfg.sensevoice.input_size });
         try metas.append(aalloc, .{ .k = "zstt.output_size", .v = cfg.sensevoice.output_size });
@@ -2647,6 +2795,8 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     }
     try metas.append(aalloc, .{ .k = "zstt.no_repeat_ngram", .v = cfg.no_repeat_ngram });
     try metas.append(aalloc, .{ .k = "zstt.max_new_tokens", .v = cfg.max_new_tokens });
+    try metas.append(aalloc, .{ .k = "zstt.max_new_tokens_explicit", .v = if (cfg.max_new_tokens_explicit) 1 else 0 });
+    try metas.append(aalloc, .{ .k = "zstt.max_length", .v = cfg.max_length });
     try appendIdListStr(aalloc, &str_metas, "zstt.eos_ids", cfg.eos_ids);
     try appendIdListStr(aalloc, &str_metas, "zstt.suppress_ids", cfg.suppress_ids);
     try appendIdListStr(aalloc, &str_metas, "zstt.begin_suppress_ids", cfg.begin_suppress_ids);
@@ -2663,6 +2813,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.tokenizer_byte_level", .v = if (tok.byte_level) 1 else 0 });
         try metas.append(aalloc, .{ .k = "zstt.tokenizer_sentencepiece", .v = if (tok.sentencepiece) 1 else 0 });
         try metas.append(aalloc, .{ .k = "zstt.tokenizer_byte_bpe", .v = if (tok.byte_bpe) 1 else 0 });
+        try metas.append(aalloc, .{ .k = "zstt.tokenizer_nfc", .v = if (tok.normalize_nfc) 1 else 0 });
         var tok_mut = tok;
         const tokens = try aalloc.alloc([]const u8, tok_mut.tokens_by_id.len);
         for (tok_mut.tokens_by_id, 0..) |t, idx| tokens[idx] = t orelse "";
@@ -2675,6 +2826,12 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
             const rendered = try std.fmt.allocPrint(aalloc, "{s} {s}", .{ key[0..sep], key[sep + 1 ..] });
             if (me.value_ptr.* < merges_list.len) merges_list[me.value_ptr.*] = rendered;
         }
+        var special_ids: std.ArrayList(u32) = .empty;
+        defer special_ids.deinit(aalloc);
+        for (tok_mut.tokens_by_id, 0..) |t, idx| {
+            if (t != null and tok_mut.isSpecial(@intCast(idx))) special_ids.append(aalloc, @intCast(idx)) catch return error.OutOfMemory;
+        }
+        try appendIdListStr(aalloc, &str_metas, "zstt.tokenizer_special_ids", special_ids.items);
         try str_arrays.append(aalloc, .{ .k = "tokenizer.ggml.tokens", .values = tokens });
         try str_arrays.append(aalloc, .{ .k = "tokenizer.ggml.merges", .values = merges_list });
     }
@@ -2883,6 +3040,24 @@ pub fn cCreateFromMemory(
     out_engine: *?*CEngine,
 ) i32 {
     return zstt_engine_create_from_memory(cfg_ptr, cfg_len, w_ptr, w_len, tok_ptr, tok_len, out_engine);
+}
+
+test "splitSegments avoids tiny equal-energy tails" {
+    const a = std.testing.allocator;
+    const sr: usize = 16000;
+    const max_len = 30 * sr;
+    const total = 31 * sr;
+    const samples = try a.alloc(f32, total);
+    defer a.free(samples);
+    @memset(samples, 0.25);
+    const ranges = try splitSegments(a, samples, 30 * sr);
+    defer a.free(ranges);
+    try std.testing.expectEqual(@as(usize, 2), ranges.len);
+    const first_len = ranges[0].end - ranges[0].start;
+    const tail_len = ranges[1].end - ranges[1].start;
+    try std.testing.expect(first_len <= max_len);
+    try std.testing.expect(first_len >= 25 * sr);
+    try std.testing.expect(tail_len >= 5 * sr);
 }
 
 test "splitSegments cuts long audio inside silence gaps" {

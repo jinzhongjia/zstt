@@ -15,6 +15,7 @@
 - **Cohere Transcribe 2.0** — validated with `cohere-transcribe-2.0-nano`.
 - **Qwen3-ASR** — validated with `Qwen3-ASR-0.6B`.
 - **Nemotron 3.5 ASR** — validated with `nemotron-3.5-asr-streaming-0.6b`; streaming FastConformer-RNNT architecture with language prompting.
+- **Parakeet TDT** — validated with `nvidia/parakeet-tdt-0.6b-v3` and `moondream/parakeet-ultra` (both CC-BY-4.0); non-streaming FastConformer encoder with full-context relative-position attention, LSTM prediction network, and token-and-duration transducer greedy decoding.
 - **SenseVoiceSmall** — SAN-M encoder + CTC; validated on English, Chinese, Japanese, Korean, and Cantonese.
 - **Fun-ASR-Nano-2512** — SenseVoice encoder/adaptor + Qwen3-0.6B decoder; hotwords can be used as prompt context.
 - **Moonshine** — validated with tiny and base checkpoints; raw-waveform convolutional frontend.

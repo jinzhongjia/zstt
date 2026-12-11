@@ -261,22 +261,7 @@ fn ffBlock(alloc: std.mem.Allocator, w1: dt.TensorView, b1: ?[]const f32, w2: dt
     return out;
 }
 
-fn relativePositions(alloc: std.mem.Allocator, tokens: usize, d: usize) LoadError![]const f32 {
-    const pe_len = 2 * tokens - 1;
-    const pe = try alloc.alloc(f32, pe_len * d);
-    const half = d / 2;
-    for (0..pe_len) |p| {
-        const pos_signed: i64 = @as(i64, @intCast(tokens - 1)) - @as(i64, @intCast(p));
-        const pos: f64 = @floatFromInt(pos_signed);
-        for (0..half) |i| {
-            const freq = std.math.pow(f64, 10000.0, -@as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(d)));
-            const ang = pos * freq;
-            pe[p * d + 2 * i] = @floatCast(@sin(ang));
-            pe[p * d + 2 * i + 1] = @floatCast(@cos(ang));
-        }
-    }
-    return pe;
-}
+const relativePositions = common.relativePositions;
 
 fn dumpStats(tag: []const u8, x: []const f32) void {
     if (x.len == 0) return;
