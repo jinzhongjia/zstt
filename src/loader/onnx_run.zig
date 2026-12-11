@@ -4,6 +4,7 @@
 const std = @import("std");
 pub const onnx = @import("onnx.zig");
 const dt = @import("dtype.zig");
+const st = @import("safetensors.zig");
 const dispatch = @import("../kernels/dispatch.zig");
 const pool = @import("../kernels/pool.zig");
 
@@ -165,6 +166,15 @@ const PackKeyCtx = struct {
     }
 };
 
+pub const ExternalInits = struct {
+    /// Value copy of the engine tensor table. TensorTable itself is a small
+    /// handle to the shared StringHashMap; copying it here avoids a
+    /// self-referential pointer into the movable Engine value.
+    table: st.TensorTable,
+    /// Namespace prefix such as "xasr/encoder/".
+    prefix: []const u8,
+};
+
 pub const Session = struct {
     alloc: std.mem.Allocator,
     /// Backs every tensor produced while executing nodes. Operator outputs
@@ -184,6 +194,7 @@ pub const Session = struct {
     initialized: bool = false,
     /// Requested worker count for tensor kernels; 0 uses the pool default.
     threads: usize = 0,
+    external_inits: ?ExternalInits = null,
 
     // Pre-bound graph: every tensor name (initializer, graph input/output,
     // node input/output) owns a stable slot index resolved once in start().
@@ -224,6 +235,17 @@ pub const Session = struct {
             .packed_map = std.HashMap(PackKey, PackedWeight, PackKeyCtx, 80).init(alloc),
             .slot_index = std.StringHashMap(usize).init(alloc),
         };
+    }
+
+    pub fn setExternalInits(self: *Session, table: st.TensorTable, prefix: []const u8) void {
+        self.external_inits = .{ .table = table, .prefix = prefix };
+    }
+
+    fn externalView(self: *Session, name: []const u8) LoadError!?dt.TensorView {
+        const ext = self.external_inits orelse return null;
+        const full = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ ext.prefix, name }) catch return error.OutOfMemory;
+        defer self.alloc.free(full);
+        return ext.table.get(full);
     }
 
     pub fn deinit(self: *Session) void {
@@ -339,7 +361,11 @@ pub const Session = struct {
     pub fn start(self: *Session) LoadError!void {
         if (self.initialized) return;
         for (self.graph.initializers) |tp| {
-            const t = try tensorFromProto(self.alloc, tp);
+            const external: ?dt.TensorView = if (protoHasData(tp)) null else try self.externalView(tp.name);
+            const t = if (external) |view|
+                try tensorFromExternal(self.alloc, tp, view)
+            else
+                try tensorFromProto(self.alloc, tp);
             const idx = try self.ensureSlot(tp.name);
             self.slots.items[idx].tensor = t;
             self.slots.items[idx].is_init = true;
@@ -555,6 +581,28 @@ pub const Session = struct {
         }
     }
 };
+fn protoHasData(tp: onnx.TensorProto) bool {
+    if (tp.raw != null) return true;
+    return switch (tp.dtype) {
+        1 => tp.floats != null,
+        7 => tp.int64s != null or tp.int32s != null,
+        9 => tp.int32s != null,
+        else => false,
+    };
+}
+
+fn tensorFromExternal(alloc: std.mem.Allocator, tp: onnx.TensorProto, view: dt.TensorView) LoadError!Tensor {
+    if (tp.dtype != 1) return error.UnsupportedDtype;
+    if (view.ndim != tp.dims.len) return error.DimensionMismatch;
+    for (tp.dims, 0..) |d, i| {
+        if (view.shape[i] != d) return error.DimensionMismatch;
+    }
+    const shape = alloc.dupe(usize, tp.dims) catch return error.OutOfMemory;
+    errdefer alloc.free(shape);
+    const data = try view.materializeF32(alloc);
+    return .{ .shape = shape, .kind = .{ .f32 = data }, .owned = true };
+}
+
 fn tensorFromProto(alloc: std.mem.Allocator, tp: onnx.TensorProto) LoadError!Tensor {
     const shape = alloc.dupe(usize, tp.dims) catch return error.OutOfMemory;
     errdefer alloc.free(shape);
@@ -3711,6 +3759,45 @@ test "onnx interpreter runs a small matmul graph" {
     try std.testing.expectEqual(@as(usize, 2), y.numel());
     try std.testing.expectApproxEqAbs(@as(f32, 23), y.kind.f32[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 34), y.kind.f32[1], 1e-6);
+}
+
+test "onnx interpreter resolves an external quantized initializer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const attrs = std.StringHashMap(onnx.Attr).init(a);
+    const nodes = [_]onnx.Node{
+        .{ .op = "MatMul", .name = "mm", .inputs = &.{ "x", "w" }, .outputs = &.{"y"}, .attrs = attrs },
+    };
+    // The slimmed ONNX initializer has shape/type metadata but no payload.
+    const inits = [_]onnx.TensorProto{
+        .{ .name = "w", .dims = &.{ 32, 32 }, .dtype = 1, .raw = null, .floats = null, .int64s = null, .int32s = null },
+    };
+    const outs = [_]onnx.ValueInfo{.{ .name = "y" }};
+    const graph = onnx.Graph{ .nodes = @constCast(&nodes), .initializers = @constCast(&inits), .inputs = &.{}, .outputs = @constCast(&outs), .metadata = &.{}, .arena = std.heap.ArenaAllocator.init(a) };
+
+    // q8_0 rows: 32 rows x one 34-byte block. scale=1/127 and q=127
+    // dequantizes to approximately 1.0 for every weight.
+    const qbytes = try a.alloc(u8, 32 * 34);
+    for (0..32) |row| {
+        const block = qbytes[row * 34 ..][0..34];
+        std.mem.writeInt(u16, block[0..2], dt.f32ToF16(1.0 / 127.0), .little);
+        @memset(block[2..], @bitCast(@as(i8, 127)));
+    }
+    var table = st.TensorTable.init(a);
+    const key = try a.dupe(u8, "xasr/encoder/w");
+    try table.put(key, .{ .bytes = qbytes, .dtype = .q8_0, .shape = .{ 32, 32, 0, 0 }, .ndim = 2 });
+
+    var sess = try Session.init(a, graph);
+    sess.setExternalInits(table, "xasr/encoder/");
+    var xdata: [32]f32 = @splat(0);
+    xdata[0] = 1;
+    xdata[1] = 2;
+    try sess.setInput("x", .{ .shape = try a.dupe(usize, &.{ 1, 32 }), .kind = .{ .f32 = xdata[0..] } });
+    try sess.run();
+    const y = sess.get("y").?;
+    try std.testing.expectEqual(@as(usize, 32), y.numel());
+    for (y.kind.f32) |v| try std.testing.expectApproxEqAbs(@as(f32, 3), v, 1e-3);
 }
 
 test "onnx interpreter If branch, identity and capture lifetime" {
