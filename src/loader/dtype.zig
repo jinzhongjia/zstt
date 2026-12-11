@@ -231,10 +231,20 @@ pub fn dequantQ4_0(block: []const u8, out: []f32) void {
         const byte = block[2 + i];
         const lo: i32 = @as(i32, byte & 0x0F);
         const hi: i32 = @as(i32, byte >> 4);
-        out[i * 2] = scale * @as(f32, @floatFromInt(lo - 8));
-        out[i * 2 + 1] = scale * @as(f32, @floatFromInt(hi - 8));
+        out[i] = scale * @as(f32, @floatFromInt(lo - 8));
+        out[i + 16] = scale * @as(f32, @floatFromInt(hi - 8));
     }
 }
+test "q4_0 uses canonical gguf nibble order" {
+    var block: [18]u8 = @splat(0);
+    std.mem.writeInt(u16, block[0..2], f32ToF16(1.0), .little);
+    block[2] = 0x1f;
+    var out: [32]f32 = @splat(0);
+    dequantQ4_0(block[0..], out[0..]);
+    try std.testing.expectEqual(@as(f32, 7.0), out[0]);
+    try std.testing.expectEqual(@as(f32, -7.0), out[16]);
+}
+
 pub fn dequantQ4K(block: []const u8, out: []f32) void {
     const d = f16ToF32(readU16(block[0..2]));
     const dmin = f16ToF32(readU16(block[2..4]));
