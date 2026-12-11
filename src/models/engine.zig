@@ -591,7 +591,9 @@ pub fn loadFromMemory(alloc: std.mem.Allocator, config_bytes: []const u8, weight
 
 fn ggufInt(parsed: *gguf.Parsed, k: []const u8) ?i64 {
     const v = parsed.getMeta(k) orelse return null;
-    return v.asInt();
+    const iv = v.asInt() orelse return null;
+    if (iv < 0 or iv > std.math.maxInt(u32)) return null;
+    return iv;
 }
 
 fn ggufFloat(parsed: *gguf.Parsed, k: []const u8) ?f64 {
