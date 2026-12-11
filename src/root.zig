@@ -7,6 +7,7 @@ pub const kernels = @import("kernels/kernels.zig");
 pub const dispatch = @import("kernels/dispatch.zig");
 
 pub const engine = @import("models/engine.zig");
+pub const moonshine_streaming = @import("models/moonshine_streaming.zig");
 pub const funasr_nano = @import("models/funasr_nano.zig");
 pub const safetensors = @import("loader/safetensors.zig");
 pub const torchzip = @import("loader/torchzip.zig");
@@ -55,6 +56,26 @@ export fn zstt_transcribe_pcm(
     out_text: *?[*:0]u8,
 ) i32 {
     return engine.cTranscribePcm(eng, samples, sample_count, sample_rate, out_text);
+}
+
+export fn zstt_stream_create(eng: ?*CEngine, out_stream: ?*?*engine.CStream) i32 {
+    return engine.cStreamCreate(eng, out_stream);
+}
+
+export fn zstt_stream_destroy(stream: ?*engine.CStream) void {
+    engine.cStreamDestroy(stream);
+}
+
+export fn zstt_stream_feed_pcm(stream: ?*engine.CStream, samples: ?[*]const f32, sample_count: usize, sample_rate: u32) i32 {
+    return engine.cStreamFeed(stream, samples, sample_count, sample_rate);
+}
+
+export fn zstt_stream_partial(stream: ?*engine.CStream, out_text: ?*?[*:0]u8) i32 {
+    return engine.cStreamPartial(stream, out_text);
+}
+
+export fn zstt_stream_finalize(stream: ?*engine.CStream, out_text: ?*?[*:0]u8) i32 {
+    return engine.cStreamFinalize(stream, out_text);
 }
 
 export fn zstt_free_text(text: ?[*:0]u8) void {
