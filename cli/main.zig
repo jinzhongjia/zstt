@@ -27,6 +27,10 @@ pub fn main(init: std.process.Init) !void {
         try cmdInspect(io, gpa, out, args[2..]);
     } else if (std.mem.eql(u8, cmd, "quantize")) {
         try cmdQuantize(io, gpa, out, args[2..]);
+    } else if (std.mem.eql(u8, cmd, "convert")) {
+        try cmdConvert(io, gpa, out, args[2..]);
+    } else if (std.mem.eql(u8, cmd, "verify")) {
+        try cmdVerify(io, gpa, out, args[2..]);
     } else if (std.mem.eql(u8, cmd, "mel-dump")) {
         try cmdMelDump(io, gpa, out, args[2..]);
     } else if (std.mem.eql(u8, cmd, "serve")) {
@@ -41,11 +45,13 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\zstt - pure-Zig offline speech-to-text (Whisper / Cohere Transcribe 2.0 / Qwen3-ASR / Nemotron 3.5 ASR / SenseVoice / Moonshine / Zipformer)
         \\
         \\Usage:
-        \\  zstt transcribe --model <HF-dir|.gguf|ONNX-dir> --audio <wav> [--lang auto|xx] [--threads N] [--max-tokens N]
+        \\  zstt transcribe --model <HF-dir|.gguf|.zpack|ONNX-dir> --audio <wav> [--lang auto|xx] [--threads N] [--max-tokens N]
         \\                     [--hotword <text>]... [--hotword-boost N]
         \\  zstt <wav> --model <dir>            same (subcommand optional)
-        \\  zstt inspect --model <HF-dir|.gguf>
+        \\  zstt inspect --model <HF-dir|.gguf|.zpack> [--verify]
         \\  zstt quantize --model <HF-dir> --out <out.gguf> [--f32]   Q8_0 unless --f32
+        \\  zstt convert --model <HF-dir> --out <out.zpack> [--quant q4|q8|f32|f16|bf16]
+        \\  zstt verify --model <out.zpack>          check structure and payload CRC32s
         \\  zstt mel-dump --audio <wav> [--n-mels 80|128] [--expect-frames 3000]
         \\  zstt serve --model <dir>            read wav paths from stdin, one per line
         \\  zstt version
@@ -63,6 +69,8 @@ const Opts = struct {
     n_mels: u32 = 80,
     expect_frames: u32 = 0,
     f32_only: bool = false,
+    quant_mode: []const u8 = "q4",
+    verify_checksums: bool = false,
     debug: bool = false,
     no_normalize: bool = false,
     cohere: bool = false,
@@ -106,6 +114,8 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         } else if (std.mem.eql(u8, a, "--expect-frames") and i + 1 < args.len) {
             i += 1;
             o.expect_frames = std.fmt.parseInt(u32, args[i], 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--verify")) {
+            o.verify_checksums = true;
         } else if (std.mem.eql(u8, a, "--no-gpu")) {
             o.no_gpu = true;
         } else if (std.mem.eql(u8, a, "--hotword") and i + 1 < args.len) {
@@ -130,6 +140,9 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
             o.no_normalize = true;
         } else if (std.mem.eql(u8, a, "--debug")) {
             o.debug = true;
+        } else if (std.mem.eql(u8, a, "--quant") and i + 1 < args.len) {
+            i += 1;
+            o.quant_mode = args[i];
         } else if (std.mem.eql(u8, a, "--f32")) {
             o.f32_only = true;
         } else if (std.mem.startsWith(u8, a, "--model=")) {
@@ -199,7 +212,7 @@ fn cmdInspect(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
     };
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    try zstt.engine.inspectPath(io, arena.allocator(), model_path, out);
+    try zstt.engine.inspectPath(io, arena.allocator(), model_path, out, opts.verify_checksums);
 }
 
 fn cmdQuantize(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
@@ -223,6 +236,60 @@ fn cmdQuantize(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []
         else => return e,
     };
     try out.print("quantized: {s}\n", .{out_path});
+}
+
+fn cmdConvert(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
+    const opts = try parseOpts(gpa, args);
+    const model_path = opts.model orelse (if (opts.positional.items.len > 0) opts.positional.items[0] else null) orelse {
+        try out.writeAll("error: missing --model <HF-dir>\n");
+        std.process.exit(2);
+    };
+    const out_path = opts.out_path orelse {
+        try out.writeAll("error: missing --out <out.zpack>\n");
+        std.process.exit(2);
+    };
+    const mode: zstt.zpack.QuantMode = if (std.mem.eql(u8, opts.quant_mode, "q4"))
+        .q4_0
+    else if (std.mem.eql(u8, opts.quant_mode, "q8"))
+        .q8_0
+    else if (std.mem.eql(u8, opts.quant_mode, "f32"))
+        .f32
+    else if (std.mem.eql(u8, opts.quant_mode, "f16"))
+        .f16
+    else if (std.mem.eql(u8, opts.quant_mode, "bf16"))
+        .bf16
+    else {
+        try out.writeAll("error: --quant must be q4, q8, f32, f16 or bf16\n");
+        std.process.exit(2);
+    };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    zstt.engine.packPath(io, arena.allocator(), model_path, out_path, mode) catch |e| switch (e) {
+        error.UnsupportedFormat => {
+            try out.writeAll("error: unsupported model family for zpack conversion\n");
+            try out.flush();
+            std.process.exit(1);
+        },
+        else => return e,
+    };
+    try out.print("converted: {s} ({s})\n", .{ out_path, opts.quant_mode });
+}
+
+fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
+    const opts = try parseOpts(gpa, args);
+    const model_path = opts.model orelse (if (opts.positional.items.len > 0) opts.positional.items[0] else null) orelse {
+        try out.writeAll("error: missing --model <out.zpack>\n");
+        std.process.exit(2);
+    };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ok = zstt.engine.verifyZpackPath(io, arena.allocator(), model_path) catch false;
+    if (!ok) {
+        try out.print("verify failed: {s}\n", .{model_path});
+        try out.flush();
+        std.process.exit(1);
+    }
+    try out.print("verify ok: {s}\n", .{model_path});
 }
 
 fn cmdMelDump(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
