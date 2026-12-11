@@ -245,28 +245,82 @@ test "q4_0 uses canonical gguf nibble order" {
     try std.testing.expectEqual(@as(f32, -7.0), out[16]);
 }
 
+fn scaleMinK4(j: usize, scales: []const u8) struct { scale: u8, min: u8 } {
+    if (j < 4) {
+        return .{ .scale = scales[j] & 63, .min = scales[j + 4] & 63 };
+    }
+    return .{
+        .scale = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4),
+        .min = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
+    };
+}
+
 pub fn dequantQ4K(block: []const u8, out: []f32) void {
     const d = f16ToF32(readU16(block[0..2]));
     const dmin = f16ToF32(readU16(block[2..4]));
     const scales_bytes = block[4..16];
     const qs = block[16..144];
-    var sc: [8]f32 = undefined;
-    var mn: [8]f32 = undefined;
-    var vals: [16]u6 = undefined;
-    const pk: u96 = @as(u96, @bitCast(@as([12]u8, scales_bytes.*)));
-    for (0..16) |i| {
-        vals[i] = @intCast((pk >> @intCast(i * 6)) & 63);
+    for (0..4) |chunk| {
+        const lo = scaleMinK4(chunk * 2, scales_bytes);
+        const hi = scaleMinK4(chunk * 2 + 1, scales_bytes);
+        const d1 = d * @as(f32, @floatFromInt(lo.scale));
+        const m1 = dmin * @as(f32, @floatFromInt(lo.min));
+        const d2 = d * @as(f32, @floatFromInt(hi.scale));
+        const m2 = dmin * @as(f32, @floatFromInt(hi.min));
+        const q = qs[chunk * 32 ..][0..32];
+        const dst = out[chunk * 64 ..][0..64];
+        for (0..32) |l| {
+            dst[l] = d1 * @as(f32, @floatFromInt(q[l] & 0x0F)) - m1;
+            dst[l + 32] = d2 * @as(f32, @floatFromInt(q[l] >> 4)) - m2;
+        }
     }
-    for (0..8) |g| {
-        sc[g] = @as(f32, @floatFromInt(vals[g])) * d;
-        mn[g] = @as(f32, @floatFromInt(vals[g + 8])) * dmin;
+}
+
+fn packQ4KTestScales(scales_in: [8]u8, mins_in: [8]u8) [12]u8 {
+    var out_packed: [12]u8 = @splat(0);
+    for (0..8) |j| {
+        const ls = scales_in[j];
+        const lm = mins_in[j];
+        if (j < 4) {
+            out_packed[j] = ls;
+            out_packed[j + 4] = lm;
+        } else {
+            out_packed[j + 4] = (ls & 0x0F) | ((lm & 0x0F) << 4);
+            out_packed[j - 4] |= (ls >> 4) << 6;
+            out_packed[j] |= (lm >> 4) << 6;
+        }
     }
-    for (0..256) |idx| {
-        const byte_idx = idx / 2;
-        const byte = qs[byte_idx];
-        const nib: u32 = if (idx % 2 == 0) byte & 0x0F else byte >> 4;
-        const grp = idx / 32;
-        out[idx] = mn[grp] + @as(f32, @floatFromInt(nib)) * sc[grp];
+    return out_packed;
+}
+
+test "q4_k uses canonical gguf scale packing and interleaving" {
+    const scales_in = [8]u8{ 1, 5, 17, 33, 2, 19, 36, 63 };
+    const mins_in = [8]u8{ 3, 7, 15, 31, 4, 20, 39, 62 };
+    var block: [144]u8 = @splat(0);
+    std.mem.writeInt(u16, block[0..2], f32ToF16(0.5), .little);
+    std.mem.writeInt(u16, block[2..4], f32ToF16(0.25), .little);
+    const test_packed = packQ4KTestScales(scales_in, mins_in);
+    @memcpy(block[4..16], test_packed[0..]);
+    for (0..4) |chunk| {
+        for (0..32) |l| {
+            const lo: u8 = @intCast((l + chunk) & 0x0F);
+            const hi: u8 = @intCast((l * 3 + 5 + chunk) & 0x0F);
+            block[16 + chunk * 32 + l] = lo | (hi << 4);
+        }
+    }
+    var out: [256]f32 = @splat(0);
+    dequantQ4K(block[0..], out[0..]);
+    for (0..4) |chunk| {
+        for (0..32) |l| {
+            const loq: f32 = @floatFromInt((l + chunk) & 0x0F);
+            const hiq: f32 = @floatFromInt((l * 3 + 5 + chunk) & 0x0F);
+            const g0 = chunk * 2;
+            const g1 = g0 + 1;
+            const e0 = 0.5 * @as(f32, @floatFromInt(scales_in[g0])) * loq - 0.25 * @as(f32, @floatFromInt(mins_in[g0]));
+            const e1 = 0.5 * @as(f32, @floatFromInt(scales_in[g1])) * hiq - 0.25 * @as(f32, @floatFromInt(mins_in[g1]));
+            try std.testing.expectEqual(e0, out[chunk * 64 + l]);
+            try std.testing.expectEqual(e1, out[chunk * 64 + l + 32]);
+        }
     }
 }
 
