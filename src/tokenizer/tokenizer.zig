@@ -2,6 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const json = @import("../loader/json.zig");
 const dt = @import("../loader/dtype.zig");
+const unicode_tables = @import("unicode_tables.zig");
+const unicode_nfc = @import("unicode_nfc.zig");
 
 pub const LoadError = dt.LoadError;
 
@@ -11,6 +13,8 @@ fn decStr(alloc: std.mem.Allocator, raw: []const u8) LoadError![]const u8 {
         error.OutOfMemory => return error.OutOfMemory,
     };
 }
+
+const SpecialMatch = struct { id: u32, len: usize };
 
 pub const Tokenizer = struct {
     alloc: std.mem.Allocator,
@@ -23,6 +27,7 @@ pub const Tokenizer = struct {
     byte_level: bool = false,
     sentencepiece: bool = false,
     byte_bpe: bool = false,
+    normalize_nfc: bool = false,
 
     pub fn deinit(self: *Tokenizer) void {
         self.vocab.deinit();
@@ -54,6 +59,52 @@ pub const Tokenizer = struct {
     }
 
     pub fn encode(self: *Tokenizer, text: []const u8) LoadError![]const u32 {
+        var input = text;
+        var normalized: ?[]u8 = null;
+        if (self.normalize_nfc) {
+            normalized = unicode_nfc.normalizeNfc(self.alloc, text) catch return error.OutOfMemory;
+            input = normalized.?;
+        }
+        defer if (normalized) |buf| self.alloc.free(buf);
+        var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(self.alloc);
+        var pos: usize = 0;
+        var plain_start: usize = 0;
+        while (pos < input.len) {
+            if (self.matchSpecialAt(input, pos)) |special| {
+                if (plain_start < pos) {
+                    const ids = try self.encodePlain(input[plain_start..pos]);
+                    defer self.alloc.free(ids);
+                    try out.appendSlice(self.alloc, ids);
+                }
+                out.append(self.alloc, special.id) catch return error.OutOfMemory;
+                pos += special.len;
+                plain_start = pos;
+            } else {
+                pos += @min(utf8Len(input[pos]), input.len - pos);
+            }
+        }
+        if (plain_start < input.len) {
+            const ids = try self.encodePlain(input[plain_start..]);
+            defer self.alloc.free(ids);
+            try out.appendSlice(self.alloc, ids);
+        }
+        return out.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+    }
+
+    fn matchSpecialAt(self: *Tokenizer, text: []const u8, pos: usize) ?SpecialMatch {
+        var best: ?SpecialMatch = null;
+        var it = self.specials.iterator();
+        while (it.next()) |entry| {
+            const token = entry.key_ptr.*;
+            if (token.len == 0 or pos + token.len > text.len) continue;
+            if (!std.mem.eql(u8, text[pos..][0..token.len], token)) continue;
+            if (best == null or token.len > best.?.len) best = .{ .id = entry.value_ptr.*, .len = token.len };
+        }
+        return best;
+    }
+
+    fn encodePlain(self: *Tokenizer, text: []const u8) LoadError![]const u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(self.alloc);
         const chunks = try pretokenize(self.alloc, text);
@@ -396,19 +447,53 @@ fn buildByteEncoder(alloc: std.mem.Allocator) LoadError![256][]const u8 {
     return encoder;
 }
 
-const CharKind = enum { letter, digit, space, other };
-
-fn classify(cp: u21) CharKind {
-    if (cp == ' ' or cp == '\t' or cp == '\n' or cp == '\r' or cp == 0x0B or cp == 0x0C) return .space;
-    if (cp >= '0' and cp <= '9') return .digit;
-    if ((cp >= 'A' and cp <= 'Z') or (cp >= 'a' and cp <= 'z')) return .letter;
-    if (cp >= 0x80) {
-        if (cp >= 0xFF10 and cp <= 0xFF19) return .digit;
-        if ((cp >= 0x3000 and cp <= 0x30FF) or (cp >= 0x4E00 and cp <= 0x9FFF) or (cp >= 0xAC00 and cp <= 0xD7AF)) return .letter;
-        if (cp >= 0x00C0 and cp <= 0x024F) return .letter;
-        return .other;
+fn inUnicodeRanges(cp: u21, ranges: anytype) bool {
+    var lo: usize = 0;
+    var hi: usize = ranges.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const r = ranges[mid];
+        if (cp < r.lo) {
+            hi = mid;
+        } else if (cp > r.hi) {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
     }
-    return .other;
+    return false;
+}
+
+fn isUnicodeLetter(cp: u21) bool {
+    return inUnicodeRanges(cp, &unicode_tables.letter_ranges);
+}
+
+fn isUnicodeNumber(cp: u21) bool {
+    return inUnicodeRanges(cp, &unicode_tables.number_ranges);
+}
+
+/// Unicode whitespace as matched by the regex `\s` class in HF's
+/// tokenizers library (White_Space property).
+fn isUnicodeWhitespace(cp: u21) bool {
+    return switch (cp) {
+        0x0009...0x000d,
+        0x0020,
+        0x0085,
+        0x00a0,
+        0x1680,
+        0x2000...0x200a,
+        0x2028,
+        0x2029,
+        0x202f,
+        0x205f,
+        0x3000,
+        => true,
+        else => false,
+    };
+}
+
+fn isRegexOther(cp: u21) bool {
+    return !isUnicodeWhitespace(cp) and !isUnicodeLetter(cp) and !isUnicodeNumber(cp);
 }
 
 fn nextCp(text: []const u8, pos: usize) struct { cp: u21, len: usize } {
@@ -417,63 +502,115 @@ fn nextCp(text: []const u8, pos: usize) struct { cp: u21, len: usize } {
     return .{ .cp = cp, .len = l };
 }
 
+fn contractionLen(text: []const u8, pos: usize) usize {
+    if (text[pos] != '\'' or pos + 1 >= text.len) return 0;
+    const tails = [_][]const u8{ "re", "ve", "ll", "s", "t", "m", "d" };
+    for (tails) |tail| {
+        if (text.len - pos - 1 >= tail.len and std.ascii.eqlIgnoreCase(text[pos + 1 ..][0..tail.len], tail)) {
+            return 1 + tail.len;
+        }
+    }
+    return 0;
+}
+
+/// Match `[^\r\n\p{L}\p{N}]?\p{L}+` at byte offset `start`.
+fn letterSequenceEnd(text: []const u8, start: usize) ?usize {
+    const first = nextCp(text, start);
+    var cursor = start;
+    if (!isUnicodeLetter(first.cp)) {
+        // The optional leading character may be punctuation, a symbol, or
+        // whitespace other than CR/LF, but not a letter or number.
+        if (first.cp == '\r' or first.cp == '\n' or isUnicodeNumber(first.cp)) return null;
+        cursor = start + first.len;
+        if (cursor >= text.len) return null;
+        if (!isUnicodeLetter(nextCp(text, cursor).cp)) return null;
+    }
+    var end = cursor;
+    while (end < text.len) {
+        const c = nextCp(text, end);
+        if (!isUnicodeLetter(c.cp)) break;
+        end += c.len;
+    }
+    return if (end > start) end else null;
+}
+
+/// Match ` ?[^\s\p{L}\p{N}]+[\r\n]*` at byte offset `start`.
+fn otherSequenceEnd(text: []const u8, start: usize) ?usize {
+    var cursor = start;
+    if (text[start] == ' ' and start + 1 < text.len and isRegexOther(nextCp(text, start + 1).cp)) {
+        cursor = start + 1;
+    }
+    if (!isRegexOther(nextCp(text, cursor).cp)) return null;
+    var end = cursor;
+    while (end < text.len) {
+        const c = nextCp(text, end);
+        if (!isRegexOther(c.cp)) break;
+        end += c.len;
+    }
+    while (end < text.len and (text[end] == '\r' or text[end] == '\n')) end += 1;
+    return end;
+}
+
+/// Match the three whitespace alternatives `\s*[\r\n]+`, `\s+(?!\S)`,
+/// `\s+` at byte offset `start`. The middle alternative is greedy but
+/// backtracks: before non-whitespace it consumes all but the final
+/// whitespace character, leaving that character available as the optional
+/// prefix of a following word/punctuation token.
+fn whitespaceSequenceEnd(text: []const u8, start: usize) ?usize {
+    if (!isUnicodeWhitespace(nextCp(text, start).cp)) return null;
+    var end = start;
+    var last_start = start;
+    var after_last_newline: ?usize = null;
+    while (end < text.len) {
+        const c = nextCp(text, end);
+        if (!isUnicodeWhitespace(c.cp)) break;
+        last_start = end;
+        end += c.len;
+        if (c.cp == '\r' or c.cp == '\n') after_last_newline = end;
+    }
+    if (after_last_newline) |nl_end| return nl_end;
+    if (end == text.len) return end;
+    if (last_start > start) return last_start;
+    return end;
+}
+
+/// Pre-tokenize with the Qwen2/Qwen3 byte-level BPE regex:
+///
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|`
+/// ` ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+///
+/// This is intentionally a direct implementation rather than a regex
+/// dependency. Unicode letters/numbers use the general-category tables in
+/// `unicode_tables.zig`; combining marks are therefore *not* letters (this
+/// matters for scripts such as Devanagari and matches the upstream regex).
 pub fn pretokenize(alloc: std.mem.Allocator, text: []const u8) LoadError![][]u8 {
     var chunks: std.ArrayList([]u8) = .empty;
     errdefer {
         for (chunks.items) |c| alloc.free(c);
         chunks.deinit(alloc);
     }
-    var i: usize = 0;
-    while (i < text.len) {
-        const start = i;
-        if (text[i] == '\'' and i + 1 < text.len) {
-            const rest_len = text.len - (i + 1);
-            const tails = [_][]const u8{ "re", "ve", "ll", "s", "t", "m", "d" };
-            var matched: usize = 0;
-            for (tails) |t| {
-                if (rest_len >= t.len and std.ascii.eqlIgnoreCase(text[i + 1 ..][0..t.len], t)) {
-                    matched = t.len;
-                    break;
-                }
-            }
-            if (matched > 0) {
-                try chunks.append(alloc, try alloc.dupe(u8, text[start .. i + 1 + matched]));
-                i = i + 1 + matched;
-                continue;
-            }
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const start = pos;
+        var end: usize = 0;
+        const contraction_len = contractionLen(text, start);
+        if (contraction_len != 0) {
+            end = start + contraction_len;
+        } else if (letterSequenceEnd(text, start)) |e| {
+            end = e;
+        } else if (isUnicodeNumber(nextCp(text, start).cp)) {
+            end = start + nextCp(text, start).len;
+        } else if (otherSequenceEnd(text, start)) |e| {
+            end = e;
+        } else if (whitespaceSequenceEnd(text, start)) |e| {
+            end = e;
+        } else {
+            // Every Unicode scalar value is covered by one of the classes
+            // above. This is only a malformed-UTF-8/fallback path.
+            end = start + nextCp(text, start).len;
         }
-        var j = i;
-        if (text[j] == ' ' and j + 1 < text.len) {
-            const nx = nextCp(text, j + 1);
-            if (nx.cp != ' ' and nx.cp != '\t' and nx.cp != '\n' and nx.cp != '\r') {
-                j += 1;
-            }
-        }
-        const first = nextCp(text, j);
-        if (first.cp == ' ' or first.cp == '\t' or first.cp == '\n' or first.cp == '\r' or first.cp == 0x0B or first.cp == 0x0C) {
-            var k = j;
-            while (k < text.len) {
-                const c = nextCp(text, k);
-                if (classify(c.cp) != .space) break;
-                k += c.len;
-            }
-            const has_next_word = k < text.len;
-            const end = if (has_next_word and k > j + 1) k - 1 else k;
-            try chunks.append(alloc, try alloc.dupe(u8, text[start..end]));
-            i = end;
-            continue;
-        }
-        const kind = classify(first.cp);
-        var k = j;
-        while (k < text.len) {
-            const c = nextCp(text, k);
-            var ck = classify(c.cp);
-            if (ck == .other and c.cp > 0x7F) ck = .other;
-            if (ck != kind) break;
-            k += c.len;
-        }
-        try chunks.append(alloc, try alloc.dupe(u8, text[start..k]));
-        i = k;
+        try chunks.append(alloc, try alloc.dupe(u8, text[start..end]));
+        pos = end;
     }
     return chunks.toOwnedSlice(alloc) catch return error.OutOfMemory;
 }
@@ -546,6 +683,13 @@ pub fn fromTokenList(alloc: std.mem.Allocator, tokens: []const []const u8, merge
     return tok;
 }
 
+fn isNfcNormalizer(v: json.Value) bool {
+    if (v.get("type")) |t| {
+        if (t.asString()) |s| if (std.mem.eql(u8, s, "NFC")) return true;
+    }
+    return false;
+}
+
 fn isByteLevelPreTokenizer(v: json.Value) bool {
     if (v.get("type")) |t| {
         if (t.asString()) |s| if (std.mem.eql(u8, s, "ByteLevel")) return true;
@@ -570,6 +714,7 @@ pub fn loadTokenizerJson(alloc: std.mem.Allocator, src: []const u8) LoadError!To
     if (root != .object) return error.InvalidHeader;
     var tok = try emptyTokenizer(alloc);
     errdefer tok.deinit();
+    if (root.get("normalizer")) |norm| tok.normalize_nfc = isNfcNormalizer(norm.*);
     if (root.get("pre_tokenizer")) |pre| tok.byte_level = isByteLevelPreTokenizer(pre.*);
 
     const model = root.get("model") orelse return error.InvalidHeader;
@@ -587,12 +732,13 @@ pub fn loadTokenizerJson(alloc: std.mem.Allocator, src: []const u8) LoadError!To
                 var a_str: []const u8 = "";
                 var b_str: []const u8 = "";
                 if (m.asString()) |s| {
-                    const sp = std.mem.indexOfScalar(u8, s, ' ') orelse return error.InvalidHeader;
-                    a_str = s[0..sp];
-                    b_str = s[sp + 1 ..];
+                    const decoded = try decStr(alloc, s);
+                    const sp = std.mem.indexOfScalar(u8, decoded, ' ') orelse return error.InvalidHeader;
+                    a_str = decoded[0..sp];
+                    b_str = decoded[sp + 1 ..];
                 } else if (m == .array and m.array.len == 2) {
-                    a_str = m.array[0].asString() orelse return error.InvalidHeader;
-                    b_str = m.array[1].asString() orelse return error.InvalidHeader;
+                    a_str = try decStr(alloc, m.array[0].asString() orelse return error.InvalidHeader);
+                    b_str = try decStr(alloc, m.array[1].asString() orelse return error.InvalidHeader);
                 } else return error.InvalidHeader;
                 const key = try tok.pairKey(a_str, b_str);
                 tok.merges.put(key, @intCast(idx)) catch return error.OutOfMemory;
@@ -613,7 +759,7 @@ pub fn loadTokenizerJson(alloc: std.mem.Allocator, src: []const u8) LoadError!To
         if (at.* == .array) {
             for (at.array) |e| {
                 if (e.get("content")) |c| {
-                    const name = c.asString() orelse continue;
+                    const name = try decStr(alloc, c.asString() orelse continue);
                     const idv = e.get("id");
                     if (idv != null and idv.?.asInt() != null and idv.?.asInt().? >= 0) {
                         const ncopy = try alloc.dupe(u8, name);
@@ -866,6 +1012,75 @@ test "tokenizer.json Sequence ByteLevel pretokenizer sets byte_level" {
     var tok3 = try loadTokenizerJson(alloc, spaced);
     defer tok3.deinit();
     try std.testing.expect(!tok3.byte_level);
+}
+
+test "tokenizer.json decodes escaped merges and extracts added tokens" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const src =
+        \\{"normalizer":{"type":"NFC"},"pre_tokenizer":{"type":"ByteLevel"},
+        \\ "model":{"type":"BPE","vocab":{"\"":1,"\"\"":2,"x":3,"y":4,"<|im_start|>":5,"Ã":6,"©":7},"merges":["\" \""]},
+        \\ "added_tokens":[{"content":"<|im_start|>","id":5,"special":true}]}
+    ;
+    var tok = try loadTokenizerJson(alloc, src);
+    defer tok.deinit();
+    try std.testing.expect(tok.normalize_nfc);
+    const quoted = try tok.encode("\"\"");
+    try std.testing.expectEqualSlices(u32, &.{2}, quoted);
+    const embedded = try tok.encode("x<|im_start|>y");
+    try std.testing.expectEqualSlices(u32, &.{ 3, 5, 4 }, embedded);
+    const nfd = try tok.encode("e\u{301}");
+    const nfc = try tok.encode("é");
+    try std.testing.expectEqualSlices(u32, nfc, nfd);
+}
+
+test "qwen regex uses Unicode 16 categories" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const unicode16_letter = try pretokenize(alloc, "x\u{10570}y");
+    try std.testing.expectEqual(@as(usize, 1), unicode16_letter.len);
+    const unicode17_only = try pretokenize(alloc, "x\u{1CC00}y");
+    try std.testing.expectEqual(@as(usize, 2), unicode17_only.len);
+    const unicode16_number = try pretokenize(alloc, "x\u{116D0}y");
+    try std.testing.expectEqual(@as(usize, 3), unicode16_number.len);
+}
+
+test "qwen regex pretokenizer segmentation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const Case = struct { input: []const u8, want: []const []const u8 };
+    const cases = [_]Case{
+        .{ .input = "  hello", .want = &.{ " ", " hello" } },
+        .{ .input = "hello  world", .want = &.{ "hello", " ", " world" } },
+        .{ .input = "\n\n\n**", .want = &.{ "\n\n\n", "**" } },
+        .{ .input = "abc\n\n  x", .want = &.{ "abc", "\n\n", " ", " x" } },
+        .{ .input = "[天气, tribal chieftain]\n语音", .want = &.{ "[天气", ",", " tribal", " chieftain", "]\n", "语音" } },
+        .{ .input = "hello\nworld", .want = &.{ "hello", "\n", "world" } },
+        .{ .input = " \nhello", .want = &.{ " \n", "hello" } },
+        .{ .input = "  \n\nhello", .want = &.{ "  \n\n", "hello" } },
+        .{ .input = "a1b23", .want = &.{ "a", "1", "b", "2", "3" } },
+        .{ .input = "１２3", .want = &.{ "１", "２", "3" } },
+        .{ .input = "中文abc", .want = &.{"中文abc"} },
+        .{ .input = "¿Cómo", .want = &.{"¿Cómo"} },
+        // Combining vowel signs are category M, not L, so the upstream
+        // regex splits Devanagari in this non-intuitive but exact way.
+        .{ .input = "हिन्दी", .want = &.{ "ह", "िन", "्द", "ी" } },
+        .{ .input = "ภาษาไทย", .want = &.{"ภาษาไทย"} },
+        .{ .input = "العربية", .want = &.{"العربية"} },
+        .{ .input = "Ελληνικά", .want = &.{"Ελληνικά"} },
+        .{ .input = "  123", .want = &.{ " ", " ", "1", "2", "3" } },
+        .{ .input = "  !", .want = &.{ " ", " !" } },
+        .{ .input = "hello   ", .want = &.{ "hello", "   " } },
+        .{ .input = "it's YOU'RE", .want = &.{ "it", "'s", " YOU", "'RE" } },
+    };
+    for (cases) |c| {
+        const chunks = try pretokenize(alloc, c.input);
+        try std.testing.expectEqual(c.want.len, chunks.len);
+        for (c.want, chunks) |want, got| try std.testing.expectEqualStrings(want, got);
+    }
 }
 
 test "bpe byte roundtrip" {
