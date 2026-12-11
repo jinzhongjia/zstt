@@ -198,6 +198,8 @@ pub const ModelConfig = struct {
     suppress_ids: []const u32 = &.{},
     begin_suppress_ids: []const u32 = &.{},
     max_new_tokens: u32 = 224,
+    max_length: u32 = 0,
+    max_new_tokens_explicit: bool = false,
     no_repeat_ngram: u32 = 0,
     num_beams_note: u32 = 1,
 };
@@ -372,6 +374,17 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
                 cfg.no_repeat_ngram = @intCast(v);
             };
             cfg.qwen.chunk_frames = try uintAny(ac, &.{"n_window"}, 50) * 2;
+            // Encoder window attention spans n_window_infer raw frames,
+            // i.e. (post-CNN length of one full chunk) x (n_window_infer /
+            // chunk_frames) audio tokens: 13 x (800 / 100) = 104 for both
+            // Qwen3-ASR checkpoints. Deriving it keeps models with other
+            // window configurations correct.
+            const n_window_infer = try uintAny(ac, &.{"n_window_infer"}, 800);
+            if (cfg.qwen.chunk_frames == 0 or n_window_infer == 0) return error.InvalidConfig;
+            var full: u32 = cfg.qwen.chunk_frames;
+            for (0..3) |_| full = (full - 1) / 2 + 1;
+            cfg.qwen.window_tokens = full * @max(1, n_window_infer / cfg.qwen.chunk_frames);
+            if (cfg.qwen.window_tokens == 0) return error.InvalidConfig;
             cfg.frontend.n_mels = try uintAny(ac, &.{"num_mel_bins"}, 128);
         },
         .nemotron_asr => {
@@ -553,6 +566,8 @@ pub const GenerationLists = struct {
     suppress: []const u32 = &.{},
     begin_suppress: []const u32 = &.{},
     max_new_tokens: u32 = 0,
+    max_length: u32 = 0,
+    max_new_tokens_explicit: bool = false,
     no_repeat_ngram: ?u32 = null,
 };
 
@@ -586,6 +601,10 @@ pub fn parseGenerationLists(alloc: std.mem.Allocator, src: []const u8) LoadError
     out.begin_suppress = try intListField(alloc, root, "begin_suppress_tokens");
     if (root.get("max_new_tokens")) |v| if (v.asInt()) |x| if (x > 0) {
         out.max_new_tokens = @intCast(x);
+        out.max_new_tokens_explicit = true;
+    };
+    if (root.get("max_length")) |v| if (v.asInt()) |x| if (x > 0) {
+        out.max_length = @intCast(x);
     };
     if (root.get("no_repeat_ngram_size")) |v| if (v.asInt()) |x| if (x >= 0) {
         out.no_repeat_ngram = @intCast(x);
@@ -757,6 +776,19 @@ test "detect families" {
     try std.testing.expectEqual(Family.qwen3_asr, q.family);
     try std.testing.expectEqual(@as(u32, 896), q.qwen.audio_d_model);
     try std.testing.expectEqual(@as(u32, 151936), q.qwen.vocab_size);
+    const q17 = try parseConfig(a,
+        \\{"model_type":"qwen3_asr","thinker_config":{"audio_config":{"d_model":1024,"encoder_layers":24,"num_hidden_layers":24,"encoder_attention_heads":16,"num_attention_heads":16,"downsample_hidden_size":480,"n_window":50,"num_mel_bins":128},"text_config":{"hidden_size":2048,"num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"vocab_size":151936,"rope_theta":1000000,"rms_norm_eps":0.000001}}}
+    );
+    try std.testing.expectEqual(Family.qwen3_asr, q17.family);
+    try std.testing.expectEqual(@as(u32, 1024), q17.qwen.audio_d_model);
+    try std.testing.expectEqual(@as(u32, 24), q17.qwen.audio_layers);
+    try std.testing.expectEqual(@as(u32, 16), q17.qwen.audio_heads);
+    try std.testing.expectEqual(@as(u32, 2048), q17.qwen.hidden_size);
+    try std.testing.expectEqual(@as(u32, 28), q17.qwen.text_layers);
+    try std.testing.expectEqual(@as(u32, 16), q17.qwen.text_heads);
+    try std.testing.expectEqual(@as(u32, 8), q17.qwen.text_kv_heads);
+    try std.testing.expectEqual(@as(u32, 128), q17.qwen.head_dim);
+    try std.testing.expectEqual(@as(u32, 151936), q17.qwen.vocab_size);
     try std.testing.expectError(error.InvalidConfig, parseConfig(a, "{\"model_type\":\"whisper\",\"d_model\":100,\"encoder_attention_heads\":3,\"decoder_attention_heads\":3,\"vocab_size\":100}"));
 }
 

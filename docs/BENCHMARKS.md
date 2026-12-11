@@ -61,6 +61,23 @@ so thresholds keep them on CPU except lm_head-class sizes. An FP16 GEMM
 variant was measured and rejected: 171 vs 238 GFLOPS (fp32) at
 1500x384x384 on this GPU, with max abs error 0.46 vs fp32 reference.
 
+## Qwen3-ASR-1.7B validation (Apple M5 Pro, 8 threads, ReleaseFast)
+
+English audio: 10.02 s clip (`en_us-1671__row_000110`), CLI end-to-end
+including model load. RSS includes mapped weight pages; peak anonymous
+memory is the lower `peak memory footprint` value.
+
+| Format | Artifact | Wall | RTF | Max RSS | Peak anonymous memory | Transcript |
+|---|---:|---:|---:|---:|---:|---|
+| Native BF16 safetensors | 4.4 GiB | 10.66 s | 1.06 | 4.30 GB | 269 MB | correct English transcript (`ten` for reference numeral `10`) |
+| zstt Q8_0 GGUF | 2.0 GiB | 7.05 s | 0.70 | 2.40 GB | 216 MB | exact expected English transcript |
+
+The Q8 artifact also produced the same Chinese transcript for automatic
+and forced Chinese language modes on the published Fun-ASR zh example:
+`開放時間：早上九點至下午五點。` Q8 reduces memory and file size
+substantially; the speed win is smaller because autoregressive decode is
+still compute-bound.
+
 ## Linux local measurements (Intel Core Ultra 7 255H, Mesa Vulkan iGPU)
 
 Whisper-tiny, 10.02 s English clip, median of 3 runs, `ReleaseFast`.
@@ -124,6 +141,7 @@ tokenizer load measured at ~18 ms (not a bottleneck).
 - whisper-tiny: English transcript exact (auto and `--lang en`); encoder/decoder match independent NumPy references layer by layer. Frontend matches torchaudio slaney at 2.4e-05 max.
 - cohere-transcribe-2.0-nano: English and Chinese transcripts exact; generated ids match transformers reference.
 - Qwen3-ASR-0.6B: English and Chinese transcripts exact (auto and forced language).
+- Qwen3-ASR-1.7B: native BF16 produces the correct English transcript (with `ten` rather than reference numeral `10` in the measured run); exported Q8 GGUF produces the exact expected English transcript and the exact same Chinese transcript in auto and forced language modes. English CPU measurements are in the dedicated table above.
 
 ## Model matrix: Moonshine / Zipformer / X-ASR (Apple M5 Pro, macOS, 4 threads)
 

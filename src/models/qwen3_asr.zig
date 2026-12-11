@@ -319,13 +319,25 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
     var chunk_start: usize = 0;
     while (chunk_start < mel.frames) {
         const chunk_len = @min(chunk, mel.frames - chunk_start);
-        var cur = try alloc.alloc(f32, n_mels * chunk_len);
+        // Upstream zero-pads every chunk to the longest chunk in the batch
+        // before the conv stack (nn.utils.rnn.pad_sequence) and keeps only
+        // the valid post-CNN positions of a tail chunk. Because the conv
+        // biases and GELU turn zero input into nonzero activations,
+        // convolving a tail at its exact length instead produces different
+        // values at the boundary positions (verified numerically against
+        // the reference implementation). When at least one full chunk
+        // exists the tail is therefore convolved at the full chunk width
+        // here; a lone short chunk (audio shorter than chunk_frames) is
+        // the longest in its batch and stays unpadded.
+        const conv_width = if (mel.frames > chunk) chunk else chunk_len;
+        var cur = try alloc.alloc(f32, n_mels * conv_width);
+        @memset(cur, 0);
         for (0..chunk_len) |t| {
-            for (0..n_mels) |m| cur[m * chunk_len + t] = mel.data[(chunk_start + t) * n_mels + m];
+            for (0..n_mels) |m| cur[m * conv_width + t] = mel.data[(chunk_start + t) * n_mels + m];
         }
         var cur_cin: usize = 1;
         var cur_h: usize = n_mels;
-        var cur_w: usize = chunk_len;
+        var cur_w: usize = conv_width;
         for (0..3) |stage| {
             const cout = self.conv_out_channels[stage];
             const h_out = (cur_h + 2 - 3) / 2 + 1;
@@ -339,7 +351,10 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
             cur_w = w_out;
         }
         const flat_dim = cur_cin * cur_h;
-        const ntok = cur_w;
+        // Valid post-CNN token count for this chunk's true length; for a
+        // zero-padded tail this is smaller than the conv output width.
+        var ntok: usize = chunk_len;
+        for (0..3) |_| ntok = (ntok - 1) / 2 + 1;
         for (0..ntok) |t| {
             const flat = try alloc.alloc(f32, flat_dim);
             for (0..cur_cin) |c| {
@@ -900,4 +915,97 @@ test "matVecBatchCpu matches scalar GEMV reference" {
     }, 4);
     for (exp1, out1) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-4);
     for (exp2, out2) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-4);
+}
+
+test "encodeAudio convolves tail chunks at full batch chunk width" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const chunk_frames: usize = 16;
+    const tail_frames: usize = 3;
+    const n_mels: usize = 16;
+    const d_audio: usize = 2;
+
+    var cw1: [9]f32 = undefined;
+    var cw2: [9]f32 = undefined;
+    var cw3: [9]f32 = undefined;
+    for (&cw1, 0..) |*v, i| v.* = 0.01 * (@as(f32, @floatFromInt(i)) - 4.0);
+    for (&cw2, 0..) |*v, i| v.* = 0.02 * (@as(f32, @floatFromInt(8 - i)) - 4.0);
+    for (&cw3, 0..) |*v, i| v.* = 0.015 * (@as(f32, @floatFromInt(i % 5)) - 2.0);
+    const cb1 = [_]f32{0.17};
+    const cb2 = [_]f32{-0.11};
+    const cb3 = [_]f32{0.23};
+
+    var identity = [_]f32{ 1, 0, 0, 1 };
+    const matrix2 = dt.TensorView{
+        .bytes = std.mem.sliceAsBytes(identity[0..]),
+        .dtype = .f32,
+        .shape = .{ 2, 2, 0, 0 },
+        .ndim = 2,
+    };
+    const ln_w = [_]f32{ 1, 1 };
+    const ln_b = [_]f32{ 0, 0 };
+    const empty_layers = [_]AutLayer{};
+    const empty_llm_layers = [_]LlmLayer{};
+    const cfg = cfgmod.QwenCfg{
+        .audio_d_model = d_audio,
+        .audio_layers = 0,
+        .audio_heads = 1,
+        .conv_channels = 1,
+        .chunk_frames = chunk_frames,
+        .window_tokens = 2,
+        .hidden_size = 2,
+    };
+    const model = QwenModel{
+        .cfg = cfg,
+        .conv_w = .{ cw1[0..], cw2[0..], cw3[0..] },
+        .conv_b = .{ cb1[0..], cb2[0..], cb3[0..] },
+        .conv_in_channels = .{ 1, 1, 1 },
+        .conv_out_channels = .{ 1, 1, 1 },
+        .conv_out_w = matrix2,
+        .enc_layers = empty_layers[0..],
+        .ln_post_w = ln_w[0..],
+        .ln_post_b = ln_b[0..],
+        .proj1_w = matrix2,
+        .proj1_b = null,
+        .proj2_w = matrix2,
+        .proj2_b = null,
+        .llm_layers = empty_llm_layers[0..],
+        .llm_final_w = ln_w[0..],
+        .embed = matrix2,
+        .lm_head = null,
+    };
+
+    const total_frames = chunk_frames + tail_frames;
+    const multi_data = try alloc.alloc(f32, total_frames * n_mels);
+    defer alloc.free(multi_data);
+    for (multi_data, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.173) * 0.8 + 0.05 * @as(f32, @floatFromInt(i % 7));
+
+    const ref_data = try alloc.alloc(f32, chunk_frames * n_mels);
+    defer alloc.free(ref_data);
+    @memset(ref_data, 0);
+    // The reference chunk is the tail audio explicitly zero-padded to the
+    // full chunk width, which is what upstream's pad_sequence produces when
+    // a full chunk exists in the same batch.
+    for (0..tail_frames) |t| {
+        for (0..n_mels) |m| {
+            ref_data[t * n_mels + m] = multi_data[(chunk_frames + t) * n_mels + m];
+        }
+    }
+
+    const multi = try encodeAudio(&model, alloc, .{ .data = multi_data, .frames = total_frames, .n_mels = n_mels }, 1);
+    defer alloc.free(multi.data);
+    const reference = try encodeAudio(&model, alloc, .{ .data = ref_data, .frames = chunk_frames, .n_mels = n_mels }, 1);
+    defer alloc.free(reference.data);
+
+    // A 16-frame chunk becomes two post-CNN tokens; a three-frame tail
+    // becomes one. The tail row in the multi-chunk input must match the
+    // first row of the explicitly padded reference chunk.
+    try std.testing.expectEqual(@as(usize, 3), multi.len);
+    try std.testing.expectEqual(@as(usize, 2), reference.len);
+    const tail_row = multi.data[2 * d_audio ..][0..d_audio];
+    const ref_row = reference.data[0..d_audio];
+    for (tail_row, ref_row) |got, want| {
+        try std.testing.expectApproxEqAbs(want, got, 2e-5);
+    }
 }

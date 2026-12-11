@@ -622,7 +622,11 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
             cfg.eos_ids = gl.eos;
             cfg.suppress_ids = gl.suppress;
             cfg.begin_suppress_ids = gl.begin_suppress;
-            if (gl.max_new_tokens > 0) cfg.max_new_tokens = gl.max_new_tokens;
+            if (gl.max_new_tokens > 0) {
+                cfg.max_new_tokens = gl.max_new_tokens;
+                cfg.max_new_tokens_explicit = true;
+            }
+            if (gl.max_length > 0) cfg.max_length = gl.max_length;
             if (gl.no_repeat_ngram) |n| cfg.no_repeat_ngram = n;
         } else |_| {}
     }
@@ -710,7 +714,9 @@ pub fn loadFromMemory(alloc: std.mem.Allocator, config_bytes: []const u8, weight
 
 fn ggufInt(parsed: *gguf.Parsed, k: []const u8) ?i64 {
     const v = parsed.getMeta(k) orelse return null;
-    return v.asInt();
+    const iv = v.asInt() orelse return null;
+    if (iv < 0 or iv > std.math.maxInt(u32)) return null;
+    return iv;
 }
 
 fn ggufFloat(parsed: *gguf.Parsed, k: []const u8) ?f64 {
@@ -744,6 +750,10 @@ fn applyGgufGenMetas(alloc: std.mem.Allocator, parsed: *gguf.Parsed, cfg: *cfgmo
     };
     if (ggufInt(parsed, "zstt.max_new_tokens")) |v| if (v > 0) {
         cfg.max_new_tokens = @intCast(v);
+        cfg.max_new_tokens_explicit = (ggufInt(parsed, "zstt.max_new_tokens_explicit") orelse 1) != 0;
+    };
+    if (ggufInt(parsed, "zstt.max_length")) |v| if (v > 0) {
+        cfg.max_length = @intCast(v);
     };
 }
 
@@ -839,7 +849,7 @@ fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed:
             .rope_theta = ggufFloat(parsed, "zstt.rope_theta") orelse 1000000,
             .rms_eps = ggufFloat(parsed, "zstt.rms_eps") orelse 1e-6,
         };
-        if (cfg.qwen.audio_d_model == 0 or cfg.qwen.hidden_size == 0) return error.UnsupportedFormat;
+        if (cfg.qwen.audio_d_model == 0 or cfg.qwen.hidden_size == 0 or cfg.qwen.chunk_frames == 0 or cfg.qwen.window_tokens == 0) return error.UnsupportedFormat;
         cfg.frontend.n_mels = 128;
         applyGgufGenMetas(alloc, parsed, &cfg);
         return cfg;
@@ -1155,6 +1165,14 @@ fn tokenizerFromGguf(alloc: std.mem.Allocator, parsed: *gguf.Parsed) LoadError!t
         if (mm == .array and mm.array.elem_type == 8) merges_strs = mm.array.strings;
     }
     var tok = try tokenizer_mod.fromTokenList(alloc, arr.strings, merges_strs);
+    if (ggufIdList(alloc, parsed, "zstt.tokenizer_special_ids")) |special_ids| {
+        tok.specials.clearRetainingCapacity();
+        for (special_ids) |id| {
+            if (id < tok.tokens_by_id.len) {
+                if (tok.tokens_by_id[id]) |text| tok.specials.put(text, id) catch return error.OutOfMemory;
+            }
+        }
+    }
     if (parsed.getMeta("zstt.tokenizer_byte_level")) |v| {
         if (v.asInt()) |x| tok.byte_level = x != 0;
     }
@@ -1163,6 +1181,9 @@ fn tokenizerFromGguf(alloc: std.mem.Allocator, parsed: *gguf.Parsed) LoadError!t
     }
     if (parsed.getMeta("zstt.tokenizer_byte_bpe")) |v| {
         if (v.asInt()) |x| tok.byte_bpe = x != 0;
+    }
+    if (parsed.getMeta("zstt.tokenizer_nfc")) |v| {
+        if (v.asInt()) |x| tok.normalize_nfc = x != 0;
     }
     return tok;
 }
@@ -1177,6 +1198,11 @@ fn melParamsFor(self: *Engine) melmod.Params {
         .whisper => {
             p.n_mels = self.config.whisper.n_mels;
             p.target_frames = if (self.options.trim_padding) 0 else 3000;
+            // Whisper's feature extractor counts hop-aligned input frames rather
+            // than the final center-padded STFT frame. Without this, exact 30 s
+            // input in trim mode produces 1501 encoder positions for a 1500-row
+            // positional table.
+            p.drop_last_frame = true;
             p.pad_mode = .reflect_start;
         },
         .cohere_asr_v2 => {
@@ -1187,6 +1213,7 @@ fn melParamsFor(self: *Engine) melmod.Params {
             p.win_length = 400;
             p.window_periodic = false;
             p.preemphasis = 0.97;
+            p.dither = 0.00001;
             p.log_kind = .ln;
             p.normalize = false;
             p.per_bin_normalize = true;
@@ -1252,9 +1279,15 @@ fn melParamsFor(self: *Engine) melmod.Params {
 
 fn decodeParamsFor(self: *Engine, alloc: std.mem.Allocator, tok: *tokenizer_mod.Tokenizer) common.DecodeParams {
     var max_new: u32 = self.config.max_new_tokens;
-    if (self.options.max_new_tokens > 0) max_new = @intCast(self.options.max_new_tokens);
+    var max_new_explicit = self.config.max_new_tokens_explicit;
+    if (self.options.max_new_tokens > 0) {
+        max_new = @intCast(self.options.max_new_tokens);
+        max_new_explicit = true;
+    }
     var params = common.DecodeParams{
         .max_new_tokens = max_new,
+        .max_length = self.config.max_length,
+        .max_new_tokens_explicit = max_new_explicit,
         .eos_ids = self.config.eos_ids,
         .suppress_ids = self.config.suppress_ids,
         .begin_suppress_ids = self.config.begin_suppress_ids,
@@ -1339,10 +1372,19 @@ const Range = struct { start: usize, end: usize };
 fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize) ![]Range {
     var ranges: std.ArrayList(Range) = .empty;
     defer ranges.deinit(alloc);
+    const min_tail = @max(@as(usize, 1600), max_len / 6);
     var start: usize = 0;
     while (start < samples.len) {
         var end = @min(start + max_len, samples.len);
         if (end < samples.len) {
+            // Do not leave a tiny final decoder input after this cut. Move the
+            // search endpoint early enough that the remainder can stand on its
+            // own; otherwise equal-energy audio degenerates into max_len plus
+            // a very short trailing chunk.
+            if (samples.len - end < min_tail and samples.len > min_tail) {
+                const latest_allowed = samples.len - min_tail;
+                if (latest_allowed > start) end = @min(end, latest_allowed);
+            }
             const search_start = @max(start + 1, end -| max_len / 3);
             var best = end;
             var best_rms: f32 = std.math.inf(f32);
@@ -1351,7 +1393,10 @@ fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize)
                 var ss: f32 = 0;
                 for (samples[pos .. pos + 1600]) |v| ss += v * v;
                 const rms = @sqrt(ss / 1600.0);
-                if (rms < best_rms) {
+                // Equal-energy candidates should prefer the latest permissible
+                // cut. Otherwise uniform audio is split at the beginning of
+                // the search window rather than near the architecture limit.
+                if (rms <= best_rms) {
                     best_rms = rms;
                     best = pos;
                 }
@@ -1621,6 +1666,9 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
     try history.appendSlice(alloc, seq.items);
     var out_ids: std.ArrayList(u32) = .empty;
     errdefer out_ids.deinit(alloc);
+    // Sized by the model's hidden dim (1024 for Qwen3-ASR-0.6B, 2048 for
+    // the 1.7B): one reused embedding row per decode step.
+    const xbuf = try alloc.alloc(f32, hidden);
     var step: u32 = 0;
     while (step < params.max_new_tokens) : (step += 1) {
         common.applySuppress(logits, params, step == 0);
@@ -1630,10 +1678,8 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
         try out_ids.append(alloc, next);
         try history.append(alloc, next);
         if (common.isDegenerateLoop(history.items)) break;
-        var xbuf: [2048]f32 = undefined;
-        if (hidden > xbuf.len) return error.DimensionMismatch;
-        dispatch.copyRow(xbuf[0..hidden], m.embed, next);
-        try qwen.llmStep(m, alloc, &stt, xbuf[0..hidden], logits, params.threads);
+        dispatch.copyRow(xbuf, m.embed, next);
+        try qwen.llmStep(m, alloc, &stt, xbuf, logits, params.threads);
     }
     const full = try tok.decode(out_ids.items);
     if (std.mem.indexOf(u8, full, "<asr_text>")) |idx| {
@@ -2128,7 +2174,11 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
             if (gl.eos.len > 0) cfg.eos_ids = gl.eos;
             if (gl.suppress.len > 0) cfg.suppress_ids = gl.suppress;
             if (gl.begin_suppress.len > 0) cfg.begin_suppress_ids = gl.begin_suppress;
-            if (gl.max_new_tokens > 0) cfg.max_new_tokens = gl.max_new_tokens;
+            if (gl.max_new_tokens > 0) {
+                cfg.max_new_tokens = gl.max_new_tokens;
+                cfg.max_new_tokens_explicit = true;
+            }
+            if (gl.max_length > 0) cfg.max_length = gl.max_length;
             if (gl.no_repeat_ngram) |n| cfg.no_repeat_ngram = n;
         } else |_| {}
     }
@@ -2402,14 +2452,15 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     // (bf16/f16 chunks are 128KiB, blocked chunks smaller).
     const raw = try std.heap.page_allocator.alloc(u8, 262144);
     defer std.heap.page_allocator.free(raw);
-    if (cfg.family == .fun_asr_nano) {
-        // `lm_head.weight` is tied to `embed_tokens.weight` in this
-        // checkpoint. Skip exporting it only when the materialized f32
-        // data is bit-identical (same shape, same bytes); the loader
-        // then falls back to embed_tokens for the logits projection
-        // (`lm_head orelse embed` in the LLM paths). An untied
-        // checkpoint keeps its distinct lm_head entry. The comparison
-        // streams both views through chunk scratch instead of
+    if (cfg.family == .fun_asr_nano or cfg.family == .qwen3_asr) {
+        // `lm_head.weight` is tied to `embed_tokens.weight` in these
+        // checkpoints (verified byte-identical in both Qwen3-ASR
+        // safetensors exports). Skip exporting it only when the
+        // materialized f32 data is bit-identical (same shape, same
+        // bytes); the loader then falls back to embed_tokens for the
+        // logits projection (`lm_head orelse embed` in the LLM paths).
+        // An untied checkpoint keeps its distinct lm_head entry. The
+        // comparison streams both views through chunk scratch instead of
         // materializing either tensor.
         var lm_idx: ?usize = null;
         var emb_idx: ?usize = null;
@@ -2647,6 +2698,8 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
     }
     try metas.append(aalloc, .{ .k = "zstt.no_repeat_ngram", .v = cfg.no_repeat_ngram });
     try metas.append(aalloc, .{ .k = "zstt.max_new_tokens", .v = cfg.max_new_tokens });
+    try metas.append(aalloc, .{ .k = "zstt.max_new_tokens_explicit", .v = if (cfg.max_new_tokens_explicit) 1 else 0 });
+    try metas.append(aalloc, .{ .k = "zstt.max_length", .v = cfg.max_length });
     try appendIdListStr(aalloc, &str_metas, "zstt.eos_ids", cfg.eos_ids);
     try appendIdListStr(aalloc, &str_metas, "zstt.suppress_ids", cfg.suppress_ids);
     try appendIdListStr(aalloc, &str_metas, "zstt.begin_suppress_ids", cfg.begin_suppress_ids);
@@ -2663,6 +2716,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.tokenizer_byte_level", .v = if (tok.byte_level) 1 else 0 });
         try metas.append(aalloc, .{ .k = "zstt.tokenizer_sentencepiece", .v = if (tok.sentencepiece) 1 else 0 });
         try metas.append(aalloc, .{ .k = "zstt.tokenizer_byte_bpe", .v = if (tok.byte_bpe) 1 else 0 });
+        try metas.append(aalloc, .{ .k = "zstt.tokenizer_nfc", .v = if (tok.normalize_nfc) 1 else 0 });
         var tok_mut = tok;
         const tokens = try aalloc.alloc([]const u8, tok_mut.tokens_by_id.len);
         for (tok_mut.tokens_by_id, 0..) |t, idx| tokens[idx] = t orelse "";
@@ -2675,6 +2729,12 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
             const rendered = try std.fmt.allocPrint(aalloc, "{s} {s}", .{ key[0..sep], key[sep + 1 ..] });
             if (me.value_ptr.* < merges_list.len) merges_list[me.value_ptr.*] = rendered;
         }
+        var special_ids: std.ArrayList(u32) = .empty;
+        defer special_ids.deinit(aalloc);
+        for (tok_mut.tokens_by_id, 0..) |t, idx| {
+            if (t != null and tok_mut.isSpecial(@intCast(idx))) special_ids.append(aalloc, @intCast(idx)) catch return error.OutOfMemory;
+        }
+        try appendIdListStr(aalloc, &str_metas, "zstt.tokenizer_special_ids", special_ids.items);
         try str_arrays.append(aalloc, .{ .k = "tokenizer.ggml.tokens", .values = tokens });
         try str_arrays.append(aalloc, .{ .k = "tokenizer.ggml.merges", .values = merges_list });
     }
@@ -2883,6 +2943,24 @@ pub fn cCreateFromMemory(
     out_engine: *?*CEngine,
 ) i32 {
     return zstt_engine_create_from_memory(cfg_ptr, cfg_len, w_ptr, w_len, tok_ptr, tok_len, out_engine);
+}
+
+test "splitSegments avoids tiny equal-energy tails" {
+    const a = std.testing.allocator;
+    const sr: usize = 16000;
+    const max_len = 30 * sr;
+    const total = 31 * sr;
+    const samples = try a.alloc(f32, total);
+    defer a.free(samples);
+    @memset(samples, 0.25);
+    const ranges = try splitSegments(a, samples, 30 * sr);
+    defer a.free(ranges);
+    try std.testing.expectEqual(@as(usize, 2), ranges.len);
+    const first_len = ranges[0].end - ranges[0].start;
+    const tail_len = ranges[1].end - ranges[1].start;
+    try std.testing.expect(first_len <= max_len);
+    try std.testing.expect(first_len >= 25 * sr);
+    try std.testing.expect(tail_len >= 5 * sr);
 }
 
 test "splitSegments cuts long audio inside silence gaps" {
