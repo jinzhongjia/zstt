@@ -378,11 +378,11 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             // Qwen3-ASR checkpoints. Deriving it keeps models with other
             // window configurations correct.
             const n_window_infer = try uintAny(ac, &.{"n_window_infer"}, 800);
-            if (cfg.qwen.chunk_frames > 0) {
-                var full: u32 = cfg.qwen.chunk_frames;
-                for (0..3) |_| full = (full - 1) / 2 + 1;
-                cfg.qwen.window_tokens = full * @max(1, n_window_infer / cfg.qwen.chunk_frames);
-            }
+            if (cfg.qwen.chunk_frames == 0 or n_window_infer == 0) return error.InvalidConfig;
+            var full: u32 = cfg.qwen.chunk_frames;
+            for (0..3) |_| full = (full - 1) / 2 + 1;
+            cfg.qwen.window_tokens = full * @max(1, n_window_infer / cfg.qwen.chunk_frames);
+            if (cfg.qwen.window_tokens == 0) return error.InvalidConfig;
             cfg.frontend.n_mels = try uintAny(ac, &.{"num_mel_bins"}, 128);
         },
         .nemotron_asr => {

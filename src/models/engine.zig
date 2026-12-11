@@ -719,7 +719,7 @@ fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed:
             .rope_theta = ggufFloat(parsed, "zstt.rope_theta") orelse 1000000,
             .rms_eps = ggufFloat(parsed, "zstt.rms_eps") orelse 1e-6,
         };
-        if (cfg.qwen.audio_d_model == 0 or cfg.qwen.hidden_size == 0) return error.UnsupportedFormat;
+        if (cfg.qwen.audio_d_model == 0 or cfg.qwen.hidden_size == 0 or cfg.qwen.chunk_frames == 0 or cfg.qwen.window_tokens == 0) return error.UnsupportedFormat;
         cfg.frontend.n_mels = 128;
         applyGgufGenMetas(alloc, parsed, &cfg);
         return cfg;
