@@ -661,7 +661,11 @@ test "zpack toy model conversion, strict parse and transcription" {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/model.safetensors", .data = toy.weights });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/tokenizer.json", .data = toy.tokenizer });
 
-    try zstt.engine.packPath(io, alloc, dir, out_path, .q4_0);
+    try zstt.engine.packPathWithOptions(io, alloc, dir, out_path, .{
+        .mode = .q4_0,
+        .keep_q8 = &.{"*.fc2.weight"},
+        .keep_f32 = &.{"model.encoder.layers.*.fc2.weight"},
+    });
     var eng = try zstt.engine.loadFromPath(io, alloc, out_path, .{ .threads = 1, .max_new_tokens = 8 });
     const samples = try sineSamples(alloc);
     _ = try zstt.engine.transcribe(&eng, samples, 16000, "auto");
@@ -673,6 +677,10 @@ test "zpack toy model conversion, strict parse and transcription" {
     try std.testing.expect(zstt.zpack.verifyPayloads(&parsed));
     try std.testing.expect(parsed.blob("config.json") != null);
     try std.testing.expect(parsed.blob("tokenizer.json") != null);
+    const enc_fc2 = table.get("model.encoder.layers.0.fc2.weight") orelse return error.MissingTensor;
+    const dec_fc2 = table.get("model.decoder.layers.0.fc2.weight") orelse return error.MissingTensor;
+    try std.testing.expectEqual(zstt.dtype.DType.f32, enc_fc2.dtype);
+    try std.testing.expectEqual(zstt.dtype.DType.q8_0, dec_fc2.dtype);
 
     const bad_magic = try alloc.dupe(u8, packed_bytes);
     bad_magic[0] ^= 1;
