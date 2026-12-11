@@ -22,9 +22,66 @@ fn f32First(table: st.TensorTable, alloc: std.mem.Allocator, a: []const u8, b: [
     return v.materializeF32(alloc);
 }
 
+fn optF32First(table: st.TensorTable, alloc: std.mem.Allocator, a: []const u8, b: []const u8) LoadError!?[]const f32 {
+    const v = table.get(a) orelse table.get(b) orelse return null;
+    return try v.materializeF32(alloc);
+}
+
+fn expectMat(v: dt.TensorView, rows: usize, cols: usize) LoadError!void {
+    if (v.ndim != 2 or v.dim(0) != rows or v.dim(1) != cols) return error.DimensionMismatch;
+}
+
+fn expectLen(x: []const f32, n: usize) LoadError!void {
+    if (x.len != n) return error.DimensionMismatch;
+}
+
+fn validateModelShapes(m: *const OmniAsrCtcModel) LoadError!void {
+    const cfg = m.cfg;
+    const d: usize = cfg.hidden_size;
+    const ff: usize = cfg.intermediate;
+    const vocab: usize = cfg.vocab_size;
+    if (d == 0 or ff == 0 or vocab == 0 or cfg.conv_layers == 0) return error.InvalidConfig;
+    const feat_dim: usize = cfg.conv_dim[cfg.conv_layers - 1];
+    for (m.convs) |layer| {
+        if (layer.w.len != layer.cout * layer.kernel * layer.cin) return error.DimensionMismatch;
+        if (layer.bias) |bias| try expectLen(bias, layer.cout);
+        try expectLen(layer.ln_w, layer.cout);
+        try expectLen(layer.ln_b, layer.cout);
+    }
+    try expectLen(m.sub_ln_w, feat_dim);
+    try expectLen(m.sub_ln_b, feat_dim);
+    try expectMat(m.proj_w, d, feat_dim);
+    try expectLen(m.proj_b, d);
+    const pos_in = d / cfg.pos_groups;
+    try expectLen(m.pos_w, d * pos_in * cfg.pos_kernel);
+    if (m.pos_b) |pos_b| try expectLen(pos_b, d);
+    for (m.layers) |layer| {
+        try expectLen(layer.ln1_w, d);
+        try expectLen(layer.ln1_b, d);
+        try expectMat(layer.q_w, d, d);
+        try expectMat(layer.k_w, d, d);
+        try expectMat(layer.v_w, d, d);
+        try expectMat(layer.out_w, d, d);
+        try expectLen(layer.q_b, d);
+        try expectLen(layer.k_b, d);
+        try expectLen(layer.v_b, d);
+        try expectLen(layer.out_b, d);
+        try expectLen(layer.ln2_w, d);
+        try expectLen(layer.ln2_b, d);
+        try expectMat(layer.fc1_w, ff, d);
+        try expectMat(layer.fc2_w, d, ff);
+        try expectLen(layer.fc1_b, ff);
+        try expectLen(layer.fc2_b, d);
+    }
+    try expectLen(m.final_ln_w, d);
+    try expectLen(m.final_ln_b, d);
+    try expectMat(m.ctc_w, vocab, d);
+    try expectLen(m.ctc_b, vocab);
+}
+
 const ConvLayer = struct {
     w: []const f32, // repacked to [cout][kernel * cin]
-    bias: []const f32,
+    bias: ?[]const f32,
     ln_w: []const f32,
     ln_b: []const f32,
     cin: usize,
@@ -60,7 +117,7 @@ pub const OmniAsrCtcModel = struct {
     proj_w: dt.TensorView,
     proj_b: []const f32,
     pos_w: []const f32,
-    pos_b: []const f32,
+    pos_b: ?[]const f32,
     layers: []const EncLayer,
     final_ln_w: []const f32,
     final_ln_b: []const f32,
@@ -136,7 +193,7 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         const cw = try viewFirst(table, cw_name_a, cw_name_b);
         convs[i] = .{
             .w = try packConvWeight(alloc, cw, cin, cout, kernel),
-            .bias = try f32First(table, alloc, try name(alloc, "{s}conv.bias", .{hfp}), try name(alloc, "{s}conv.bias", .{fsp})),
+            .bias = if (cfg.conv_bias) try f32First(table, alloc, try name(alloc, "{s}conv.bias", .{hfp}), try name(alloc, "{s}conv.bias", .{fsp})) else try optF32First(table, alloc, try name(alloc, "{s}conv.bias", .{hfp}), try name(alloc, "{s}conv.bias", .{fsp})),
             .ln_w = try f32First(table, alloc, try name(alloc, "{s}layer_norm.weight", .{hfp}), try name(alloc, "{s}layer_norm.weight", .{fsp})),
             .ln_b = try f32First(table, alloc, try name(alloc, "{s}layer_norm.bias", .{hfp}), try name(alloc, "{s}layer_norm.bias", .{fsp})),
             .cin = cin,
@@ -189,7 +246,7 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
     if (d % groups != 0) return error.InvalidConfig;
     const pos_in = d / groups;
 
-    return .{
+    const model = OmniAsrCtcModel{
         .cfg = cfg,
         .convs = convs,
         .sub_ln_w = try f32First(table, alloc, "model.audio_tower.subsampling.layer_norm.weight", try name(alloc, "{s}encoder_frontend.post_extract_layer_norm.weight", .{fair_prefix})),
@@ -197,13 +254,15 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         .proj_w = try viewFirst(table, "model.audio_tower.subsampling.projection.weight", try name(alloc, "{s}encoder_frontend.model_dim_proj.weight", .{fair_prefix})),
         .proj_b = try f32First(table, alloc, "model.audio_tower.subsampling.projection.bias", try name(alloc, "{s}encoder_frontend.model_dim_proj.bias", .{fair_prefix})),
         .pos_w = try foldPositionalWeight(alloc, pos_direct, pos_g, pos_v, d, pos_in, pos_kernel),
-        .pos_b = try f32First(table, alloc, "model.audio_tower.encode_positions.conv.bias", try name(alloc, "{s}encoder_frontend.pos_encoder.conv.bias", .{fair_prefix})),
+        .pos_b = if (cfg.conv_bias) try f32First(table, alloc, "model.audio_tower.encode_positions.conv.bias", try name(alloc, "{s}encoder_frontend.pos_encoder.conv.bias", .{fair_prefix})) else try optF32First(table, alloc, "model.audio_tower.encode_positions.conv.bias", try name(alloc, "{s}encoder_frontend.pos_encoder.conv.bias", .{fair_prefix})),
         .layers = layers,
         .final_ln_w = try f32First(table, alloc, "model.audio_tower.layer_norm.weight", try name(alloc, "{s}encoder.layer_norm.weight", .{fair_prefix})),
         .final_ln_b = try f32First(table, alloc, "model.audio_tower.layer_norm.bias", try name(alloc, "{s}encoder.layer_norm.bias", .{fair_prefix})),
         .ctc_w = try viewFirst(table, "ctc_head.weight", try name(alloc, "{s}final_proj.weight", .{fair_prefix})),
         .ctc_b = try f32First(table, alloc, "ctc_head.bias", try name(alloc, "{s}final_proj.bias", .{fair_prefix})),
     };
+    try validateModelShapes(&model);
+    return model;
 }
 
 pub fn outputFrames(n_samples: usize, cfg: Cfg) usize {
@@ -359,7 +418,8 @@ fn positionalConv(self: *const OmniAsrCtcModel, alloc: std.mem.Allocator, x: []f
             const wrow = g * width;
             const wslice = self.pos_w[wrow * kk .. (wrow + width) * kk];
             const wv = dt.TensorView{ .bytes = std.mem.sliceAsBytes(wslice), .dtype = .f32, .shape = .{ width, kk, 0, 0 }, .ndim = 2 };
-            dispatch.matMulPar(col[0 .. rows * kk], kk, width, wv, self.pos_b[wrow .. wrow + width], yblock[0 .. rows * width], threads);
+            const pos_bias: ?[]const f32 = if (self.pos_b) |pb| pb[wrow .. wrow + width] else null;
+            dispatch.matMulPar(col[0 .. rows * kk], kk, width, wv, pos_bias, yblock[0 .. rows * width], threads);
             for (0..rows) |r| {
                 @memcpy(pos_out[(t0 + r) * d + g * width ..][0..width], yblock[r * width ..][0..width]);
             }
