@@ -491,6 +491,26 @@ test "toy moonshine streaming batch equals chunked stream" {
     try std.testing.expectEqualStrings(batch_text, std.mem.span(out.?));
 }
 
+test "toy moonshine streaming decode does not grow session memory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyMoonshineStreaming(alloc);
+    const samples = try sineSamples(alloc);
+    var eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1, .max_new_tokens = 16 });
+    const model = &(eng.moonshine_streaming_model orelse return error.UnsupportedFormat);
+    const sess = try zstt.moonshine_streaming.streamCreate(model, alloc, 16, 1);
+    try zstt.moonshine_streaming.streamFeed(sess, samples);
+    try zstt.moonshine_streaming.streamFinalizeEncoder(sess);
+    try std.testing.expect(sess.memory_len > 0);
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    sess.alloc = failing.allocator();
+    var ids: [16]u32 = undefined;
+    _ = try zstt.moonshine_streaming.streamDecode(sess, &ids, .{ .max_new_tokens = 16 });
+    _ = try zstt.moonshine_streaming.streamDecode(sess, &ids, .{ .max_new_tokens = 16 });
+}
+
 test "toy moonshine end-to-end + determinism" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

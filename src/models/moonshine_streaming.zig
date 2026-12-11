@@ -799,6 +799,7 @@ pub const StreamSession = struct {
     dec_self_v: []f32,
     dec_pos: usize = 0,
     dws: DecWs,
+    logits: []f32,
     max_decode_pos: usize,
 };
 
@@ -855,6 +856,7 @@ pub fn streamCreate(self: *const MoonshineStreamingModel, alloc: std.mem.Allocat
             .fbuf = alloc.alloc(f32, 2 * @as(usize, cfg.dec_intermediate)) catch return error.OutOfMemory,
             .scores = alloc.alloc(f32, @max(max_decode_pos, @as(usize, 4096))) catch return error.OutOfMemory,
         },
+        .logits = alloc.alloc(f32, cfg.vocab_size) catch return error.OutOfMemory,
         .max_decode_pos = max_decode_pos,
     };
     @memset(sess.conv1_ring, 0);
@@ -1066,7 +1068,7 @@ pub fn streamDecode(sess: *StreamSession, out_ids: []u32, params: common.DecodeP
     if (sess.memory_len == 0) return 0;
     sess.dec_pos = 0;
     const cfg = sess.model.cfg;
-    const logits = sess.alloc.alloc(f32, cfg.vocab_size) catch return error.OutOfMemory;
+    const logits = sess.logits;
     var produced: usize = 0;
     var next: u32 = cfg.bos_id;
     const limit = @min(out_ids.len, sess.max_decode_pos - 1);
