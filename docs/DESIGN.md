@@ -131,8 +131,11 @@ fused projections, RoPE/GQA attention, cross-attention, SwiGLU, residuals and
 logits. Nemotron's streaming FastConformer encoder has a graph path (f32 or
 BF16 weights) covering the SwiGLU FFN blocks, chunk-masked relative-position
 attention with learned bias_u/bias_v, the GLU convolution module and final
-norm; its RNNT joint decoder and language prompting remain host-side. Zipformer
-still uses operation-level GPU offload plus CPU kernels. This is graph-level transformer offload rather than a
+norm; its RNNT prediction/joint step also runs as Metal graphs (prompt
+assembly stays host-side). Zipformer's encoder stacks each run as a Metal
+graph (relative-position attention weights, nonlinear + self attentions,
+fused causal/chunkwise conv modules); subsampling, downsampling and output
+assembly stay host-side. This is graph-level transformer offload rather than a
 literal single command buffer for the entire model: mel extraction, token
 control/sampling, prompt/embedding assembly and some convolution input/output
 copies remain host-side. The CPU implementation remains the fallback for
@@ -186,6 +189,15 @@ builds are CPU-only, since Zig's built-in ELF loader cannot resolve
   LayerNorms, per-layer sliding-window encoder attention without RoPE, and
   a learned encoder pos_emb added before cross-attention; its decoder
   (partial RoPE, gated MLP) matches the layout above.
+- **Parakeet-TDT**: NeMo FastConformer encoder (dw-striding subsampling,
+  full relative-position attention, BatchNorm folded into the depthwise conv
+  weights at load) reused through the Nemotron encoder graph with the conv
+  LayerNorm skipped, plus TDT duration decoding over the RNNT LSTM/joint
+  graphs. **OmniASR-CTC**: wav2vec2-style strided conv frontend with
+  per-stage LayerNorm+GELU, grouped positional conv embedding, 24 pre-norm
+  transformer layers (Metal graph, query-block tiled attention) and greedy
+  CTC decoding; its tokenizer is Unigram (array vocabularies in
+  `tokenizer.json` are supported by the loader).
 - **Zipformer (icefall/k2)**: 80-dim Kaldi fbank (Povey window, per-frame DC
   removal + preemphasis, snip-edges=false with edge-repeating reflection) →
   Conv2dSubsampling (SwooshR, ConvNeXt with a streaming left pad, BiasNorm) →
