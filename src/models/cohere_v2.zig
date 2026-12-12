@@ -348,23 +348,23 @@ fn swigluFFNBatch(
 }
 
 fn tryMetalCohereEncode(self: *const CohereModel, alloc: std.mem.Allocator, x: []const f32, tokens: usize, out: []f32) bool {
-    if (!metal.supported or self.enc_layers.len == 0 or tokens == 0 or tokens > 4096) return false;
+    if (!metal.supported or self.enc_layers.len == 0 or tokens == 0 or tokens > 4096) { metal.logFallback("cohere.encoder", "unsupported-or-tokens"); return false; }
     const cfg = self.cfg;
     const d: usize = cfg.d_model;
     const heads: usize = cfg.encoder_heads;
-    if (d == 0 or heads == 0 or d % heads != 0) return false;
+    if (d == 0 or heads == 0 or d % heads != 0) { metal.logFallback("cohere.encoder", "shape"); return false; }
     const dh: usize = if (cfg.enc_head_dim != 0) cfg.enc_head_dim else d / heads;
-    if (dh == 0 or dh % 2 != 0 or heads * dh != d) return false;
+    if (dh == 0 or dh % 2 != 0 or heads * dh != d) { metal.logFallback("cohere.encoder", "head-dim"); return false; }
     const ff = self.enc_layers[0].ff1_gate_w.dim(0);
-    if (ff == 0 or self.enc_final_w.len != d) return false;
+    if (ff == 0 or self.enc_final_w.len != d) { metal.logFallback("cohere.encoder", "final-norm"); return false; }
     const glayers = alloc.alloc(metal.CohereEncoderGraphLayer, self.enc_layers.len) catch return false;
     for (self.enc_layers, 0..) |*layer, i| {
         if (layer.ff1_gate_w.dim(0) != ff or layer.ff2_gate_w.dim(0) != ff) return false;
-        if (!validBf16Weight(layer.ff1_gate_w, ff, d) or !validBf16Weight(layer.ff1_up_w, ff, d) or !validBf16Weight(layer.ff1_down_w, d, ff)) return false;
-        if (!validBf16Weight(layer.ff2_gate_w, ff, d) or !validBf16Weight(layer.ff2_up_w, ff, d) or !validBf16Weight(layer.ff2_down_w, d, ff)) return false;
-        if (!validBf16Weight(layer.q_w, d, d) or !validBf16Weight(layer.k_w, d, d) or !validBf16Weight(layer.v_w, d, d) or !validBf16Weight(layer.o_w, d, d)) return false;
-        if (!validBf16Weight(layer.pw1_w, 2 * d, d) or !validBf16Weight(layer.pw2_w, d, d)) return false;
-        if (layer.q_norm_w.len != dh or layer.k_norm_w.len != dh or layer.dw_w.len != d * cfg.conv_kernel or layer.dw_b.len != d) return false;
+        if (!validBf16Weight(layer.ff1_gate_w, ff, d) or !validBf16Weight(layer.ff1_up_w, ff, d) or !validBf16Weight(layer.ff1_down_w, d, ff)) { metal.logFallback("cohere.encoder", "ff1-weight"); return false; }
+        if (!validBf16Weight(layer.ff2_gate_w, ff, d) or !validBf16Weight(layer.ff2_up_w, ff, d) or !validBf16Weight(layer.ff2_down_w, d, ff)) { metal.logFallback("cohere.encoder", "ff2-weight"); return false; }
+        if (!validBf16Weight(layer.q_w, d, d) or !validBf16Weight(layer.k_w, d, d) or !validBf16Weight(layer.v_w, d, d) or !validBf16Weight(layer.o_w, d, d)) { metal.logFallback("cohere.encoder", "attn-weight"); return false; }
+        if (!validBf16Weight(layer.pw1_w, 2 * d, d) or !validBf16Weight(layer.pw2_w, d, d)) { metal.logFallback("cohere.encoder", "conv-weight"); return false; }
+        if (layer.q_norm_w.len != dh or layer.k_norm_w.len != dh or layer.dw_w.len != d * cfg.conv_kernel or layer.dw_b.len != d) { metal.logFallback("cohere.encoder", "norm-conv-shape"); return false; }
         glayers[i] = .{
             .ln_ff1_w = f32BytesC(layer.ln_ff1_w),
             .ff1_gate_w = layer.ff1_gate_w.bytes,
@@ -397,7 +397,7 @@ fn tryMetalCohereEncode(self: *const CohereModel, alloc: std.mem.Allocator, x: [
             .ff2_down_b = f32BytesC(layer.ff2_down_b),
         };
     }
-    return metal.cohereEncoderBf16(
+    const ok_ce = metal.cohereEncoderBf16(
         alloc,
         x,
         glayers,
@@ -412,6 +412,8 @@ fn tryMetalCohereEncode(self: *const CohereModel, alloc: std.mem.Allocator, x: [
         @floatCast(cfg.enc_eps),
         out,
     );
+    if (!ok_ce) metal.logFallback("cohere.encoder", "graph-failed");
+    return ok_ce;
 }
 
 fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, threads: u32, debug_dump: bool) LoadError!EncOut {
@@ -734,6 +736,7 @@ pub fn transcribe(
                     s.pos.* = p + 1;
                     return;
                 }
+                metal.logFallback("cohere.decoder", "graph-failed");
                 s.use_metal.* = false;
             }
             const h = try s.alloc.alloc(f32, d);

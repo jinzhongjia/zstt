@@ -35,6 +35,30 @@ pub fn setEnabled(on: bool) void {
     gpu_enabled = on;
 }
 
+var debug_enabled: bool = false;
+
+pub fn setDebugEnabled(on: bool) void {
+    debug_enabled = on;
+}
+
+/// Log (with `--debug`) why a Metal graph path fell back to CPU. The graph
+/// wrappers call this at their validation/return points so "GPU silently
+/// not engaged" is diagnosable from one transcript run.
+pub fn logFallback(tag: []const u8, reason: []const u8) void {
+    if (!debug_enabled) return;
+    // Print each (tag, reason) pair once: decoder-step wrappers run per token.
+    var h: u64 = 1469598103934665603;
+    for (tag) |c| h = (h ^ c) *% 1099511628211;
+    h = (h ^ 0xff) *% 1099511628211;
+    for (reason) |c| h = (h ^ c) *% 1099511628211;
+    const slot = h % logged_fallbacks.len;
+    if (logged_fallbacks[slot] == h +% 1) return;
+    logged_fallbacks[slot] = h +% 1;
+    std.debug.print("[gpu] {s}: CPU fallback ({s})\n", .{ tag, reason });
+}
+
+var logged_fallbacks: [64]u64 = @splat(0);
+
 fn lockGpu() void {
     while (gpu_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
 }

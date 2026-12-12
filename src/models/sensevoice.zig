@@ -255,16 +255,16 @@ fn senseGraphLayer(layer: *const SanmLayer, in_dim: usize, cfg: Cfg) ?metal.Sens
 }
 
 fn tryMetalSenseEncode(self: *const SenseVoiceModel, alloc: std.mem.Allocator, x: []const f32, tokens: usize, out: []f32) bool {
-    if (!metal.supported) return false;
+    if (!metal.supported) { metal.logFallback("sensevoice.encoder", "unsupported"); return false; }
     const cfg = self.cfg;
     const in_dim: usize = cfg.input_size;
     const d: usize = cfg.output_size;
-    const first = senseGraphLayer(&self.first_layer, in_dim, cfg) orelse return false;
+    const first = senseGraphLayer(&self.first_layer, in_dim, cfg) orelse { metal.logFallback("sensevoice.encoder", "first-layer"); return false; };
     const glayers = alloc.alloc(metal.SenseSanmGraphLayer, self.layers.len) catch return false;
-    for (self.layers, 0..) |*layer, i| glayers[i] = senseGraphLayer(layer, d, cfg) orelse return false;
+    for (self.layers, 0..) |*layer, i| glayers[i] = senseGraphLayer(layer, d, cfg) orelse { metal.logFallback("sensevoice.encoder", "layer-weight"); return false; };
     const gtp = alloc.alloc(metal.SenseSanmGraphLayer, self.tp_layers.len) catch return false;
-    for (self.tp_layers, 0..) |*layer, i| gtp[i] = senseGraphLayer(layer, d, cfg) orelse return false;
-    return metal.senseVoiceEncoderBf16(
+    for (self.tp_layers, 0..) |*layer, i| gtp[i] = senseGraphLayer(layer, d, cfg) orelse { metal.logFallback("sensevoice.encoder", "tp-weight"); return false; };
+    const ok_sv = metal.senseVoiceEncoderBf16(
         alloc,
         x,
         first,
@@ -282,6 +282,8 @@ fn tryMetalSenseEncode(self: *const SenseVoiceModel, alloc: std.mem.Allocator, x
         cfg.kernel_size,
         out,
     );
+    if (!ok_sv) metal.logFallback("sensevoice.encoder", "graph-failed");
+    return ok_sv;
 }
 
 fn tryMetalSenseEncodeEncoder(self: *const EncoderModel, alloc: std.mem.Allocator, x: []const f32, tokens: usize, out: []f32) bool {
