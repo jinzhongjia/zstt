@@ -4,7 +4,7 @@ const dt = @import("dtype.zig");
 
 pub const LoadError = dt.LoadError;
 
-pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, nemotron_asr, sensevoice, fun_asr_nano, moonshine, zipformer, xasr_onnx, unknown };
+pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, nemotron_asr, parakeet_asr, sensevoice, fun_asr_nano, moonshine, zipformer, xasr_onnx, unknown };
 
 pub const FrontendCfg = struct {
     sample_rate: u32 = 16000,
@@ -94,6 +94,25 @@ pub const NemotronCfg = struct {
     sliding_window: u32 = 57,
     default_lookahead: u32 = 3,
     prompt_dict: []const PromptEntry = &.{},
+};
+
+/// Parakeet-TDT (NeMo FastConformer encoder + TDT decoder): same layer
+/// skeleton as Nemotron but non-streaming (full attention, dw_striding
+/// subsampling, BatchNorm conv modules) and duration-based decoding.
+pub const ParakeetCfg = struct {
+    d_model: u32 = 0,
+    encoder_layers: u32 = 0,
+    encoder_heads: u32 = 0,
+    intermediate: u32 = 0,
+    conv_kernel: u32 = 9,
+    subsample_channels: u32 = 256,
+    n_mels: u32 = 128,
+    vocab_size: u32 = 0,
+    blank_id: u32 = 8192,
+    decoder_hidden: u32 = 0,
+    decoder_layers: u32 = 0,
+    durations: [8]u32 = .{ 0, 1, 2, 3, 4, 0, 0, 0 },
+    durations_len: u32 = 5,
 };
 
 pub const SenseCfg = struct {
@@ -202,6 +221,7 @@ pub const ModelConfig = struct {
     cohere: CohereCfg = .{},
     qwen: QwenCfg = .{},
     nemotron: NemotronCfg = .{},
+    parakeet: ParakeetCfg = .{},
     sensevoice: SenseCfg = .{},
     fun_asr: FunAsrCfg = .{},
     moonshine: MoonshineCfg = .{},
@@ -250,6 +270,7 @@ pub fn detectFamily(root: json.Value) Family {
         if (std.mem.indexOf(u8, s, "cohere") != null) return .cohere_asr_v2;
         if (std.mem.indexOf(u8, s, "qwen3_asr") != null or std.mem.indexOf(u8, s, "Qwen3ASR") != null) return .qwen3_asr;
         if (std.mem.indexOf(u8, s, "nemotron") != null) return .nemotron_asr;
+        if (std.mem.indexOf(u8, s, "parakeet") != null) return .parakeet_asr;
         if (std.mem.eql(u8, s, "sensevoice")) return .sensevoice;
         if (std.mem.indexOf(u8, s, "FunASRNano") != null or std.mem.indexOf(u8, s, "fun_asr_nano") != null) return .fun_asr_nano;
         if (std.mem.indexOf(u8, s, "moonshine") != null) return .moonshine;
@@ -265,6 +286,7 @@ pub fn detectFamily(root: json.Value) Family {
                     if (std.mem.indexOf(u8, s, "Cohere") != null or std.mem.indexOf(u8, s, "cohere") != null) return .cohere_asr_v2;
                     if (std.mem.indexOf(u8, s, "Qwen3ASR") != null) return .qwen3_asr;
                     if (std.mem.indexOf(u8, s, "Nemotron") != null) return .nemotron_asr;
+                    if (std.mem.indexOf(u8, s, "Parakeet") != null) return .parakeet_asr;
                     if (std.mem.indexOf(u8, s, "FunASRNano") != null) return .fun_asr_nano;
                     if (std.mem.indexOf(u8, s, "Moonshine") != null) return .moonshine;
                     if (std.mem.indexOf(u8, s, "Zipformer") != null) return .zipformer;
@@ -414,6 +436,37 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             };
             if (cfg.nemotron.d_model == 0 or cfg.nemotron.encoder_layers == 0 or cfg.nemotron.vocab_size == 0 or cfg.nemotron.decoder_hidden == 0) return error.InvalidConfig;
             cfg.frontend.n_mels = cfg.nemotron.n_mels;
+        },
+        .parakeet_asr => {
+            const ec = subObj(root, "encoder_config") orelse root;
+            cfg.parakeet = .{
+                .d_model = try uintAny(ec, &.{"hidden_size"}, 0),
+                .encoder_layers = try uintAny(ec, &.{"num_hidden_layers"}, 0),
+                .encoder_heads = try uintAny(ec, &.{"num_attention_heads"}, 0),
+                .intermediate = try uintAny(ec, &.{"intermediate_size"}, 0),
+                .conv_kernel = try uintAny(ec, &.{"conv_kernel_size"}, 9),
+                .subsample_channels = try uintAny(ec, &.{"subsampling_conv_channels"}, 256),
+                .n_mels = try uintAny(ec, &.{"num_mel_bins"}, 128),
+                .vocab_size = try uintField(root, "vocab_size", 0),
+                .blank_id = try uintField(root, "blank_token_id", 8192),
+                .decoder_hidden = try uintField(root, "decoder_hidden_size", 0),
+                .decoder_layers = try uintField(root, "num_decoder_layers", 0),
+            };
+            if (root.get("durations")) |dv| {
+                if (dv.* == .array) {
+                    var n: u32 = 0;
+                    for (dv.array) |e| {
+                        if (n >= cfg.parakeet.durations.len) break;
+                        const v = e.asInt() orelse continue;
+                        if (v < 0 or v > 1_000_000) continue;
+                        cfg.parakeet.durations[n] = @intCast(v);
+                        n += 1;
+                    }
+                    if (n > 0) cfg.parakeet.durations_len = n;
+                }
+            }
+            if (cfg.parakeet.d_model == 0 or cfg.parakeet.encoder_layers == 0 or cfg.parakeet.encoder_heads == 0 or cfg.parakeet.vocab_size == 0 or cfg.parakeet.decoder_hidden == 0) return error.InvalidConfig;
+            cfg.frontend.n_mels = cfg.parakeet.n_mels;
         },
         .sensevoice => {
             const sc = subObj(root, "sensevoice_config") orelse root;

@@ -4622,6 +4622,7 @@ pub const NemotronEncoderGraphLayer = struct {
     norm_conv_b: []const u8,
     conv_pw1_w: []const u8,
     conv_dw_w: []const u8,
+    conv_dw_b: []const u8,
     conv_norm_w: []const u8,
     conv_norm_b: []const u8,
     conv_pw2_w: []const u8,
@@ -4685,6 +4686,8 @@ pub fn nemotronEncoderGraph(
     chunk: usize,
     left_chunks: usize,
     wkind: u32,
+    conv_ln: bool,
+    conv_pad: usize,
     out: []f32,
 ) bool {
     if (!supported or layers.len == 0 or tokens == 0 or x.len != tokens * d or out.len != tokens * d) return false;
@@ -4778,6 +4781,7 @@ pub fn nemotronEncoderGraph(
         const ncb = biasBuf(g, layer.norm_conv_b, d, zero) orelse return false;
         const pw1w = getWeightBuffer(g, layer.conv_pw1_w) orelse return false;
         const dww = getWeightBuffer(g, layer.conv_dw_w) orelse return false;
+        const dwb = biasBuf(g, layer.conv_dw_b, d, zero) orelse return false;
         const cnw = getWeightBuffer(g, layer.conv_norm_w) orelse return false;
         const cnb = biasBuf(g, layer.conv_norm_b, d, zero) orelse return false;
         const pw2w = getWeightBuffer(g, layer.conv_pw2_w) orelse return false;
@@ -4819,11 +4823,16 @@ pub fn nemotronEncoderGraph(
         graphLn(enc, g, scratch, xoff, hoff, ncw, ncb, &npc);
         gemmFn(enc, g, scratch, hoff, pw1w, pw1off, tokens, d, 2 * d);
         graphGluTransposeCt(enc, g, scratch, pw1off, gluoff, tokens, d);
-        graphDwConv1d(enc, g, scratch, gluoff, dww, dwoutoff, zero, d, tokens, conv_kernel, 1, conv_kernel - 1, tokens);
+        graphDwConv1d(enc, g, scratch, gluoff, dww, dwoutoff, dwb, d, tokens, conv_kernel, 1, conv_pad, tokens);
         graphTransposeCt(enc, g, scratch, dwoutoff, hoff, tokens, d);
-        graphLn(enc, g, scratch, hoff, tmpoff, cnw, cnb, &npc);
-        graphSilu(enc, g, scratch, tmpoff, tokens * d);
-        gemmFn(enc, g, scratch, tmpoff, pw2w, convoutoff, tokens, d, d);
+        if (conv_ln) {
+            graphLn(enc, g, scratch, hoff, tmpoff, cnw, cnb, &npc);
+            graphSilu(enc, g, scratch, tmpoff, tokens * d);
+            gemmFn(enc, g, scratch, tmpoff, pw2w, convoutoff, tokens, d, d);
+        } else {
+            graphSilu(enc, g, scratch, hoff, tokens * d);
+            gemmFn(enc, g, scratch, hoff, pw2w, convoutoff, tokens, d, d);
+        }
         graphAddScaled(enc, g, scratch, xoff, convoutoff, tokens * d, 1.0);
 
         graphSiluFfn(enc, g, scratch, xoff, hoff, ffmidoff, tmpoff, nf2w, nf2b, f2w1, f2b1, f2w2, f2b2, tokens, d, ff, wkind);
