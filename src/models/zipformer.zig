@@ -802,7 +802,7 @@ fn attentionWeights(
         }
         const kv = dt.TensorView{ .bytes = std.mem.sliceAsBytes(kh), .dtype = .f32, .shape = .{ t, qhd, 0, 0 }, .ndim = 2 };
         const sc = aw[h * t * t ..][0 .. t * t];
-        dispatch.matMulPar(qh, qhd, t, kv, null, sc, dims.threads);
+        dispatch.matMulParDynamic(qh, qhd, t, kv, null, sc, dims.threads);
         // add relative position scores
         const chunk = dims.chunk;
         const left_chunks = dims.left / chunk;
@@ -849,7 +849,7 @@ fn selfAttention(
             for (0..vhd) |d| vh[d * t + j] = v[j * V + h * vhd + d];
         }
         const wv = dt.TensorView{ .bytes = std.mem.sliceAsBytes(vh), .dtype = .f32, .shape = .{ vhd, t, 0, 0 }, .ndim = 2 };
-        dispatch.matMulPar(aw[h * t * t ..][0 .. t * t], t, vhd, wv, null, oh, dims.threads);
+        dispatch.matMulParDynamic(aw[h * t * t ..][0 .. t * t], t, vhd, wv, null, oh, dims.threads);
         for (0..t) |i| {
             for (0..vhd) |d| res[i * V + h * vhd + d] = oh[i * vhd + d];
         }
@@ -910,7 +910,7 @@ fn nonlinAttention(
             for (0..hd) |d| zh[d * t + j] = z[j * hidden + h * hd + d];
         }
         const wz = dt.TensorView{ .bytes = std.mem.sliceAsBytes(zh), .dtype = .f32, .shape = .{ hd, t, 0, 0 }, .ndim = 2 };
-        dispatch.matMulPar(aw0, t, hd, wz, null, oh, dims.threads);
+        dispatch.matMulParDynamic(aw0, t, hd, wz, null, oh, dims.threads);
         for (0..t) |i| {
             for (0..hd) |d| res[i * hidden + h * hd + d] = oh[i * hd + d] * g[i * hidden + h * hd + d];
         }
