@@ -25,6 +25,7 @@ const torchzip = @import("../loader/torchzip.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
 const platform = @import("../platform/platform.zig");
 const vulkan = @import("../platform/vulkan.zig");
+const metal = @import("../platform/metal.zig");
 const pool = @import("../kernels/pool.zig");
 
 pub const LoadError = dt.LoadError;
@@ -466,6 +467,7 @@ fn configFromZpack(alloc: std.mem.Allocator, parsed: *const zpack.Parsed) LoadEr
 }
 
 pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, options: Options) LoadError!Engine {
+    metal.setEnabled(options.use_gpu);
     vulkan.setEnabled(options.use_gpu);
     var mapped: std.ArrayList(platform.Mapped) = .empty;
     errdefer {
@@ -689,6 +691,7 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
 }
 
 pub fn loadFromMemory(alloc: std.mem.Allocator, config_bytes: []const u8, weights_bytes: []const u8, tokenizer_bytes: []const u8, options: Options) LoadError!Engine {
+    metal.setEnabled(options.use_gpu);
     vulkan.setEnabled(options.use_gpu);
     var table = st.TensorTable.init(alloc);
     errdefer table.deinit();

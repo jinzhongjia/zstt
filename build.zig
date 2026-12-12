@@ -51,6 +51,7 @@ pub fn build(b: *std.Build) void {
     const enable_avxvnni = b.option(bool, "enable-avxvnni", "Compile the AVX-VNNI kernel variant (x86_64 only; runtime dispatch still applies)") orelse true;
     const wasm_threads = b.option(bool, "wasm-threads", "Add wasm atomics/bulk-memory features (page must also be crossOriginIsolated for threads)") orelse false;
     const enable_vulkan = b.option(bool, "enable-vulkan", "Compile the optional Vulkan GPU GEMM offload (runtime-detected, CPU fallback)") orelse true;
+    const enable_metal = b.option(bool, "enable-metal", "Compile the optional native Metal GPU GEMM offload on macOS (runtime-detected, CPU fallback)") orelse true;
 
     const is_freestanding = target.result.os.tag == .freestanding;
     const os_tag = target.result.os.tag;
@@ -60,6 +61,7 @@ pub fn build(b: *std.Build) void {
     options.addOption([]const u8, "version", "0.1.0");
     options.addOption(bool, "enable_avxvnni", enable_avxvnni);
     options.addOption(bool, "enable_vulkan", enable_vulkan);
+    options.addOption(bool, "enable_metal", enable_metal);
 
     const scalar_obj = b.addObject(.{
         .name = "zstt_kernels_scalar",
@@ -149,4 +151,14 @@ pub fn build(b: *std.Build) void {
     const gpu_tests = b.addTest(.{ .root_module = gpu_tests_mod });
     const run_gpu_tests = b.addRunArtifact(gpu_tests);
     test_step.dependOn(&run_gpu_tests.step);
+    const metal_tests_mod = b.createModule(.{
+        .root_source_file = b.path("src/platform/metal.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = link_libc,
+    });
+    metal_tests_mod.addOptions("build_options", options);
+    const metal_tests = b.addTest(.{ .root_module = metal_tests_mod });
+    const run_metal_tests = b.addRunArtifact(metal_tests);
+    test_step.dependOn(&run_metal_tests.step);
 }
