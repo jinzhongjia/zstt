@@ -4,6 +4,7 @@ const st = @import("../loader/safetensors.zig");
 const cfgmod = @import("../loader/config.zig");
 const melmod = @import("../frontend/mel.zig");
 const dispatch = @import("../kernels/dispatch.zig");
+const metal = @import("../platform/metal.zig");
 const pool = @import("../kernels/pool.zig");
 const common = @import("common.zig");
 
@@ -1086,6 +1087,135 @@ fn feedForward(
     linear(mid, dims.t, module.out_proj, out, dims.threads);
 }
 
+
+fn validGraphWeight(w: dt.TensorView, rows: usize, cols: usize, want: dt.DType) bool {
+    const esz: usize = switch (want) {
+        .f32 => 4,
+        .f16, .bf16 => 2,
+        else => return false,
+    };
+    return w.dtype == want and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * esz;
+}
+
+/// Graph weight kind: 0 = f32, 1 = bf16, 2 = f16.
+fn graphWeightKind(w: dt.TensorView) ?struct { kind: u32, want: dt.DType } {
+    return switch (w.dtype) {
+        .f32 => .{ .kind = 0, .want = .f32 },
+        .bf16 => .{ .kind = 1, .want = .bf16 },
+        .f16 => .{ .kind = 2, .want = .f16 },
+        else => null,
+    };
+}
+
+fn linBytes(w: dt.TensorView) []const u8 {
+    return w.bytes;
+}
+
+fn biasBytes(b: ?[]const f32) []const u8 {
+    return if (b) |v| std.mem.sliceAsBytes(v) else &.{};
+}
+
+fn tryMetalStack(self: *const ZipformerModel, alloc: std.mem.Allocator, stack: *const Stack, cur: []const f32, pe_in: []const f32, ct: usize, out: []f32) bool {
+    if (!metal.supported or stack.layers.len == 0 or ct == 0 or ct > 4096) { metal.logFallback("zipformer.stack", "unsupported"); return false; }
+    const cfg = self.cfg;
+    const dim: usize = stack.dim;
+    const heads: usize = stack.heads;
+    const wk = graphWeightKind(stack.layers[0].ff1.in_proj.w) orelse {
+        metal.logFallback("zipformer.stack", "weight-dtype");
+        return false;
+    };
+    const Q = heads * cfg.query_head_dim;
+    const P = heads * cfg.pos_head_dim;
+    const V = heads * cfg.value_head_dim;
+    const hidden = 3 * dim / 4;
+    const glayers = alloc.alloc(metal.ZipformerGraphLayer, stack.layers.len) catch return false;
+    for (stack.layers, 0..) |*layer, i| {
+        const ff = layer.ff1.in_proj.w.dim(0);
+        if (!validGraphWeight(layer.attn_weights.in_proj.w, 2 * Q + P, dim, wk.want)) { metal.logFallback("zipformer.stack", "aw-weight"); return false; }
+        if (!validGraphWeight(layer.attn_weights.linear_pos, P, cfg.pos_dim, wk.want)) { metal.logFallback("zipformer.stack", "linpos-weight"); return false; }
+        if (!validGraphWeight(layer.ff1.in_proj.w, ff, dim, wk.want) or !validGraphWeight(layer.ff1.out_proj.w, dim, ff, wk.want)) { metal.logFallback("zipformer.stack", "ff1-weight"); return false; }
+        if (!validGraphWeight(layer.ff2.in_proj.w, ff, dim, wk.want) or !validGraphWeight(layer.ff2.out_proj.w, dim, ff, wk.want)) { metal.logFallback("zipformer.stack", "ff2-weight"); return false; }
+        if (!validGraphWeight(layer.ff3.in_proj.w, ff, dim, wk.want) or !validGraphWeight(layer.ff3.out_proj.w, dim, ff, wk.want)) { metal.logFallback("zipformer.stack", "ff3-weight"); return false; }
+        if (!validGraphWeight(layer.self_attn1.in_proj.w, V, dim, wk.want) or !validGraphWeight(layer.self_attn1.out_proj.w, dim, V, wk.want)) { metal.logFallback("zipformer.stack", "sa1-weight"); return false; }
+        if (!validGraphWeight(layer.self_attn2.in_proj.w, V, dim, wk.want) or !validGraphWeight(layer.self_attn2.out_proj.w, dim, V, wk.want)) { metal.logFallback("zipformer.stack", "sa2-weight"); return false; }
+        if (!validGraphWeight(layer.nonlin.in_proj.w, 3 * hidden, dim, wk.want) or !validGraphWeight(layer.nonlin.out_proj.w, dim, hidden, wk.want)) { metal.logFallback("zipformer.stack", "nonlin-weight"); return false; }
+        if (!validGraphWeight(layer.conv1.in_proj.w, 2 * dim, dim, wk.want) or !validGraphWeight(layer.conv1.out_proj.w, dim, dim, wk.want)) { metal.logFallback("zipformer.stack", "conv1-weight"); return false; }
+        if (!validGraphWeight(layer.conv2.in_proj.w, 2 * dim, dim, wk.want) or !validGraphWeight(layer.conv2.out_proj.w, dim, dim, wk.want)) { metal.logFallback("zipformer.stack", "conv2-weight"); return false; }
+        glayers[i] = .{
+            .aw_in_w = linBytes(layer.attn_weights.in_proj.w),
+            .aw_in_b = biasBytes(layer.attn_weights.in_proj.b),
+            .linpos_w = linBytes(layer.attn_weights.linear_pos),
+            .sa1_in_w = linBytes(layer.self_attn1.in_proj.w),
+            .sa1_in_b = biasBytes(layer.self_attn1.in_proj.b),
+            .sa1_out_w = linBytes(layer.self_attn1.out_proj.w),
+            .sa1_out_b = biasBytes(layer.self_attn1.out_proj.b),
+            .sa2_in_w = linBytes(layer.self_attn2.in_proj.w),
+            .sa2_in_b = biasBytes(layer.self_attn2.in_proj.b),
+            .sa2_out_w = linBytes(layer.self_attn2.out_proj.w),
+            .sa2_out_b = biasBytes(layer.self_attn2.out_proj.b),
+            .nonlin_in_w = linBytes(layer.nonlin.in_proj.w),
+            .nonlin_in_b = biasBytes(layer.nonlin.in_proj.b),
+            .nonlin_out_w = linBytes(layer.nonlin.out_proj.w),
+            .nonlin_out_b = biasBytes(layer.nonlin.out_proj.b),
+            .ff1_in_w = linBytes(layer.ff1.in_proj.w),
+            .ff1_in_b = biasBytes(layer.ff1.in_proj.b),
+            .ff1_out_w = linBytes(layer.ff1.out_proj.w),
+            .ff1_out_b = biasBytes(layer.ff1.out_proj.b),
+            .ff2_in_w = linBytes(layer.ff2.in_proj.w),
+            .ff2_in_b = biasBytes(layer.ff2.in_proj.b),
+            .ff2_out_w = linBytes(layer.ff2.out_proj.w),
+            .ff2_out_b = biasBytes(layer.ff2.out_proj.b),
+            .ff3_in_w = linBytes(layer.ff3.in_proj.w),
+            .ff3_in_b = biasBytes(layer.ff3.in_proj.b),
+            .ff3_out_w = linBytes(layer.ff3.out_proj.w),
+            .ff3_out_b = biasBytes(layer.ff3.out_proj.b),
+            .conv1_in_w = linBytes(layer.conv1.in_proj.w),
+            .conv1_in_b = biasBytes(layer.conv1.in_proj.b),
+            .conv1_out_w = linBytes(layer.conv1.out_proj.w),
+            .conv1_out_b = biasBytes(layer.conv1.out_proj.b),
+            .conv1_causal_w = std.mem.sliceAsBytes(layer.conv1.causal_w),
+            .conv1_causal_b = std.mem.sliceAsBytes(layer.conv1.causal_b),
+            .conv1_chunk_w = std.mem.sliceAsBytes(layer.conv1.chunk_w),
+            .conv1_chunk_b = std.mem.sliceAsBytes(layer.conv1.chunk_b),
+            .conv1_chunk_scale = std.mem.sliceAsBytes(layer.conv1.chunk_scale),
+            .conv2_in_w = linBytes(layer.conv2.in_proj.w),
+            .conv2_in_b = biasBytes(layer.conv2.in_proj.b),
+            .conv2_out_w = linBytes(layer.conv2.out_proj.w),
+            .conv2_out_b = biasBytes(layer.conv2.out_proj.b),
+            .conv2_causal_w = std.mem.sliceAsBytes(layer.conv2.causal_w),
+            .conv2_causal_b = std.mem.sliceAsBytes(layer.conv2.causal_b),
+            .conv2_chunk_w = std.mem.sliceAsBytes(layer.conv2.chunk_w),
+            .conv2_chunk_b = std.mem.sliceAsBytes(layer.conv2.chunk_b),
+            .conv2_chunk_scale = std.mem.sliceAsBytes(layer.conv2.chunk_scale),
+            .norm_bias = std.mem.sliceAsBytes(layer.norm_bias),
+            .norm_log_scale = layer.norm_log_scale,
+            .bypass_scale = std.mem.sliceAsBytes(layer.bypass_scale),
+            .bypass_mid_scale = std.mem.sliceAsBytes(layer.bypass_mid_scale),
+        };
+    }
+    const ff = stack.layers[0].ff1.in_proj.w.dim(0);
+    const ok = metal.zipformerStackGraph(
+        alloc,
+        cur,
+        pe_in,
+        glayers,
+        ct,
+        dim,
+        heads,
+        cfg.query_head_dim,
+        cfg.pos_head_dim,
+        cfg.value_head_dim,
+        ff,
+        stack.chunk,
+        stack.left,
+        cfg.pos_dim,
+        wk.kind,
+        out,
+    );
+    if (!ok) metal.logFallback("zipformer.stack", "graph-failed");
+    return ok;
+}
+
 fn encoderLayer(
     alloc: std.mem.Allocator,
     layer: *const Layer,
@@ -1098,7 +1228,9 @@ fn encoderLayer(
     const dbg = dims.debug;
     const aw = alloc.alloc(f32, dims.heads * t * t) catch return error.OutOfMemory;
     try attentionWeights(alloc, layer, x, pe, dims, aw);
-    if (dbg) dumpStats("aw", aw[0 .. dims.heads * t * t]);
+    if (dbg) {
+        dumpStats("aw", aw[0 .. dims.heads * t * t]);
+    }
 
     const src = alloc.alloc(f32, t * c) catch return error.OutOfMemory;
     @memcpy(src, x);
@@ -1232,7 +1364,15 @@ pub fn encodeDebug(self: *const ZipformerModel, alloc: std.mem.Allocator, feats:
             .threads = th,
             .debug = debug and si == 0,
         };
-        for (stack.layers, 0..) |*layer, li| {
+        var used_metal = false;
+        {
+            const mout = try alloc.alloc(f32, ct * dim);
+            if (tryMetalStack(self, alloc, stack, cur, pe, ct, mout)) {
+                cur = mout;
+                used_metal = true;
+            }
+        }
+        if (!used_metal) for (stack.layers, 0..) |*layer, li| {
             var ldims = dims;
             ldims.debug = dims.debug and li == 0;
             cur = try encoderLayer(alloc, layer, cur, pe, ldims);
@@ -1241,7 +1381,7 @@ pub fn encodeDebug(self: *const ZipformerModel, alloc: std.mem.Allocator, feats:
                 const tag = std.fmt.bufPrint(&tag_buf, "s{d}l{d}", .{ si, li }) catch "s?l?";
                 dumpStats(tag, cur);
             }
-        }
+        };
         if (debug) {
             var tag_buf: [32]u8 = undefined;
             const tag = std.fmt.bufPrint(&tag_buf, "stack{d}", .{si}) catch "stack?";

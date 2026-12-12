@@ -31,6 +31,8 @@ DEFAULT_SET = [
     ("moonshine-streaming-tiny", "en", AUDIO_EN, False),
     ("qwen3-asr-0.6b", "en", AUDIO_EN, False),
     ("Fun-ASR-MLT-Nano-2512", "en", AUDIO_EN, False),
+    ("parakeet-tdt-0.6b-v3", "en", AUDIO_EN, False),
+    ("omniasr-ctc-300m-v2", "en", AUDIO_EN, False),
     ("cohere-transcribe-2.0", "en", AUDIO_EN, True),
     ("qwen3-asr-1.7b", "en", AUDIO_EN, True),
 ]
