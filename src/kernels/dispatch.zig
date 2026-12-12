@@ -86,6 +86,15 @@ pub fn matVecBatchBf16(jobs: []const GemvJob) bool {
 }
 
 pub fn matVec(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: []f32, threads: usize) void {
+    if ((w.dtype == .q8_0 or w.dtype == .q4_0) and w.dim(1) % 32 == 0 and metal.shouldUseGemv(w.dim(0), w.dim(1))) {
+        const done = if (w.dtype == .q8_0) metal.gemvQ8_0(std.heap.page_allocator, x, w.bytes, out) else metal.gemvQ4_0(std.heap.page_allocator, x, w.bytes, out);
+        if (done) {
+            if (bias) |b| {
+                for (0..out.len) |i| out[i] += b[i];
+            }
+            return;
+        }
+    }
     if (w.dtype == .bf16 and metal.shouldUseGemv(w.dim(0), w.dim(1))) {
         if (metal.gemvBf16(std.heap.page_allocator, x, w.bytes, out)) {
             if (bias) |b| {
@@ -194,13 +203,18 @@ pub fn matMulParDynamic(a: []const f32, k: usize, n: usize, w: dt.TensorView, bi
 
 fn matMulParImpl(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, threads: usize, dynamic_b: bool) void {
     const rows0 = @divTrunc(out.len, n);
-    if ((!dynamic_b or w.dtype == .f32) and metal.shouldUse(rows0, k, n)) {
+    const quant_metal = (w.dtype == .q8_0 or w.dtype == .q4_0) and !dynamic_b and k % 32 == 0;
+    if (((!dynamic_b or w.dtype == .f32) or quant_metal) and metal.shouldUse(rows0, k, n)) {
         var done = false;
         if (w.dtype == .f32) {
             const wf: []align(1) const f32 = @ptrCast(w.bytes[0 .. n * k * 4]);
             done = if (dynamic_b) metal.gemmDynamic(std.heap.page_allocator, a[0 .. rows0 * k], wf, out[0 .. rows0 * n], rows0, k, n) else metal.gemm(std.heap.page_allocator, a[0 .. rows0 * k], wf, out[0 .. rows0 * n], rows0, k, n);
         } else if (w.dtype == .bf16) {
             done = metal.gemmBf16(std.heap.page_allocator, a[0 .. rows0 * k], w.bytes, out[0 .. rows0 * n], rows0, k, n);
+        } else if (w.dtype == .q8_0) {
+            done = metal.gemmQ8_0(std.heap.page_allocator, a[0 .. rows0 * k], w.bytes, out[0 .. rows0 * n], rows0, k, n);
+        } else if (w.dtype == .q4_0) {
+            done = metal.gemmQ4_0(std.heap.page_allocator, a[0 .. rows0 * k], w.bytes, out[0 .. rows0 * n], rows0, k, n);
         }
         if (done) {
             if (bias) |b| {
