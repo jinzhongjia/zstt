@@ -65,6 +65,17 @@ pub const MoonshineModel = struct {
     enc_sin: []const f32,
     dec_cos: []const f32,
     dec_sin: []const f32,
+    /// Streaming variant only (`streaming` in cfg): waveform embedder
+    /// (frame CMVN + asinh compression + linear + 2 causal convs) and the
+    /// learned encoder pos_emb added to the encoder output before
+    /// cross-attention. Empty/unused for the original Moonshine layout.
+    s_lin_w: dt.TensorView = undefined,
+    s_log_k: f32 = 0,
+    s_conv1_w: []const f32 = &.{},
+    s_conv1_b: []const f32 = &.{},
+    s_conv2_w: []const f32 = &.{},
+    s_conv2_b: []const f32 = &.{},
+    pos_emb: []const f32 = &.{},
 };
 
 fn name(alloc: std.mem.Allocator, comptime fmt: []const u8, args: anytype) LoadError![]const u8 {
@@ -162,7 +173,87 @@ fn buildRope(alloc: std.mem.Allocator, max_pos: usize, rot_dim: usize, theta: f6
     return .{ .cos = cos, .sin = sin };
 }
 
+/// Streaming LayerNorm scale: transformers stores `gamma` with an implicit
+/// +1.0 unit offset (normed * (gamma + 1)); fold the offset in at load so
+/// the shared layerNormRows path applies it directly.
+fn loadGammaPlus1(alloc: std.mem.Allocator, table: st.TensorTable, nm: []const u8) LoadError![]const f32 {
+    const g = try common.loadF32(table, alloc, nm);
+    const out = alloc.alloc(f32, g.len) catch return error.OutOfMemory;
+    for (g, 0..) |v, i| out[i] = v + 1.0;
+    return out;
+}
+
+fn loadEncLayerStreaming(alloc: std.mem.Allocator, table: st.TensorTable, base: []const u8) LoadError!EncLayer {
+    return .{
+        .self_attn = try loadSelfAttn(alloc, table, try name(alloc, "{s}self_attn.", .{base})),
+        .ln1_w = try loadGammaPlus1(alloc, table, try name(alloc, "{s}input_layernorm.gamma", .{base})),
+        .ln2_w = try loadGammaPlus1(alloc, table, try name(alloc, "{s}post_attention_layernorm.gamma", .{base})),
+        .fc1_w = try common.loadView(table, try name(alloc, "{s}mlp.fc1.weight", .{base})),
+        .fc1_b = try common.loadF32(table, alloc, try name(alloc, "{s}mlp.fc1.bias", .{base})),
+        .fc2_w = try common.loadView(table, try name(alloc, "{s}mlp.fc2.weight", .{base})),
+        .fc2_b = try common.loadF32(table, alloc, try name(alloc, "{s}mlp.fc2.bias", .{base})),
+    };
+}
+
+fn loadStreaming(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError!MoonshineModel {
+    const d: usize = cfg.d_model;
+    {
+        const emb = try common.loadView(table, "model.decoder.embed_tokens.weight");
+        if (emb.dim(0) != cfg.vocab_size or emb.dim(1) != d) return error.DimensionMismatch;
+        if (cfg.encoder_kv_heads != cfg.encoder_heads or cfg.decoder_kv_heads != cfg.decoder_heads) return error.UnsupportedFormat;
+        const lin = try common.loadView(table, "model.encoder.embedder.linear.weight");
+        if (lin.ndim != 2 or lin.dim(0) != d or lin.dim(1) != cfg.frame_len) return error.DimensionMismatch;
+        const pe = try common.loadF32(table, alloc, "model.decoder.pos_emb.weight");
+        if (pe.len == 0 or pe.len % d != 0) return error.DimensionMismatch;
+    }
+    const enc_layers = alloc.alloc(EncLayer, cfg.encoder_layers) catch return error.OutOfMemory;
+    for (0..cfg.encoder_layers) |i| {
+        enc_layers[i] = try loadEncLayerStreaming(alloc, table, try name(alloc, "model.encoder.layers.{d}.", .{i}));
+    }
+    const dec_layers = alloc.alloc(DecLayer, cfg.decoder_layers) catch return error.OutOfMemory;
+    for (0..cfg.decoder_layers) |i| {
+        dec_layers[i] = try loadDecLayer(alloc, table, try name(alloc, "model.decoder.layers.{d}.", .{i}));
+    }
+    const enc_head_dim = d / cfg.encoder_heads;
+    const dec_head_dim = d / cfg.decoder_heads;
+    const dec_rot_dim: usize = @intFromFloat(@as(f64, @floatFromInt(dec_head_dim)) * cfg.partial_rotary_factor);
+    const dec_rope = try buildRope(alloc, cfg.max_position_embeddings, dec_rot_dim, cfg.rope_theta);
+    const log_k = try common.loadF32(table, alloc, "model.encoder.embedder.comp.log_k");
+    if (log_k.len != 1) return error.DimensionMismatch;
+    return .{
+        .cfg = cfg,
+        .conv1_w = &.{},
+        .conv2_w = &.{},
+        .conv2_b = &.{},
+        .conv3_w = &.{},
+        .conv3_b = &.{},
+        .gn_w = &.{},
+        .gn_b = &.{},
+        .enc_layers = enc_layers,
+        .enc_ln_w = try loadGammaPlus1(alloc, table, "model.encoder.final_norm.gamma"),
+        .dec_layers = dec_layers,
+        .dec_ln_w = try common.loadF32(table, alloc, "model.decoder.norm.weight"),
+        .embed = try common.loadView(table, "model.decoder.embed_tokens.weight"),
+        .enc_head_dim = enc_head_dim,
+        .dec_head_dim = dec_head_dim,
+        .enc_rot_dim = dec_rot_dim,
+        .dec_rot_dim = dec_rot_dim,
+        .enc_cos = dec_rope.cos,
+        .enc_sin = dec_rope.sin,
+        .dec_cos = dec_rope.cos,
+        .dec_sin = dec_rope.sin,
+        .s_lin_w = try common.loadView(table, "model.encoder.embedder.linear.weight"),
+        .s_log_k = log_k[0],
+        .s_conv1_w = try common.loadF32(table, alloc, "model.encoder.embedder.conv1.weight"),
+        .s_conv1_b = try common.loadF32(table, alloc, "model.encoder.embedder.conv1.bias"),
+        .s_conv2_w = try common.loadF32(table, alloc, "model.encoder.embedder.conv2.weight"),
+        .s_conv2_b = try common.loadF32(table, alloc, "model.encoder.embedder.conv2.bias"),
+        .pos_emb = try common.loadF32(table, alloc, "model.decoder.pos_emb.weight"),
+    };
+}
+
 pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError!MoonshineModel {
+    if (cfg.streaming) return loadStreaming(alloc, table, cfg);
     const d: usize = cfg.d_model;
     {
         const c1 = try common.loadView(table, "model.encoder.conv1.weight");
@@ -331,7 +422,121 @@ fn tryMetalEncoder(self: *const MoonshineModel, alloc: std.mem.Allocator, x: []f
     );
 }
 
+/// Streaming encoder: raw waveform -> 80-sample frames -> per-frame CMVN
+/// -> asinh(exp(log_k) * x) -> linear -> silu -> causal conv1 (s2) -> silu
+/// -> causal conv2 (s2) -> transformer layers with per-layer sliding
+/// window attention (no RoPE) -> final gamma LayerNorm -> + pos_emb.
+/// Mirrors transformers MoonshineStreamingEncoderEmbedder/Encoder and the
+/// pos_emb addition in MoonshineStreamingDecoder.forward.
+fn encodeStreaming(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []const f32, threads: u32) LoadError!EncOut {
+    const cfg = self.cfg;
+    const d: usize = cfg.d_model;
+    const H: usize = cfg.encoder_heads;
+    const dh = self.enc_head_dim;
+    const ff: usize = cfg.intermediate;
+    const th: usize = threads;
+    const fl: usize = cfg.frame_len;
+    if (fl == 0 or samples.len == 0) return error.DimensionMismatch;
+    if (self.s_conv1_w.len != 2 * d * d * 5 or self.s_conv2_w.len != d * 2 * d * 5) return error.DimensionMismatch;
+    const frames = (samples.len + fl - 1) / fl;
+    if (frames == 0) return error.DimensionMismatch;
+    // Frame CMVN + asinh compression, in place over a zero-padded copy.
+    const fx = alloc.alloc(f32, frames * fl) catch return error.OutOfMemory;
+    @memcpy(fx[0..samples.len], samples);
+    if (frames * fl > samples.len) @memset(fx[samples.len..], 0);
+    const comp_k: f32 = @exp(self.s_log_k);
+    for (0..frames) |t| {
+        const fr = fx[t * fl ..][0..fl];
+        var mean: f32 = 0;
+        for (fr) |v| mean += v;
+        mean /= @floatFromInt(fl);
+        var ss: f32 = 0;
+        for (fr) |*v| {
+            v.* -= mean;
+            ss += v.* * v.*;
+        }
+        const inv: f32 = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(fl)) + 1e-6);
+        for (fr) |*v| v.* = std.math.asinh(comp_k * (v.* * inv));
+    }
+    // linear (no bias) -> silu, still frame-major [frames][d].
+    const hbuf = alloc.alloc(f32, frames * d) catch return error.OutOfMemory;
+    dispatch.matMulPar(fx, fl, d, self.s_lin_w, null, hbuf, th);
+    dispatch.siluInPlace(hbuf);
+    // Transpose to channel-major for the causal convs.
+    const ct = alloc.alloc(f32, d * frames) catch return error.OutOfMemory;
+    for (0..frames) |t| {
+        for (0..d) |c| ct[c * frames + t] = hbuf[t * d + c];
+    }
+    const t1 = (frames - 1) / 2 + 1;
+    const c1 = alloc.alloc(f32, 2 * d * t1) catch return error.OutOfMemory;
+    try dispatch.conv1dGEMM(alloc, c1, ct, self.s_conv1_w, d, 2 * d, frames, 5, 2, 4, self.s_conv1_b, t1, th);
+    dispatch.siluInPlace(c1);
+    const t2 = (t1 - 1) / 2 + 1;
+    const c2 = alloc.alloc(f32, d * t2) catch return error.OutOfMemory;
+    try dispatch.conv1dGEMM(alloc, c2, c1, self.s_conv2_w, 2 * d, d, t1, 5, 2, 4, self.s_conv2_b, t2, th);
+    const x = alloc.alloc(f32, t2 * d) catch return error.OutOfMemory;
+    for (0..t2) |t| {
+        for (0..d) |j| x[t * d + j] = c2[j * t2 + t];
+    }
+    // Transformer layers: LN(gamma+1) -> sliding-window MHA (no RoPE,
+    // no biases) -> residual -> LN -> GELU MLP -> residual.
+    const hn = alloc.alloc(f32, t2 * d) catch return error.OutOfMemory;
+    const qkv = alloc.alloc(f32, t2 * 3 * d) catch return error.OutOfMemory;
+    const abuf = alloc.alloc(f32, t2 * d) catch return error.OutOfMemory;
+    const tmp = alloc.alloc(f32, t2 * d) catch return error.OutOfMemory;
+    const fbuf = alloc.alloc(f32, t2 * ff) catch return error.OutOfMemory;
+    const scores = alloc.alloc(f32, t2) catch return error.OutOfMemory;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dh)));
+    const T = t2;
+    for (self.enc_layers, 0..) |*layer, li| {
+        const win_l: usize = cfg.enc_window_left[li];
+        const win_r: usize = cfg.enc_window_right[li];
+        dispatch.layerNormRows(hn, x, layer.ln1_w, null, @floatCast(cfg.enc_eps), d, th);
+        dispatch.matMulPar(hn, d, 3 * d, layer.self_attn.qkv_w, null, qkv, th);
+        @memset(abuf, 0);
+        for (0..H) |h| {
+            const boff = h * dh;
+            for (0..T) |t| {
+                const klo: usize = if (win_l == 0) t + 1 else if (t + 1 > win_l) t + 1 - win_l else 0;
+                const khi: usize = if (win_r == 0) t else @min(t + win_r - 1, T - 1);
+                const nk = khi - klo + 1;
+                const sc = scores[0..nk];
+                const qseg = qkv[t * 3 * d + boff ..][0..dh];
+                for (0..nk) |ki| {
+                    const kk = klo + ki;
+                    const kseg = qkv[kk * 3 * d + d + boff ..][0..dh];
+                    sc[ki] = dispatch.dotF32(qseg, kseg) * scale;
+                }
+                dispatch.softmaxInPlace(sc);
+                const oseg = abuf[t * d + boff ..][0..dh];
+                for (0..nk) |ki| {
+                    const kk = klo + ki;
+                    const vseg = qkv[kk * 3 * d + 2 * d + boff ..][0..dh];
+                    const wgt = sc[ki];
+                    for (0..dh) |j| oseg[j] += wgt * vseg[j];
+                }
+            }
+        }
+        dispatch.matMulPar(abuf, d, d, layer.self_attn.o_w, null, tmp, th);
+        dispatch.addInPlace(x, tmp);
+        dispatch.layerNormRows(hn, x, layer.ln2_w, null, @floatCast(cfg.enc_eps), d, th);
+        dispatch.matMulPar(hn, d, ff, layer.fc1_w, layer.fc1_b, fbuf, th);
+        dispatch.geluInPlace(fbuf);
+        dispatch.matMulPar(fbuf, ff, d, layer.fc2_w, layer.fc2_b, tmp, th);
+        dispatch.addInPlace(x, tmp);
+    }
+    const ln_out = alloc.alloc(f32, T * d) catch return error.OutOfMemory;
+    dispatch.layerNormRows(ln_out, x, self.enc_ln_w, null, @floatCast(cfg.enc_eps), d, th);
+    // Decoder-side learned encoder position embedding (added by the
+    // reference decoder before cross-attention; equivalent here).
+    const pe_rows = self.pos_emb.len / d;
+    if (T > pe_rows) return error.DimensionMismatch;
+    for (0..T * d) |i| ln_out[i] += self.pos_emb[i];
+    return .{ .data = ln_out, .len = T };
+}
+
 fn encode(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []const f32, threads: u32) LoadError!EncOut {
+    if (self.cfg.streaming) return encodeStreaming(self, alloc, samples, threads);
     const cfg = self.cfg;
     const d: usize = cfg.d_model;
     const H: usize = cfg.encoder_heads;

@@ -139,6 +139,19 @@ pub const MoonshineCfg = struct {
     pad_id: u32 = 2,
     enc_eps: f64 = 1e-5,
     dec_eps: f64 = 1e-5,
+    /// Streaming variant (transformers `moonshine_streaming`): waveform
+    /// embedder frontend, sliding-window encoder attention without RoPE,
+    /// learned decoder-side encoder pos_emb. Non-streaming models keep the
+    /// waveform conv frontend + full attention with encoder RoPE.
+    streaming: bool = false,
+    /// Samples per encoder frame (sample_rate * frame_ms / 1000); 80 for
+    /// the streaming-tiny model (16 kHz, 5 ms frames).
+    frame_len: u32 = 0,
+    /// Per-encoder-layer sliding window (left, right) distances: a query
+    /// at position t may attend keys k with -(right-1) <= t-k < left when
+    /// t >= k, resp. t-k > -right when t < k. Sized for tiny/small models.
+    enc_window_left: [24]u32 = @splat(0),
+    enc_window_right: [24]u32 = @splat(0),
 };
 
 pub const ZipCfg = struct {
@@ -239,7 +252,7 @@ pub fn detectFamily(root: json.Value) Family {
         if (std.mem.indexOf(u8, s, "nemotron") != null) return .nemotron_asr;
         if (std.mem.eql(u8, s, "sensevoice")) return .sensevoice;
         if (std.mem.indexOf(u8, s, "FunASRNano") != null or std.mem.indexOf(u8, s, "fun_asr_nano") != null) return .fun_asr_nano;
-        if (std.mem.eql(u8, s, "moonshine")) return .moonshine;
+        if (std.mem.indexOf(u8, s, "moonshine") != null) return .moonshine;
         if (std.mem.indexOf(u8, s, "onnx") != null) return .xasr_onnx;
         if (std.mem.indexOf(u8, s, "x-asr") != null or std.mem.indexOf(u8, s, "x_asr") != null) return .xasr_onnx;
         if (std.mem.indexOf(u8, s, "zipformer") != null) return .zipformer;
@@ -426,23 +439,71 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             cfg.frontend.n_mels = cfg.fun_asr.n_mels;
         },
         .moonshine => {
-            cfg.moonshine = .{
-                .d_model = try uintField(root, "hidden_size", 0),
-                .encoder_layers = try uintField(root, "encoder_num_hidden_layers", 0),
-                .decoder_layers = try uintField(root, "decoder_num_hidden_layers", 0),
-                .encoder_heads = try uintField(root, "encoder_num_attention_heads", 0),
-                .decoder_heads = try uintField(root, "decoder_num_attention_heads", 0),
-                .encoder_kv_heads = try uintField(root, "encoder_num_key_value_heads", 0),
-                .decoder_kv_heads = try uintField(root, "decoder_num_key_value_heads", 0),
-                .intermediate = try uintField(root, "intermediate_size", 0),
-                .vocab_size = try uintField(root, "vocab_size", 0),
-                .max_position_embeddings = try uintField(root, "max_position_embeddings", 194),
-                .rope_theta = floatField(root, "rope_theta", 10000),
-                .partial_rotary_factor = floatField(root, "partial_rotary_factor", 1.0),
-                .bos_id = try uintField(root, "bos_token_id", 1),
-                .eos_id = try uintField(root, "eos_token_id", 2),
-                .pad_id = try uintField(root, "pad_token_id", 2),
-            };
+            if (subObj(root, "encoder_config")) |ec| {
+                // Streaming layout: encoder knobs live in encoder_config,
+                // decoder knobs at the root, RoPE settings nested under
+                // rope_parameters. frame_len derives from
+                // sample_rate * frame_ms.
+                var ms: MoonshineCfg = .{
+                    .streaming = true,
+                    .d_model = try uintAny(ec, &.{"hidden_size"}, try uintField(root, "hidden_size", 0)),
+                    .encoder_layers = try uintAny(ec, &.{"num_hidden_layers"}, 0),
+                    .decoder_layers = try uintField(root, "num_hidden_layers", 0),
+                    .encoder_heads = try uintAny(ec, &.{"num_attention_heads"}, 0),
+                    .decoder_heads = try uintField(root, "num_attention_heads", 0),
+                    .encoder_kv_heads = try uintAny(ec, &.{"num_key_value_heads"}, 0),
+                    .decoder_kv_heads = try uintField(root, "num_key_value_heads", 0),
+                    .intermediate = try uintField(root, "intermediate_size", 0),
+                    .vocab_size = try uintField(root, "vocab_size", 0),
+                    .max_position_embeddings = try uintField(root, "max_position_embeddings", 4096),
+                    .bos_id = try uintField(root, "bos_token_id", 1),
+                    .eos_id = try uintField(root, "eos_token_id", 2),
+                    .pad_id = try uintField(root, "pad_token_id", 0),
+                };
+                const rp = subObj(root, "rope_parameters") orelse root;
+                ms.rope_theta = floatField(rp, "rope_theta", 10000);
+                ms.partial_rotary_factor = floatField(rp, "partial_rotary_factor", 1.0);
+                const sr = @max(floatField(ec, "sample_rate", 16000), 1);
+                const frame_ms = floatField(ec, "frame_ms", 0);
+                ms.frame_len = @intFromFloat(@round(sr * frame_ms / 1000.0));
+                if (ms.frame_len == 0 or ms.encoder_layers > ms.enc_window_left.len) return error.InvalidConfig;
+                if (ec.get("sliding_windows")) |sw| {
+                    if (sw.* == .array) {
+                        for (sw.array, 0..) |pair, i| {
+                            if (i >= ms.enc_window_left.len) break;
+                            if (pair == .array and pair.array.len >= 2) {
+                                const l = pair.array[0].asInt() orelse 0;
+                                const r = pair.array[1].asInt() orelse 0;
+                                ms.enc_window_left[i] = @intCast(@max(l, 0));
+                                ms.enc_window_right[i] = @intCast(@max(r, 0));
+                            }
+                        }
+                    }
+                }
+                if (try uintAny(ec, &.{"head_dim"}, 0) != 0 or try uintField(root, "head_dim", 0) != 0) {
+                    const hd = try uintAny(ec, &.{"head_dim"}, try uintField(root, "head_dim", 0));
+                    if (ms.encoder_heads != 0 and ms.d_model / ms.encoder_heads != hd) return error.InvalidConfig;
+                }
+                cfg.moonshine = ms;
+            } else {
+                cfg.moonshine = .{
+                    .d_model = try uintField(root, "hidden_size", 0),
+                    .encoder_layers = try uintField(root, "encoder_num_hidden_layers", 0),
+                    .decoder_layers = try uintField(root, "decoder_num_hidden_layers", 0),
+                    .encoder_heads = try uintField(root, "encoder_num_attention_heads", 0),
+                    .decoder_heads = try uintField(root, "decoder_num_attention_heads", 0),
+                    .encoder_kv_heads = try uintField(root, "encoder_num_key_value_heads", 0),
+                    .decoder_kv_heads = try uintField(root, "decoder_num_key_value_heads", 0),
+                    .intermediate = try uintField(root, "intermediate_size", 0),
+                    .vocab_size = try uintField(root, "vocab_size", 0),
+                    .max_position_embeddings = try uintField(root, "max_position_embeddings", 194),
+                    .rope_theta = floatField(root, "rope_theta", 10000),
+                    .partial_rotary_factor = floatField(root, "partial_rotary_factor", 1.0),
+                    .bos_id = try uintField(root, "bos_token_id", 1),
+                    .eos_id = try uintField(root, "eos_token_id", 2),
+                    .pad_id = try uintField(root, "pad_token_id", 2),
+                };
+            }
             if (cfg.moonshine.encoder_kv_heads == 0) cfg.moonshine.encoder_kv_heads = cfg.moonshine.encoder_heads;
             if (cfg.moonshine.decoder_kv_heads == 0) cfg.moonshine.decoder_kv_heads = cfg.moonshine.decoder_heads;
             if (cfg.moonshine.d_model == 0 or cfg.moonshine.encoder_layers == 0 or cfg.moonshine.decoder_layers == 0 or cfg.moonshine.encoder_heads == 0 or cfg.moonshine.decoder_heads == 0 or cfg.moonshine.vocab_size == 0 or cfg.moonshine.intermediate == 0) return error.InvalidConfig;
@@ -823,6 +884,26 @@ test "nemotron and sensevoice config parsing" {
     try std.testing.expectEqual(@as(u32, 512), y.sensevoice.output_size);
     try std.testing.expectEqual(@as(u32, 560), y.sensevoice.input_size);
     try std.testing.expectEqual(@as(u32, 160), y.frontend.hop);
+}
+
+test "moonshine streaming config parsing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try parseConfig(a,
+        \\{"model_type":"moonshine_streaming","hidden_size":320,"num_hidden_layers":6,"num_attention_heads":8,"num_key_value_heads":8,"head_dim":40,"intermediate_size":1280,"vocab_size":32768,"max_position_embeddings":4096,"bos_token_id":1,"eos_token_id":2,"pad_token_id":0,"rope_parameters":{"partial_rotary_factor":0.8,"rope_theta":10000.0,"rope_type":"default"},"encoder_config":{"hidden_size":320,"intermediate_size":1280,"num_attention_heads":8,"num_hidden_layers":6,"num_key_value_heads":8,"head_dim":40,"frame_ms":5.0,"sample_rate":16000,"sliding_windows":[[16,4],[16,4],[16,0],[16,0],[16,4],[16,4]]}}
+    );
+    try std.testing.expectEqual(Family.moonshine, m.family);
+    try std.testing.expectEqual(true, m.moonshine.streaming);
+    try std.testing.expectEqual(@as(u32, 320), m.moonshine.d_model);
+    try std.testing.expectEqual(@as(u32, 6), m.moonshine.encoder_layers);
+    try std.testing.expectEqual(@as(u32, 6), m.moonshine.decoder_layers);
+    try std.testing.expectEqual(@as(u32, 80), m.moonshine.frame_len);
+    try std.testing.expectEqual(@as(u32, 0), m.moonshine.pad_id);
+    try std.testing.expectEqual(@as(u32, 16), m.moonshine.enc_window_left[0]);
+    try std.testing.expectEqual(@as(u32, 4), m.moonshine.enc_window_right[0]);
+    try std.testing.expectEqual(@as(u32, 0), m.moonshine.enc_window_right[2]);
+    try std.testing.expectEqual(@as(f64, 0.8), m.moonshine.partial_rotary_factor);
 }
 
 test "fun_asr_nano yaml parsing" {
