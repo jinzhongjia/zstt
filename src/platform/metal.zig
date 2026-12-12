@@ -5098,6 +5098,143 @@ pub fn nemotronJointGraph(
 }
 
 
+
+pub const OmniasrGraphLayer = struct {
+    ln1_w: []const u8,
+    ln1_b: []const u8,
+    q_w: []const u8,
+    q_b: []const u8,
+    k_w: []const u8,
+    k_b: []const u8,
+    v_w: []const u8,
+    v_b: []const u8,
+    o_w: []const u8,
+    o_b: []const u8,
+    ln2_w: []const u8,
+    ln2_b: []const u8,
+    fc1_w: []const u8,
+    fc1_b: []const u8,
+    fc2_w: []const u8,
+    fc2_b: []const u8,
+};
+
+/// OmniASR audio transformer encoder (pre-norm layers) as one Metal graph.
+/// Input `x` is the projected waveform frontend output [tokens][d] with the
+/// convolutional positional embedding already added.
+pub fn omniasrEncoderGraph(
+    alloc: std.mem.Allocator,
+    x: []const f32,
+    layers: []const OmniasrGraphLayer,
+    final_ln_w: []const u8,
+    final_ln_b: []const u8,
+    tokens: usize,
+    d: usize,
+    heads: usize,
+    ff: usize,
+    eps: f32,
+    wkind: u32,
+    out: []f32,
+) bool {
+    const gemmFn: *const fn (*MTLComputeCommandEncoder, *Gpu, MetalBuf, usize, MetalBuf, usize, usize, usize, usize) void = switch (wkind) {
+        0 => graphGemm,
+        1 => graphGemmBf16,
+        else => graphGemmF16,
+    };
+    if (!supported or layers.len == 0 or tokens == 0 or x.len != tokens * d or out.len != tokens * d) return false;
+    if (d == 0 or heads == 0 or d % heads != 0) return false;
+    const dh = d / heads;
+    if (dh == 0 or dh > 256 or dh % 2 != 0) return false;
+    const blk: usize = @min(512, @max(32, (64 * 1024 * 1024) / @max(heads * tokens * 4, 1)));
+    const g = getGpu(alloc) orelse return false;
+    lockGpu();
+    defer unlockGpu();
+    const elems = [9]usize{
+        tokens * d,
+        tokens * d,
+        tokens * d,
+        tokens * d,
+        tokens * d,
+        tokens * d,
+        tokens * d,
+        tokens * ff,
+        heads * blk * tokens,
+    };
+    var off: [9]usize = undefined;
+    var cursor: usize = 0;
+    for (0..9) |i| {
+        off[i] = cursor;
+        cursor += align256(elems[i] * 4);
+    }
+    const xoff = off[0];
+    const hoff = off[1];
+    const qoff = off[2];
+    const koff = off[3];
+    const voff = off[4];
+    const attoff = off[5];
+    const tmpoff = off[6];
+    const ffoff = off[7];
+    const scoreoff = off[8];
+    const scratch = getGraphScratch(g, cursor) orelse return false;
+    @memcpy(scratch.mapped[xoff..][0..x.len * 4], std.mem.sliceAsBytes(x));
+
+    const token = poolPush();
+    defer poolPop(token);
+    const cb = g.queue.commandBuffer() orelse return false;
+    const enc = cb.computeCommandEncoder() orelse return false;
+    var npc = GraphParams{ .rows = @intCast(tokens), .cols = @intCast(d), .heads = 0, .dh = 0, .scale = 0, .eps = eps };
+    for (layers) |layer| {
+        const ln1w = getWeightBuffer(g, layer.ln1_w) orelse return false;
+        const ln1b = getBiasBuffer(g, layer.ln1_b, d) orelse return false;
+        const qw = getWeightBuffer(g, layer.q_w) orelse return false;
+        const qb = getBiasBuffer(g, layer.q_b, d) orelse return false;
+        const kw = getWeightBuffer(g, layer.k_w) orelse return false;
+        const kb = getBiasBuffer(g, layer.k_b, d) orelse return false;
+        const vw = getWeightBuffer(g, layer.v_w) orelse return false;
+        const vb = getBiasBuffer(g, layer.v_b, d) orelse return false;
+        const ow = getWeightBuffer(g, layer.o_w) orelse return false;
+        const ob = getBiasBuffer(g, layer.o_b, d) orelse return false;
+        const ln2w = getWeightBuffer(g, layer.ln2_w) orelse return false;
+        const ln2b = getBiasBuffer(g, layer.ln2_b, d) orelse return false;
+        const fc1 = getWeightBuffer(g, layer.fc1_w) orelse return false;
+        const b1 = getBiasBuffer(g, layer.fc1_b, ff) orelse return false;
+        const fc2 = getWeightBuffer(g, layer.fc2_w) orelse return false;
+        const b2 = getBiasBuffer(g, layer.fc2_b, d) orelse return false;
+        graphLn(enc, g, scratch, xoff, hoff, ln1w, ln1b, &npc);
+        gemmFn(enc, g, scratch, hoff, qw, qoff, tokens, d, d);
+        graphBias(enc, g, scratch, qoff, qb, tokens, d);
+        gemmFn(enc, g, scratch, hoff, kw, koff, tokens, d, d);
+        graphBias(enc, g, scratch, koff, kb, tokens, d);
+        gemmFn(enc, g, scratch, hoff, vw, voff, tokens, d, d);
+        graphBias(enc, g, scratch, voff, vb, tokens, d);
+        {
+            var qs: usize = 0;
+            while (qs < tokens) : (qs += blk) {
+                const bl = @min(blk, tokens - qs);
+                graphAttnFullGqaTiled(enc, g, scratch, qoff + qs * d * 4, koff, voff, scoreoff, attoff + qs * d * 4, tokens, d, heads, dh, blk, bl);
+            }
+        }
+        gemmFn(enc, g, scratch, attoff, ow, tmpoff, tokens, d, d);
+        graphBias(enc, g, scratch, tmpoff, ob, tokens, d);
+        graphAddScaled(enc, g, scratch, xoff, tmpoff, tokens * d, 1.0);
+        graphLn(enc, g, scratch, xoff, hoff, ln2w, ln2b, &npc);
+        gemmFn(enc, g, scratch, hoff, fc1, ffoff, tokens, d, ff);
+        graphBias(enc, g, scratch, ffoff, b1, tokens, ff);
+        graphElement(enc, g.pipeline_gelu, scratch, ffoff, ffoff, tokens, ff, tokens * ff);
+        gemmFn(enc, g, scratch, ffoff, fc2, tmpoff, tokens, ff, d);
+        graphBias(enc, g, scratch, tmpoff, b2, tokens, d);
+        graphAddScaled(enc, g, scratch, xoff, tmpoff, tokens * d, 1.0);
+    }
+    const flw = getWeightBuffer(g, final_ln_w) orelse return false;
+    const flb = getBiasBuffer(g, final_ln_b, d) orelse return false;
+    graphLn(enc, g, scratch, xoff, hoff, flw, flb, &npc);
+    enc.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    if (cb.status() != MTLCommandBufferStatusCompleted) return false;
+    @memcpy(std.mem.sliceAsBytes(out), scratch.mapped[hoff..][0..out.len * 4]);
+    return true;
+}
+
 pub fn cohereEncoderGraph(
     alloc: std.mem.Allocator,
     x: []const f32,

@@ -4,7 +4,7 @@ const dt = @import("dtype.zig");
 
 pub const LoadError = dt.LoadError;
 
-pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, nemotron_asr, parakeet_asr, sensevoice, fun_asr_nano, moonshine, zipformer, xasr_onnx, unknown };
+pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, nemotron_asr, parakeet_asr, omniasr_ctc, sensevoice, fun_asr_nano, moonshine, zipformer, xasr_onnx, unknown };
 
 pub const FrontendCfg = struct {
     sample_rate: u32 = 16000,
@@ -115,6 +115,22 @@ pub const ParakeetCfg = struct {
     durations_len: u32 = 5,
 };
 
+/// OmniASR CTC (wav2vec2-style conv frontend + transformer encoder + CTC head).
+pub const OmniasrCfg = struct {
+    hidden: u32 = 0,
+    layers: u32 = 0,
+    heads: u32 = 0,
+    intermediate: u32 = 0,
+    conv_dim: [8]u32 = @splat(0),
+    conv_kernel: [8]u32 = @splat(0),
+    conv_stride: [8]u32 = @splat(0),
+    conv_stages: u32 = 0,
+    pos_groups: u32 = 16,
+    pos_kernel: u32 = 128,
+    vocab_size: u32 = 0,
+    blank_id: u32 = 1,
+};
+
 pub const SenseCfg = struct {
     input_size: u32 = 560,
     output_size: u32 = 512,
@@ -222,6 +238,7 @@ pub const ModelConfig = struct {
     qwen: QwenCfg = .{},
     nemotron: NemotronCfg = .{},
     parakeet: ParakeetCfg = .{},
+    omniasr: OmniasrCfg = .{},
     sensevoice: SenseCfg = .{},
     fun_asr: FunAsrCfg = .{},
     moonshine: MoonshineCfg = .{},
@@ -271,6 +288,7 @@ pub fn detectFamily(root: json.Value) Family {
         if (std.mem.indexOf(u8, s, "qwen3_asr") != null or std.mem.indexOf(u8, s, "Qwen3ASR") != null) return .qwen3_asr;
         if (std.mem.indexOf(u8, s, "nemotron") != null) return .nemotron_asr;
         if (std.mem.indexOf(u8, s, "parakeet") != null) return .parakeet_asr;
+        if (std.mem.indexOf(u8, s, "omniasr") != null) return .omniasr_ctc;
         if (std.mem.eql(u8, s, "sensevoice")) return .sensevoice;
         if (std.mem.indexOf(u8, s, "FunASRNano") != null or std.mem.indexOf(u8, s, "fun_asr_nano") != null) return .fun_asr_nano;
         if (std.mem.indexOf(u8, s, "moonshine") != null) return .moonshine;
@@ -287,6 +305,7 @@ pub fn detectFamily(root: json.Value) Family {
                     if (std.mem.indexOf(u8, s, "Qwen3ASR") != null) return .qwen3_asr;
                     if (std.mem.indexOf(u8, s, "Nemotron") != null) return .nemotron_asr;
                     if (std.mem.indexOf(u8, s, "Parakeet") != null) return .parakeet_asr;
+                    if (std.mem.indexOf(u8, s, "OmniASR") != null) return .omniasr_ctc;
                     if (std.mem.indexOf(u8, s, "FunASRNano") != null) return .fun_asr_nano;
                     if (std.mem.indexOf(u8, s, "Moonshine") != null) return .moonshine;
                     if (std.mem.indexOf(u8, s, "Zipformer") != null) return .zipformer;
@@ -467,6 +486,39 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             }
             if (cfg.parakeet.d_model == 0 or cfg.parakeet.encoder_layers == 0 or cfg.parakeet.encoder_heads == 0 or cfg.parakeet.vocab_size == 0 or cfg.parakeet.decoder_hidden == 0) return error.InvalidConfig;
             cfg.frontend.n_mels = cfg.parakeet.n_mels;
+        },
+        .omniasr_ctc => {
+            const ac = subObj(root, "audio_config") orelse root;
+            var oc: OmniasrCfg = .{
+                .hidden = try uintAny(ac, &.{"hidden_size"}, 0),
+                .layers = try uintAny(ac, &.{"num_hidden_layers"}, 0),
+                .heads = try uintAny(ac, &.{"num_attention_heads"}, 0),
+                .intermediate = try uintAny(ac, &.{"intermediate_size"}, 0),
+                .pos_groups = try uintAny(ac, &.{"num_conv_pos_embedding_groups"}, 16),
+                .pos_kernel = try uintAny(ac, &.{"num_conv_pos_embeddings"}, 128),
+                .vocab_size = try uintField(root, "vocab_size", 0),
+                .blank_id = try uintField(root, "pad_token_id", 1),
+            };
+            const readArr = struct {
+                fn f(v: json.Value, key: []const u8, out: []u32) u32 {
+                    const arr = v.get(key) orelse return 0;
+                    if (arr.* != .array) return 0;
+                    var n: u32 = 0;
+                    for (arr.array) |e| {
+                        if (n >= out.len) break;
+                        const x = e.asInt() orelse continue;
+                        if (x < 0 or x > 1_000_000) continue;
+                        out[n] = @intCast(x);
+                        n += 1;
+                    }
+                    return n;
+                }
+            }.f;
+            oc.conv_stages = readArr(ac, "conv_dim", &oc.conv_dim);
+            _ = readArr(ac, "conv_kernel", &oc.conv_kernel);
+            _ = readArr(ac, "conv_stride", &oc.conv_stride);
+            cfg.omniasr = oc;
+            if (oc.hidden == 0 or oc.layers == 0 or oc.heads == 0 or oc.vocab_size == 0 or oc.conv_stages == 0) return error.InvalidConfig;
         },
         .sensevoice => {
             const sc = subObj(root, "sensevoice_config") orelse root;
