@@ -244,7 +244,8 @@ pub fn inferZipformerConfig(alloc: std.mem.Allocator, table: st.TensorTable) Loa
         } else if (ld.named(lay_b) != null) {
             base = try std.fmt.allocPrint(alloc, "encoder.encoders.{d}.encoder.layers.", .{i});
             const ds_name = std.fmt.allocPrint(alloc, "{s}encoder.encoders.{d}.downsample.bias", .{ prefix, i }) catch return error.OutOfMemory;
-            const ds_view = table.get(ds_name) orelse return error.MissingTensor;
+            const ds_wname = std.fmt.allocPrint(alloc, "{s}encoder.encoders.{d}.downsample.weights", .{ prefix, i }) catch return error.OutOfMemory;
+            const ds_view = table.get(ds_name) orelse table.get(ds_wname) orelse return error.MissingTensor;
             ds = ds_view.dim(0);
             if (ds == 0) return error.DimensionMismatch;
         } else break;
