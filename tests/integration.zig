@@ -573,11 +573,13 @@ test "zipformer preset inference from tensor shapes" {
     try std.testing.expectEqual(@as(u32, 4), cfg.zipformer.pos_head_dim);
     try std.testing.expectEqual(@as(u32, 12), cfg.zipformer.value_head_dim);
     try std.testing.expectEqual(@as(u32, 48), cfg.zipformer.pos_dim);
-    try std.testing.expectEqual(@as(u32, 32), cfg.zipformer.chunk_frames);
+    // chunk_frames=0 is the dynamic-full sentinel (whole sequence one chunk).
+    try std.testing.expectEqual(@as(u32, 0), cfg.zipformer.chunk_frames);
     try std.testing.expectEqual(@as(u32, 256), cfg.zipformer.left_context_frames);
     try std.testing.expectEqual(@as(u32, 1000), cfg.zipformer.vocab_size);
     try std.testing.expect(cfg.zipformer.is_ctc);
     try std.testing.expect(!cfg.zipformer.use_model_avg);
+    try std.testing.expect(cfg.zipformer.use_whisper_features);
 }
 
 test "c abi from memory" {

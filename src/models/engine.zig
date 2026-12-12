@@ -220,12 +220,17 @@ pub fn inferZipformerConfig(alloc: std.mem.Allocator, table: st.TensorTable) Loa
     };
     const ld = Helper{ .alloc = alloc, .table = table, .prefix = prefix };
     var zc = cfgmod.ZipCfg{
-        .chunk_frames = 32,
+        // Icefall offline decode uses chunk_size=-1 (whole sequence); 0 is
+        // the dynamic-full sentinel resolved per stack at encode time.
+        .chunk_frames = 0,
         .left_context_frames = 256,
         .feature_dim = 80,
         .blank_id = 0,
         .context_size = 2,
         .use_model_avg = false,
+        // Raw .pt zipformer2 dumps in the wild (multi-zh XL family) are
+        // trained on Whisper-style features; overridable via config/meta.
+        .use_whisper_features = true,
     };
     var p_rows: [8]usize = @splat(0);
     var q_rows: [8]usize = @splat(0);
@@ -1124,6 +1129,9 @@ if (std.mem.eql(u8, arch, "asr")) {
         // (same tensor naming as icefall checkpoints); decode_chunk_len is in
         // fbank frames, zstt chunk_frames are 50 Hz frames (half rate).
         var cfg = try inferZipformerConfig(alloc, table.*);
+        // X-ASR GGUFs use the Kaldi frontend (verified: Whisper features
+        // produce degenerate loops); keep the preset's Whisper default off.
+        cfg.zipformer.use_whisper_features = false;
         if (ggufInt(parsed, "xasr.encoder.decode_chunk_len")) |v| {
             if (v >= 2) cfg.zipformer.chunk_frames = @intCast(@divTrunc(v, 2));
         }
@@ -1158,9 +1166,10 @@ if (std.mem.eql(u8, arch, "asr")) {
         zc.feature_dim = @intCast(@max(1, getI(parsed, "zstt.feature_dim") orelse 80));
         zc.vocab_size = @intCast(@max(0, getI(parsed, "zstt.vocab_size") orelse 0));
         zc.blank_id = @intCast(@max(0, getI(parsed, "zstt.blank_id") orelse 0));
-        zc.chunk_frames = @intCast(@max(1, getI(parsed, "zstt.chunk_frames") orelse 32));
+        zc.chunk_frames = @intCast(@max(0, getI(parsed, "zstt.chunk_frames") orelse 0));
         zc.left_context_frames = @intCast(@max(0, getI(parsed, "zstt.left_context_frames") orelse 256));
         zc.has_encoder_proj = (getI(parsed, "zstt.has_encoder_proj") orelse 0) != 0;
+        zc.use_whisper_features = (getI(parsed, "zstt.use_whisper_features") orelse 0) != 0;
         zc.is_ctc = (getI(parsed, "zstt.is_ctc") orelse 1) != 0;
         zc.decoder_dim = @intCast(@max(0, getI(parsed, "zstt.decoder_dim") orelse 0));
         zc.joiner_dim = @intCast(@max(0, getI(parsed, "zstt.joiner_dim") orelse 0));
@@ -2833,6 +2842,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.chunk_frames", .v = z.chunk_frames });
         try metas.append(aalloc, .{ .k = "zstt.left_context_frames", .v = z.left_context_frames });
         try metas.append(aalloc, .{ .k = "zstt.has_encoder_proj", .v = if (z.has_encoder_proj) 1 else 0 });
+        try metas.append(aalloc, .{ .k = "zstt.use_whisper_features", .v = if (z.use_whisper_features) 1 else 0 });
         try metas.append(aalloc, .{ .k = "zstt.is_ctc", .v = if (z.is_ctc) 1 else 0 });
         try metas.append(aalloc, .{ .k = "zstt.decoder_dim", .v = z.decoder_dim });
         try metas.append(aalloc, .{ .k = "zstt.joiner_dim", .v = z.joiner_dim });
