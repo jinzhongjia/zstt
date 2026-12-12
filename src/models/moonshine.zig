@@ -3,6 +3,7 @@ const dt = @import("../loader/dtype.zig");
 const st = @import("../loader/safetensors.zig");
 const cfgmod = @import("../loader/config.zig");
 const dispatch = @import("../kernels/dispatch.zig");
+const metal = @import("../platform/metal.zig");
 const pool = @import("../kernels/pool.zig");
 const common = @import("common.zig");
 
@@ -287,6 +288,49 @@ fn tanhInPlaceStats(x: []f32, sum: *f64, sumsq: *f64) void {
 
 const EncOut = struct { data: []const f32, len: usize };
 
+fn f32Bytes(x: []const f32) []const u8 {
+    return std.mem.sliceAsBytes(x);
+}
+
+fn validF32Weight(w: dt.TensorView, rows: usize, cols: usize) bool {
+    return w.dtype == .f32 and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * 4;
+}
+
+fn tryMetalEncoder(self: *const MoonshineModel, alloc: std.mem.Allocator, x: []f32, frames: usize, d: usize, ff: usize) bool {
+    if (!metal.supported or self.enc_layers.len == 0) return false;
+    const heads: usize = self.cfg.encoder_heads;
+    if (heads == 0 or d % heads != 0) return false;
+    const glayers = alloc.alloc(metal.MoonshineEncoderGraphLayer, self.enc_layers.len) catch return false;
+    for (self.enc_layers, 0..) |*layer, i| {
+        if (!validF32Weight(layer.self_attn.qkv_w, 3 * d, d) or !validF32Weight(layer.self_attn.o_w, d, d)) return false;
+        if (!validF32Weight(layer.fc1_w, ff, d) or !validF32Weight(layer.fc2_w, d, ff)) return false;
+        glayers[i] = .{
+            .ln1_w = f32Bytes(layer.ln1_w),
+            .qkv_w = layer.self_attn.qkv_w.bytes,
+            .o_w = layer.self_attn.o_w.bytes,
+            .ln2_w = f32Bytes(layer.ln2_w),
+            .fc1_w = layer.fc1_w.bytes,
+            .fc1_b = f32Bytes(layer.fc1_b),
+            .fc2_w = layer.fc2_w.bytes,
+            .fc2_b = f32Bytes(layer.fc2_b),
+        };
+    }
+    return metal.moonshineEncoderF32(
+        alloc,
+        x,
+        glayers,
+        f32Bytes(self.enc_ln_w),
+        frames,
+        d,
+        heads,
+        ff,
+        self.enc_rot_dim,
+        std.mem.sliceAsBytes(self.enc_cos),
+        std.mem.sliceAsBytes(self.enc_sin),
+        @floatCast(self.cfg.enc_eps),
+    );
+}
+
 fn encode(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []const f32, threads: u32) LoadError!EncOut {
     const cfg = self.cfg;
     const d: usize = cfg.d_model;
@@ -329,6 +373,7 @@ fn encode(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []cons
     for (0..T) |t| {
         for (0..d) |j| x[t * d + j] = c3[j * T + t];
     }
+    if (tryMetalEncoder(self, alloc, x, T, d, ff)) return .{ .data = x, .len = T };
 
     const hbuf = alloc.alloc(f32, T * d) catch return error.OutOfMemory;
     const qkv = alloc.alloc(f32, T * 3 * d) catch return error.OutOfMemory;
@@ -384,10 +429,10 @@ fn encode(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []cons
             var q0: usize = 0;
             while (q0 < Tn) : (q0 += QT) {
                 const qt = @min(QT, Tn - q0);
-                const sc_tile = sc[0..qt * Tn];
-                dispatch.matMulPar(qp[q0 * dhn ..][0..qt * dhn], dhn, Tn, kview, null, sc_tile, 1);
+                const sc_tile = sc[0 .. qt * Tn];
+                dispatch.matMulParDynamic(qp[q0 * dhn ..][0 .. qt * dhn], dhn, Tn, kview, null, sc_tile, 1);
                 dispatch.softmaxRowsPar(sc_tile, Tn, 1);
-                dispatch.matMulPar(sc_tile, Tn, dhn, vview, null, oh[q0 * dhn ..][0..qt * dhn], 1);
+                dispatch.matMulParDynamic(sc_tile, Tn, dhn, vview, null, oh[q0 * dhn ..][0 .. qt * dhn], 1);
             }
             for (0..Tn) |t| {
                 for (0..dhn) |j| ctx.abuf[t * dn + h * dhn + j] = oh[t * dhn + j];
@@ -502,19 +547,58 @@ fn attentionPackedDH(comptime DH: usize, out: []f32, q: []const f32, kk: []const
 /// vector path; reads are sequential per head.
 fn attentionPacked(out: []f32, q: []const f32, kk: []const f32, vv: []const f32, tk: usize, hstride: usize, heads: usize, dh: usize, scores: []f32) void {
     switch (dh) {
-        16 => { attentionPackedDH(16, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        24 => { attentionPackedDH(24, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        32 => { attentionPackedDH(32, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        36 => { attentionPackedDH(36, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        40 => { attentionPackedDH(40, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        48 => { attentionPackedDH(48, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        52 => { attentionPackedDH(52, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        56 => { attentionPackedDH(56, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        64 => { attentionPackedDH(64, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        72 => { attentionPackedDH(72, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        80 => { attentionPackedDH(80, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        96 => { attentionPackedDH(96, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        128 => { attentionPackedDH(128, out, q, kk, vv, tk, hstride, heads, scores); return; },
+        16 => {
+            attentionPackedDH(16, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        24 => {
+            attentionPackedDH(24, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        32 => {
+            attentionPackedDH(32, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        36 => {
+            attentionPackedDH(36, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        40 => {
+            attentionPackedDH(40, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        48 => {
+            attentionPackedDH(48, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        52 => {
+            attentionPackedDH(52, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        56 => {
+            attentionPackedDH(56, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        64 => {
+            attentionPackedDH(64, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        72 => {
+            attentionPackedDH(72, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        80 => {
+            attentionPackedDH(80, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        96 => {
+            attentionPackedDH(96, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        128 => {
+            attentionPackedDH(128, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
         else => {},
     }
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dh)));
@@ -693,7 +777,7 @@ fn matVecDec(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: []f32, t
         dispatch.matVec(w, x, bias, out, threads);
         return;
     }
-    const wf: []const f32 = @alignCast(@ptrCast(w.bytes[0 .. rows * cols * 4]));
+    const wf: []const f32 = @ptrCast(@alignCast(w.bytes[0 .. rows * cols * 4]));
     if (threads >= 4) {
         var ctx = MvCtx{ .w = wf, .cols = cols, .x = x[0..cols], .bias = bias, .out = out };
         pool.parRows(MvCtx, &ctx, rows, threads, mvRow);
@@ -714,6 +798,7 @@ const DecState = struct {
     self_v: []f32,
     cross_k: []f32,
     cross_v: []f32,
+    gpu: ?metal.DecoderBuffers = null,
     pos: usize = 0,
 };
 
@@ -728,8 +813,59 @@ const DecWs = struct {
     scores: []f32,
 };
 
+fn tryMetalDecoderStep(self: *const MoonshineModel, alloc: std.mem.Allocator, stt: *DecState, enc_len: usize, x: []const f32, logits: []f32) bool {
+    if (!metal.supported or self.dec_layers.len == 0) return false;
+    const d: usize = self.cfg.d_model;
+    const ff: usize = self.cfg.intermediate;
+    const heads: usize = self.cfg.decoder_heads;
+    const max_pos: usize = self.cfg.max_position_embeddings;
+    if (heads == 0 or d % heads != 0 or x.len != d) return false;
+    const glayers = alloc.alloc(metal.MoonshineDecoderGraphLayer, self.dec_layers.len) catch return false;
+    for (self.dec_layers, 0..) |*layer, i| {
+        if (!validF32Weight(layer.self_attn.qkv_w, 3 * d, d) or !validF32Weight(layer.self_attn.o_w, d, d)) return false;
+        if (!validF32Weight(layer.cross_attn.q_w, d, d) or !validF32Weight(layer.cross_attn.o_w, d, d)) return false;
+        if (!validF32Weight(layer.fc1_w, 2 * ff, d) or !validF32Weight(layer.fc2_w, d, ff)) return false;
+        glayers[i] = .{
+            .ln1_w = f32Bytes(layer.ln1_w),
+            .qkv_w = layer.self_attn.qkv_w.bytes,
+            .o_w = layer.self_attn.o_w.bytes,
+            .ln2_w = f32Bytes(layer.ln2_w),
+            .cross_q_w = layer.cross_attn.q_w.bytes,
+            .cross_o_w = layer.cross_attn.o_w.bytes,
+            .ln3_w = f32Bytes(layer.ln3_w),
+            .fc1_w = layer.fc1_w.bytes,
+            .fc1_b = f32Bytes(layer.fc1_b),
+            .fc2_w = layer.fc2_w.bytes,
+            .fc2_b = f32Bytes(layer.fc2_b),
+        };
+    }
+    if (!validF32Weight(self.embed, logits.len, d)) return false;
+    return metal.moonshineDecoderStepF32(
+        alloc,
+        x,
+        glayers,
+        f32Bytes(self.dec_ln_w),
+        self.embed.bytes,
+        stt.gpu orelse return false,
+        stt.self_k,
+        stt.self_v,
+        enc_len,
+        max_pos,
+        stt.pos,
+        d,
+        heads,
+        ff,
+        self.dec_rot_dim,
+        std.mem.sliceAsBytes(self.dec_cos),
+        std.mem.sliceAsBytes(self.dec_sin),
+        @floatCast(self.cfg.dec_eps),
+        logits,
+    );
+}
+
 fn decStep(
     self: *const MoonshineModel,
+    alloc: std.mem.Allocator,
     ws: DecWs,
     stt: *DecState,
     enc_len: usize,
@@ -756,7 +892,9 @@ fn decStep(
     const fbuf = ws.fbuf;
     const scores = ws.scores;
     dispatch.copyRow(x, self.embed, token);
+    const metal_decoder_done = tryMetalDecoderStep(self, alloc, stt, enc_len, x, logits);
     for (self.dec_layers, 0..) |*layer, li| {
+        if (metal_decoder_done) break;
         dispatch.layerNorm(h, x, layer.ln1_w, null, @floatCast(cfg.dec_eps));
         matVecDec(layer.self_attn.qkv_w, h, null, qkv, th, helper);
         @memcpy(q, qkv[0..d]);
@@ -790,8 +928,10 @@ fn decStep(
         matVecDec(layer.fc2_w, fbuf[0..ff], layer.fc2_b, tmp, th, helper);
         dispatch.addInPlace(x, tmp);
     }
-    dispatch.layerNorm(x, x, self.dec_ln_w, null, @floatCast(cfg.dec_eps));
-    matVecDec(self.embed, x, null, logits, th, helper);
+    if (!metal_decoder_done) {
+        dispatch.layerNorm(x, x, self.dec_ln_w, null, @floatCast(cfg.dec_eps));
+        matVecDec(self.embed, x, null, logits, th, helper);
+    }
     stt.pos = pos + 1;
 }
 
@@ -823,6 +963,8 @@ pub fn transcribe(
         .cross_k = alloc.alloc(f32, @as(usize, cfg.decoder_layers) * enc.len * d) catch return error.OutOfMemory,
         .cross_v = alloc.alloc(f32, @as(usize, cfg.decoder_layers) * enc.len * d) catch return error.OutOfMemory,
     };
+    stt.gpu = metal.createDecoderBuffers(alloc, stt.cross_k.len * 4, stt.self_k.len * 4);
+    defer if (stt.gpu) |bufs| metal.releaseDecoderBuffers(bufs);
     for (self.dec_layers, 0..) |*layer, li| {
         const kv = alloc.alloc(f32, enc.len * 2 * d) catch return error.OutOfMemory;
         dispatch.matMulPar(enc.data, d, 2 * d, layer.cross_attn.kv_w, null, kv, params.threads);
@@ -836,6 +978,26 @@ pub fn transcribe(
                 @memcpy(cv[(hh * enc.len + t) * dh2 ..][0..dh2], kv[t * 2 * d + d + hh * dh2 ..][0..dh2]);
             }
         }
+    }
+    if (stt.gpu) |bufs| {
+        const gk = alloc.alloc(f32, stt.cross_k.len) catch return error.OutOfMemory;
+        const gv = alloc.alloc(f32, stt.cross_v.len) catch return error.OutOfMemory;
+        const dh2 = self.dec_head_dim;
+        const H2: usize = cfg.decoder_heads;
+        for (0..cfg.decoder_layers) |li| {
+            for (0..H2) |hh| {
+                for (0..enc.len) |t| {
+                    for (0..dh2) |j| {
+                        const packed_off = li * enc.len * d + (hh * enc.len + t) * dh2 + j;
+                        const row_off = li * enc.len * d + t * d + hh * dh2 + j;
+                        gk[row_off] = stt.cross_k[packed_off];
+                        gv[row_off] = stt.cross_v[packed_off];
+                    }
+                }
+            }
+        }
+        _ = metal.writeDecoderBuffer(bufs.cross_k, std.mem.sliceAsBytes(gk));
+        _ = metal.writeDecoderBuffer(bufs.cross_v, std.mem.sliceAsBytes(gv));
     }
     const ws = DecWs{
         .x = alloc.alloc(f32, d) catch return error.OutOfMemory,
@@ -872,7 +1034,7 @@ pub fn transcribe(
     const limit: u32 = @min(params.max_new_tokens, @as(u32, @intCast(max_pos - 1)));
     var step: u32 = 0;
     while (step < limit) : (step += 1) {
-        try decStep(self, ws, &stt, enc.len, next, logits, params.threads, helper_ptr);
+        try decStep(self, alloc, ws, &stt, enc.len, next, logits, params.threads, helper_ptr);
         common.applySuppress(logits, params, step == 0);
         next = common.argmaxPenalty(logits, out_ids.items, params.repetition_penalty);
         if (common.isEos(params.eos_ids, next) or next == cfg.eos_id) break;
