@@ -665,7 +665,9 @@ pub fn loadTokensTxt(alloc: std.mem.Allocator, bytes: []const u8) LoadError!Toke
     }
     tok.byte_bpe = all_byte_bpe;
     for (tokens) |t| {
-        if (t.len >= 2 and t[0] == '<' and t[t.len - 1] == '>') {
+        // Byte-fallback pieces (<0xXX>) are content, not specials: marking
+        // them special makes decodeSkippingSpecials drop the bytes.
+        if (t.len >= 2 and t[0] == '<' and t[t.len - 1] == '>' and parseByteFallback(t) == null) {
             const id = tok.vocab.get(t) orelse continue;
             tok.specials.put(t, id) catch return error.OutOfMemory;
         }
