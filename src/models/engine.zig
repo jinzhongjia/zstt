@@ -1555,7 +1555,12 @@ fn qwenLangName(code: []const u8) []const u8 {
 }
 
 fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenModel, mel: melmod.Mel, lang: []const u8, params: common.DecodeParams, tok: *tokenizer_mod.Tokenizer) ![]const u8 {
+    const encode_t0 = if (params.debug_dump and params.io != null) std.Io.Clock.Timestamp.now(params.io.?, .awake).raw.nanoseconds else 0;
     const enc = try qwen.encodeAudio(m, alloc, mel, params.threads);
+    if (params.debug_dump and params.io != null) {
+        const encode_t1 = std.Io.Clock.Timestamp.now(params.io.?, .awake).raw.nanoseconds;
+        common.dbgPrint("[timing] qwen audio encode {d:.2}ms\n", .{@as(f64, @floatFromInt(encode_t1 - encode_t0)) / 1e6});
+    }
     const hidden: usize = self.config.qwen.hidden_size;
     if (enc.data.len != enc.len * hidden) return error.DimensionMismatch;
     const pad_id = try qwen.audioPadId(tok);
@@ -1597,8 +1602,9 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
             try pushText(&seq, tok, alloc, "<asr_text>");
         }
     }
-    const max_pos: usize = @max(4096, seq.items.len + params.max_new_tokens + 16);
+    const max_pos: usize = seq.items.len + params.max_new_tokens + 16;
     var stt = try qwen.newState(alloc, self.config.qwen, max_pos);
+    defer qwen.releaseState(&stt);
     const vocab: usize = if (self.config.qwen.vocab_size != 0) self.config.qwen.vocab_size else m.embed.dim(0);
     const logits = try alloc.alloc(f32, vocab);
     const xmat = try alloc.alloc(f32, seq.items.len * hidden);
@@ -1612,7 +1618,20 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
             dispatch.copyRow(row, m.embed, tid);
         }
     }
+    const nowNs = struct {
+        fn f(io: std.Io) i128 {
+            return std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
+        }
+    }.f;
+    var t_prev: i128 = 0;
+    if (params.debug_dump and params.io != null) t_prev = nowNs(params.io.?);
     try qwen.llmPrefill(m, alloc, &stt, xmat, params.threads);
+    qwen.syncGpuCacheAfterPrefill(&stt, self.config.qwen);
+    if (params.debug_dump and params.io != null) {
+        const tn = nowNs(params.io.?);
+        common.dbgPrint("[timing] qwen prefill {d:.2}ms\n", .{@as(f64, @floatFromInt(tn - t_prev)) / 1e6});
+        t_prev = tn;
+    }
     {
         const eps: f32 = @floatCast(self.config.qwen.rms_eps);
         const hlast = try alloc.alloc(f32, hidden);
@@ -1637,6 +1656,11 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
         if (hidden > xbuf.len) return error.DimensionMismatch;
         dispatch.copyRow(xbuf[0..hidden], m.embed, next);
         try qwen.llmStep(m, alloc, &stt, xbuf[0..hidden], logits, params.threads);
+        if (params.debug_dump and params.io != null and step < 8) {
+            const tn = nowNs(params.io.?);
+            common.dbgPrint("[timing] qwen step{d} {d:.2}ms\n", .{ step, @as(f64, @floatFromInt(tn - t_prev)) / 1e6 });
+            t_prev = tn;
+        }
     }
     const full = try tok.decode(out_ids.items);
     if (std.mem.indexOf(u8, full, "<asr_text>")) |idx| {

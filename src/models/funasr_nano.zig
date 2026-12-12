@@ -667,6 +667,7 @@ pub fn transcribe(self: *const FunAsrNanoModel, alloc: std.mem.Allocator, mel: m
 
     const max_pos: usize = total + max_new_tokens + 16;
     var stt = try qwen.newState(alloc, self.llm.cfg, max_pos);
+    defer qwen.releaseState(&stt);
     const vocab: usize = self.llm.embed.dim(0);
     const logits = try alloc.alloc(f32, vocab);
 
@@ -680,6 +681,7 @@ pub fn transcribe(self: *const FunAsrNanoModel, alloc: std.mem.Allocator, mel: m
     }
 
     try qwen.llmPrefill(&self.llm, alloc, &stt, xmat, threads);
+    qwen.syncGpuCacheAfterPrefill(&stt, self.llm.cfg);
     {
         const eps: f32 = @floatCast(self.llm.cfg.rms_eps);
         const hlast = try alloc.alloc(f32, hidden);
