@@ -1119,6 +1119,17 @@ if (std.mem.eql(u8, arch, "asr")) {
         applyGgufGenMetas(alloc, parsed, &cfg);
         return cfg;
     }
+    if (std.mem.eql(u8, arch, "XAsrZipformer2")) {
+        // sherpa-onnx X-ASR Zipformer2 GGUF: dims preset-inferred from shapes
+        // (same tensor naming as icefall checkpoints); decode_chunk_len is in
+        // fbank frames, zstt chunk_frames are 50 Hz frames (half rate).
+        var cfg = try inferZipformerConfig(alloc, table.*);
+        if (ggufInt(parsed, "xasr.encoder.decode_chunk_len")) |v| {
+            if (v >= 2) cfg.zipformer.chunk_frames = @intCast(@divTrunc(v, 2));
+        }
+        applyGgufGenMetas(alloc, parsed, &cfg);
+        return cfg;
+    }
     if (std.mem.eql(u8, arch, "zipformer")) {
         var cfg = cfgmod.ModelConfig{ .family = .zipformer, .frontend = .{} };
         var zc = cfgmod.ZipCfg{};

@@ -31,6 +31,9 @@ const ConvModule = struct {
     chunk_w: []const f32,
     chunk_b: []const f32,
     chunk_scale: []const f32,
+    /// GGUF exports store the already-folded per-position scale [c][chunk];
+    /// expanded to the two-half icefall layout at load time.
+    scale_folded: bool = false,
 };
 
 const Layer = struct {
@@ -295,7 +298,33 @@ const Loader = struct {
     }
 };
 
+/// Expand a folded per-position chunk scale [c][chunk] (GGUF export form,
+/// already including the leading 1.0) into the two-half icefall layout
+/// [2][c][kernel] used by convDepthwiseFused.
+fn unfoldChunkScale(alloc: std.mem.Allocator, folded: []const f32, c: usize, chunk: usize, kernel: usize) LoadError![]const f32 {
+    if (folded.len != c * chunk) return error.DimensionMismatch;
+    const out = try alloc.alloc(f32, 2 * c * kernel);
+    @memset(out, 0);
+    for (0..c) |ch| {
+        const S = folded[ch * chunk ..][0..chunk];
+        const a_off = ch * kernel;
+        const b_off = (c + ch) * kernel;
+        if (chunk < kernel) {
+            for (0..chunk) |i| out[a_off + i] = S[i] - 1.0;
+        } else {
+            for (0..chunk) |i| {
+                if (i < kernel) out[a_off + i] = S[i] - 1.0;
+                if (i >= kernel and i >= chunk - kernel) out[b_off + (i - (chunk - kernel))] = S[i] - 1.0;
+            }
+        }
+    }
+    return out;
+}
+
 fn loadConv(ld: Loader, prefix: []const u8) LoadError!ConvModule {
+    const cs_name = try std.fmt.allocPrint(ld.alloc, "{s}.depthwise_conv.chunkwise_conv_scale", .{prefix});
+    const cs_folded_name = try std.fmt.allocPrint(ld.alloc, "{s}.depthwise_conv.chunk_scale", .{prefix});
+    const use_folded = ld.table.get(cs_name) == null and ld.table.get(cs_folded_name) != null;
     return .{
         .in_proj = try ld.linear(try std.fmt.allocPrint(ld.alloc, "{s}.in_proj", .{prefix})),
         .out_proj = try ld.linear(try std.fmt.allocPrint(ld.alloc, "{s}.out_proj", .{prefix})),
@@ -303,7 +332,8 @@ fn loadConv(ld: Loader, prefix: []const u8) LoadError!ConvModule {
         .causal_b = try ld.flt(try std.fmt.allocPrint(ld.alloc, "{s}.depthwise_conv.causal_conv.bias", .{prefix})),
         .chunk_w = try ld.flt(try std.fmt.allocPrint(ld.alloc, "{s}.depthwise_conv.chunkwise_conv.weight", .{prefix})),
         .chunk_b = try ld.flt(try std.fmt.allocPrint(ld.alloc, "{s}.depthwise_conv.chunkwise_conv.bias", .{prefix})),
-        .chunk_scale = try ld.flt(try std.fmt.allocPrint(ld.alloc, "{s}.depthwise_conv.chunkwise_conv_scale", .{prefix})),
+        .chunk_scale = try ld.flt(if (use_folded) cs_folded_name else cs_name),
+        .scale_folded = use_folded,
     };
 }
 
@@ -441,6 +471,16 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         .ctc_w = if (cfg.is_ctc) try ld.view("ctc_output.1.weight") else null,
         .ctc_b = if (cfg.is_ctc) try ld.flt("ctc_output.1.bias") else null,
     };
+    {
+        const stacks_mut: []Stack = @constCast(m.stacks);
+        for (stacks_mut) |*stack| {
+            const layers_mut: []Layer = @constCast(stack.layers);
+            for (layers_mut) |*layer| {
+                if (layer.conv1.scale_folded) layer.conv1.chunk_scale = try unfoldChunkScale(alloc, layer.conv1.chunk_scale, stack.dim, stack.chunk, layer.conv1.chunk_w.len / stack.dim);
+                if (layer.conv2.scale_folded) layer.conv2.chunk_scale = try unfoldChunkScale(alloc, layer.conv2.chunk_scale, stack.dim, stack.chunk, layer.conv2.chunk_w.len / stack.dim);
+            }
+        }
+    }
     if (cfg.has_encoder_proj) {
         if (table.get(try ld.full("encoder_proj.weight")) != null) {
             m.encoder_proj_w = try ld.view("encoder_proj.weight");
