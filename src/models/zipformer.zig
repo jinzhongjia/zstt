@@ -4,6 +4,7 @@ const st = @import("../loader/safetensors.zig");
 const cfgmod = @import("../loader/config.zig");
 const melmod = @import("../frontend/mel.zig");
 const dispatch = @import("../kernels/dispatch.zig");
+const metal = @import("../platform/metal.zig");
 const pool = @import("../kernels/pool.zig");
 const common = @import("common.zig");
 
@@ -30,6 +31,9 @@ const ConvModule = struct {
     chunk_w: []const f32,
     chunk_b: []const f32,
     chunk_scale: []const f32,
+    /// GGUF exports store the already-folded per-position scale [c][chunk];
+    /// expanded to the two-half icefall layout at load time.
+    scale_folded: bool = false,
 };
 
 const Layer = struct {
@@ -294,7 +298,33 @@ const Loader = struct {
     }
 };
 
+/// Expand a folded per-position chunk scale [c][chunk] (GGUF export form,
+/// already including the leading 1.0) into the two-half icefall layout
+/// [2][c][kernel] used by convDepthwiseFused.
+fn unfoldChunkScale(alloc: std.mem.Allocator, folded: []const f32, c: usize, chunk: usize, kernel: usize) LoadError![]const f32 {
+    if (folded.len != c * chunk) return error.DimensionMismatch;
+    const out = try alloc.alloc(f32, 2 * c * kernel);
+    @memset(out, 0);
+    for (0..c) |ch| {
+        const S = folded[ch * chunk ..][0..chunk];
+        const a_off = ch * kernel;
+        const b_off = (c + ch) * kernel;
+        if (chunk < kernel) {
+            for (0..chunk) |i| out[a_off + i] = S[i] - 1.0;
+        } else {
+            for (0..chunk) |i| {
+                if (i < kernel) out[a_off + i] = S[i] - 1.0;
+                if (i >= kernel and i >= chunk - kernel) out[b_off + (i - (chunk - kernel))] = S[i] - 1.0;
+            }
+        }
+    }
+    return out;
+}
+
 fn loadConv(ld: Loader, prefix: []const u8) LoadError!ConvModule {
+    const cs_name = try std.fmt.allocPrint(ld.alloc, "{s}.depthwise_conv.chunkwise_conv_scale", .{prefix});
+    const cs_folded_name = try std.fmt.allocPrint(ld.alloc, "{s}.depthwise_conv.chunk_scale", .{prefix});
+    const use_folded = ld.table.get(cs_name) == null and ld.table.get(cs_folded_name) != null;
     return .{
         .in_proj = try ld.linear(try std.fmt.allocPrint(ld.alloc, "{s}.in_proj", .{prefix})),
         .out_proj = try ld.linear(try std.fmt.allocPrint(ld.alloc, "{s}.out_proj", .{prefix})),
@@ -302,7 +332,8 @@ fn loadConv(ld: Loader, prefix: []const u8) LoadError!ConvModule {
         .causal_b = try ld.flt(try std.fmt.allocPrint(ld.alloc, "{s}.depthwise_conv.causal_conv.bias", .{prefix})),
         .chunk_w = try ld.flt(try std.fmt.allocPrint(ld.alloc, "{s}.depthwise_conv.chunkwise_conv.weight", .{prefix})),
         .chunk_b = try ld.flt(try std.fmt.allocPrint(ld.alloc, "{s}.depthwise_conv.chunkwise_conv.bias", .{prefix})),
-        .chunk_scale = try ld.flt(try std.fmt.allocPrint(ld.alloc, "{s}.depthwise_conv.chunkwise_conv_scale", .{prefix})),
+        .chunk_scale = try ld.flt(if (use_folded) cs_folded_name else cs_name),
+        .scale_folded = use_folded,
     };
 }
 
@@ -360,6 +391,8 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         "model."
     else if (table.get("model_avg.encoder_embed.conv.0.weight") != null)
         "model_avg."
+    else if (table.get("encoder_embed.conv.0.weight") != null)
+        ""
     else
         return error.MissingTensor;
     const ld = Loader{ .alloc = alloc, .table = table, .prefix = prefix };
@@ -376,12 +409,20 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
                 std.fmt.allocPrint(alloc, "encoder.encoders.{d}.layers.{d}", .{ i, j }) catch return error.OutOfMemory;
             layers[j] = try loadLayer(ld, base);
         }
-        const ds_bias = if (ds > 1) try ld.flt(std.fmt.allocPrint(alloc, "encoder.encoders.{d}.downsample.bias", .{i}) catch return error.OutOfMemory) else &.{};
         const ds_w = alloc.alloc(f32, ds) catch return error.OutOfMemory;
         if (ds > 1) {
-            var sum: f32 = 0;
-            for (ds_bias) |v| sum += @exp(v);
-            for (0..ds) |g| ds_w[g] = @exp(ds_bias[g]) / sum;
+            const bias_name = std.fmt.allocPrint(alloc, "encoder.encoders.{d}.downsample.bias", .{i}) catch return error.OutOfMemory;
+            if (table.get(try ld.full(bias_name)) != null) {
+                const ds_bias = try ld.flt(bias_name);
+                var sum: f32 = 0;
+                for (ds_bias) |v| sum += @exp(v);
+                for (0..ds) |g| ds_w[g] = @exp(ds_bias[g]) / sum;
+            } else {
+                // GGUF exports store post-softmax downsample weights directly.
+                const wts = try ld.flt(std.fmt.allocPrint(alloc, "encoder.encoders.{d}.downsample.weights", .{i}) catch return error.OutOfMemory);
+                if (wts.len < ds) return error.DimensionMismatch;
+                @memcpy(ds_w, wts[0..ds]);
+            }
         } else ds_w[0] = 1;
         stacks[i] = .{
             .layers = layers,
@@ -393,14 +434,18 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
             .ds_w = ds_w,
             .out_bypass = if (ds > 1) try ld.flt(std.fmt.allocPrint(alloc, "encoder.encoders.{d}.out_combiner.bypass_scale", .{i}) catch return error.OutOfMemory) else &.{},
         };
-        if (stacks[i].chunk == 0) return error.InvalidConfig;
+        // chunk==0 is the dynamic-full sentinel (see effChunk), not an error.
     }
-    const final_bias = try ld.flt("encoder.downsample_output.bias");
     const final_w = alloc.alloc(f32, 2) catch return error.OutOfMemory;
-    {
+    if (table.get(try ld.full("encoder.downsample_output.bias")) != null) {
+        const final_bias = try ld.flt("encoder.downsample_output.bias");
         var sum: f32 = 0;
         for (final_bias[0..2]) |v| sum += @exp(v);
         for (0..2) |g| final_w[g] = @exp(final_bias[g]) / sum;
+    } else {
+        const wts = try ld.flt("encoder.downsample_output.weights");
+        if (wts.len < 2) return error.DimensionMismatch;
+        @memcpy(final_w, wts[0..2]);
     }
     const norm_log = try ld.flt("encoder_embed.out_norm.log_scale");
     var m = ZipformerModel{
@@ -426,6 +471,16 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         .ctc_w = if (cfg.is_ctc) try ld.view("ctc_output.1.weight") else null,
         .ctc_b = if (cfg.is_ctc) try ld.flt("ctc_output.1.bias") else null,
     };
+    {
+        const stacks_mut: []Stack = @constCast(m.stacks);
+        for (stacks_mut) |*stack| {
+            const layers_mut: []Layer = @constCast(stack.layers);
+            for (layers_mut) |*layer| {
+                if (layer.conv1.scale_folded) layer.conv1.chunk_scale = try unfoldChunkScale(alloc, layer.conv1.chunk_scale, stack.dim, stack.chunk, layer.conv1.chunk_w.len / stack.dim);
+                if (layer.conv2.scale_folded) layer.conv2.chunk_scale = try unfoldChunkScale(alloc, layer.conv2.chunk_scale, stack.dim, stack.chunk, layer.conv2.chunk_w.len / stack.dim);
+            }
+        }
+    }
     if (cfg.has_encoder_proj) {
         if (table.get(try ld.full("encoder_proj.weight")) != null) {
             m.encoder_proj_w = try ld.view("encoder_proj.weight");
@@ -439,8 +494,20 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         if (cfg.decoder_dim == 0 or cfg.joiner_dim == 0 or cfg.context_size == 0) return error.InvalidConfig;
         m.dec_embed = try ld.view("decoder.embedding.weight");
         m.dec_conv_w = try ld.flt("decoder.conv.weight");
-        m.dec_proj_w = try ld.view("joiner.decoder_proj.weight");
-        m.dec_proj_b = try ld.flt("joiner.decoder_proj.bias");
+        if (table.get(try ld.full("joiner.decoder_proj.weight")) != null) {
+            m.dec_proj_w = try ld.view("joiner.decoder_proj.weight");
+            m.dec_proj_b = try ld.flt("joiner.decoder_proj.bias");
+        } else if (cfg.decoder_dim == cfg.joiner_dim and cfg.decoder_dim > 0) {
+            // sherpa X-ASR GGUF export: no decoder projection (dims already match).
+            const jd: usize = cfg.joiner_dim;
+            const ident = try alloc.alloc(f32, jd * jd);
+            @memset(ident, 0);
+            for (0..jd) |j| ident[j * jd + j] = 1.0;
+            m.dec_proj_w = .{ .bytes = std.mem.sliceAsBytes(ident), .dtype = .f32, .shape = .{ jd, jd, 0, 0 }, .ndim = 2 };
+            const zb = try alloc.alloc(f32, jd);
+            @memset(zb, 0);
+            m.dec_proj_b = zb;
+        } else return error.MissingTensor;
         m.join_out_w = try ld.view("joiner.output_linear.weight");
         m.join_out_b = try ld.flt("joiner.output_linear.bias");
     }
@@ -756,6 +823,14 @@ const LayerDims = struct {
     debug: bool = false,
 };
 
+/// Icefall chunk semantics: chunk_size -1 (here: 0) or any size >= seq_len
+/// means the whole sequence is a single chunk. Fixed oversized constants
+/// must not leak into the chunkwise-conv scale computation, whose right-edge
+/// corrections are aligned to the true sequence length.
+fn effChunk(chunk: usize, t: usize) usize {
+    return if (chunk == 0 or chunk > t) t else chunk;
+}
+
 /// Relative-position attention weights, shape [heads][t][t].
 fn attentionWeights(
     alloc: std.mem.Allocator,
@@ -802,9 +877,9 @@ fn attentionWeights(
         }
         const kv = dt.TensorView{ .bytes = std.mem.sliceAsBytes(kh), .dtype = .f32, .shape = .{ t, qhd, 0, 0 }, .ndim = 2 };
         const sc = aw[h * t * t ..][0 .. t * t];
-        dispatch.matMulPar(qh, qhd, t, kv, null, sc, dims.threads);
+        dispatch.matMulParDynamic(qh, qhd, t, kv, null, sc, dims.threads);
         // add relative position scores
-        const chunk = dims.chunk;
+        const chunk = effChunk(dims.chunk, t);
         const left_chunks = dims.left / chunk;
 
         for (0..t) |ti| {
@@ -849,7 +924,7 @@ fn selfAttention(
             for (0..vhd) |d| vh[d * t + j] = v[j * V + h * vhd + d];
         }
         const wv = dt.TensorView{ .bytes = std.mem.sliceAsBytes(vh), .dtype = .f32, .shape = .{ vhd, t, 0, 0 }, .ndim = 2 };
-        dispatch.matMulPar(aw[h * t * t ..][0 .. t * t], t, vhd, wv, null, oh, dims.threads);
+        dispatch.matMulParDynamic(aw[h * t * t ..][0 .. t * t], t, vhd, wv, null, oh, dims.threads);
         for (0..t) |i| {
             for (0..vhd) |d| res[i * V + h * vhd + d] = oh[i * vhd + d];
         }
@@ -910,7 +985,7 @@ fn nonlinAttention(
             for (0..hd) |d| zh[d * t + j] = z[j * hidden + h * hd + d];
         }
         const wz = dt.TensorView{ .bytes = std.mem.sliceAsBytes(zh), .dtype = .f32, .shape = .{ hd, t, 0, 0 }, .ndim = 2 };
-        dispatch.matMulPar(aw0, t, hd, wz, null, oh, dims.threads);
+        dispatch.matMulParDynamic(aw0, t, hd, wz, null, oh, dims.threads);
         for (0..t) |i| {
             for (0..hd) |d| res[i * hidden + h * hd + d] = oh[i * hd + d] * g[i * hidden + h * hd + d];
         }
@@ -1024,7 +1099,7 @@ fn convModule(
     glu(proj, t, c);
     if (dims.debug) dumpStats("conv_glu", proj[0 .. t * c]);
     // to channel-major with left/right padding
-    const chunk = dims.chunk;
+    const chunk = effChunk(dims.chunk, t);
     const right_pad = (chunk - (t % chunk)) % chunk;
     const len = left_pad + t + right_pad;
     const xc = alloc.alloc(f32, c * len) catch return error.OutOfMemory;
@@ -1086,6 +1161,152 @@ fn feedForward(
     linear(mid, dims.t, module.out_proj, out, dims.threads);
 }
 
+
+fn validGraphWeight(w: dt.TensorView, rows: usize, cols: usize, want: dt.DType) bool {
+    const esz: usize = switch (want) {
+        .f32 => 4,
+        .f16, .bf16 => 2,
+        else => return false,
+    };
+    return w.dtype == want and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * esz;
+}
+
+/// Graph weight kind: 0 = f32, 1 = bf16, 2 = f16.
+fn graphWeightKind(w: dt.TensorView) ?struct { kind: u32, want: dt.DType } {
+    return switch (w.dtype) {
+        .f32 => .{ .kind = 0, .want = .f32 },
+        .bf16 => .{ .kind = 1, .want = .bf16 },
+        .f16 => .{ .kind = 2, .want = .f16 },
+        else => null,
+    };
+}
+
+fn linBytes(w: dt.TensorView) []const u8 {
+    return w.bytes;
+}
+
+fn biasBytes(b: ?[]const f32) []const u8 {
+    return if (b) |v| std.mem.sliceAsBytes(v) else &.{};
+}
+
+fn tryMetalStack(self: *const ZipformerModel, alloc: std.mem.Allocator, stack: *const Stack, cur: []const f32, pe_in: []const f32, ct: usize, out: []f32) bool {
+    if (!metal.supported or stack.layers.len == 0 or ct == 0 or ct > 4096) { metal.logFallback("zipformer.stack", "unsupported"); return false; }
+    const cfg = self.cfg;
+    const dim: usize = stack.dim;
+    const heads: usize = stack.heads;
+    const wk = graphWeightKind(stack.layers[0].ff1.in_proj.w) orelse {
+        metal.logFallback("zipformer.stack", "weight-dtype");
+        return false;
+    };
+    const Q = heads * cfg.query_head_dim;
+    const P = heads * cfg.pos_head_dim;
+    const V = heads * cfg.value_head_dim;
+    const hidden = 3 * dim / 4;
+    const glayers = alloc.alloc(metal.ZipformerGraphLayer, stack.layers.len) catch return false;
+    var ff1_0: usize = 0;
+    var ff2_0: usize = 0;
+    var ff3_0: usize = 0;
+    for (stack.layers, 0..) |*layer, i| {
+        const ff1 = layer.ff1.in_proj.w.dim(0);
+        const ff2 = layer.ff2.in_proj.w.dim(0);
+        const ff3 = layer.ff3.in_proj.w.dim(0);
+        if (i == 0) {
+            ff1_0 = ff1;
+            ff2_0 = ff2;
+            ff3_0 = ff3;
+        } else if (ff1 != ff1_0 or ff2 != ff2_0 or ff3 != ff3_0) {
+            metal.logFallback("zipformer.stack", "ff-mismatch");
+            return false;
+        }
+        if (!validGraphWeight(layer.attn_weights.in_proj.w, 2 * Q + P, dim, wk.want)) { metal.logFallback("zipformer.stack", "aw-weight"); return false; }
+        if (!validGraphWeight(layer.attn_weights.linear_pos, P, cfg.pos_dim, wk.want)) { metal.logFallback("zipformer.stack", "linpos-weight"); return false; }
+        if (!validGraphWeight(layer.ff1.in_proj.w, ff1, dim, wk.want) or !validGraphWeight(layer.ff1.out_proj.w, dim, ff1, wk.want)) { metal.logFallback("zipformer.stack", "ff1-weight"); return false; }
+        if (!validGraphWeight(layer.ff2.in_proj.w, ff2, dim, wk.want) or !validGraphWeight(layer.ff2.out_proj.w, dim, ff2, wk.want)) { metal.logFallback("zipformer.stack", "ff2-weight"); return false; }
+        if (!validGraphWeight(layer.ff3.in_proj.w, ff3, dim, wk.want) or !validGraphWeight(layer.ff3.out_proj.w, dim, ff3, wk.want)) { metal.logFallback("zipformer.stack", "ff3-weight"); return false; }
+        if (!validGraphWeight(layer.self_attn1.in_proj.w, V, dim, wk.want) or !validGraphWeight(layer.self_attn1.out_proj.w, dim, V, wk.want)) { metal.logFallback("zipformer.stack", "sa1-weight"); return false; }
+        if (!validGraphWeight(layer.self_attn2.in_proj.w, V, dim, wk.want) or !validGraphWeight(layer.self_attn2.out_proj.w, dim, V, wk.want)) { metal.logFallback("zipformer.stack", "sa2-weight"); return false; }
+        if (!validGraphWeight(layer.nonlin.in_proj.w, 3 * hidden, dim, wk.want) or !validGraphWeight(layer.nonlin.out_proj.w, dim, hidden, wk.want)) { metal.logFallback("zipformer.stack", "nonlin-weight"); return false; }
+        if (!validGraphWeight(layer.conv1.in_proj.w, 2 * dim, dim, wk.want) or !validGraphWeight(layer.conv1.out_proj.w, dim, dim, wk.want)) { metal.logFallback("zipformer.stack", "conv1-weight"); return false; }
+        if (!validGraphWeight(layer.conv2.in_proj.w, 2 * dim, dim, wk.want) or !validGraphWeight(layer.conv2.out_proj.w, dim, dim, wk.want)) { metal.logFallback("zipformer.stack", "conv2-weight"); return false; }
+        glayers[i] = .{
+            .aw_in_w = linBytes(layer.attn_weights.in_proj.w),
+            .aw_in_b = biasBytes(layer.attn_weights.in_proj.b),
+            .linpos_w = linBytes(layer.attn_weights.linear_pos),
+            .sa1_in_w = linBytes(layer.self_attn1.in_proj.w),
+            .sa1_in_b = biasBytes(layer.self_attn1.in_proj.b),
+            .sa1_out_w = linBytes(layer.self_attn1.out_proj.w),
+            .sa1_out_b = biasBytes(layer.self_attn1.out_proj.b),
+            .sa2_in_w = linBytes(layer.self_attn2.in_proj.w),
+            .sa2_in_b = biasBytes(layer.self_attn2.in_proj.b),
+            .sa2_out_w = linBytes(layer.self_attn2.out_proj.w),
+            .sa2_out_b = biasBytes(layer.self_attn2.out_proj.b),
+            .nonlin_in_w = linBytes(layer.nonlin.in_proj.w),
+            .nonlin_in_b = biasBytes(layer.nonlin.in_proj.b),
+            .nonlin_out_w = linBytes(layer.nonlin.out_proj.w),
+            .nonlin_out_b = biasBytes(layer.nonlin.out_proj.b),
+            .ff1_in_w = linBytes(layer.ff1.in_proj.w),
+            .ff1_in_b = biasBytes(layer.ff1.in_proj.b),
+            .ff1_out_w = linBytes(layer.ff1.out_proj.w),
+            .ff1_out_b = biasBytes(layer.ff1.out_proj.b),
+            .ff2_in_w = linBytes(layer.ff2.in_proj.w),
+            .ff2_in_b = biasBytes(layer.ff2.in_proj.b),
+            .ff2_out_w = linBytes(layer.ff2.out_proj.w),
+            .ff2_out_b = biasBytes(layer.ff2.out_proj.b),
+            .ff3_in_w = linBytes(layer.ff3.in_proj.w),
+            .ff3_in_b = biasBytes(layer.ff3.in_proj.b),
+            .ff3_out_w = linBytes(layer.ff3.out_proj.w),
+            .ff3_out_b = biasBytes(layer.ff3.out_proj.b),
+            .conv1_in_w = linBytes(layer.conv1.in_proj.w),
+            .conv1_in_b = biasBytes(layer.conv1.in_proj.b),
+            .conv1_out_w = linBytes(layer.conv1.out_proj.w),
+            .conv1_out_b = biasBytes(layer.conv1.out_proj.b),
+            .conv1_causal_w = std.mem.sliceAsBytes(layer.conv1.causal_w),
+            .conv1_causal_b = std.mem.sliceAsBytes(layer.conv1.causal_b),
+            .conv1_chunk_w = std.mem.sliceAsBytes(layer.conv1.chunk_w),
+            .conv1_chunk_b = std.mem.sliceAsBytes(layer.conv1.chunk_b),
+            .conv1_chunk_scale = std.mem.sliceAsBytes(layer.conv1.chunk_scale),
+            .conv2_in_w = linBytes(layer.conv2.in_proj.w),
+            .conv2_in_b = biasBytes(layer.conv2.in_proj.b),
+            .conv2_out_w = linBytes(layer.conv2.out_proj.w),
+            .conv2_out_b = biasBytes(layer.conv2.out_proj.b),
+            .conv2_causal_w = std.mem.sliceAsBytes(layer.conv2.causal_w),
+            .conv2_causal_b = std.mem.sliceAsBytes(layer.conv2.causal_b),
+            .conv2_chunk_w = std.mem.sliceAsBytes(layer.conv2.chunk_w),
+            .conv2_chunk_b = std.mem.sliceAsBytes(layer.conv2.chunk_b),
+            .conv2_chunk_scale = std.mem.sliceAsBytes(layer.conv2.chunk_scale),
+            .norm_bias = std.mem.sliceAsBytes(layer.norm_bias),
+            .norm_log_scale = layer.norm_log_scale,
+            .bypass_scale = std.mem.sliceAsBytes(layer.bypass_scale),
+            .bypass_mid_scale = std.mem.sliceAsBytes(layer.bypass_mid_scale),
+        };
+    }
+    const ff1 = stack.layers[0].ff1.in_proj.w.dim(0);
+    const ff2 = stack.layers[0].ff2.in_proj.w.dim(0);
+    const ff3 = stack.layers[0].ff3.in_proj.w.dim(0);
+    const ok = metal.zipformerStackGraph(
+        alloc,
+        cur,
+        pe_in,
+        glayers,
+        ct,
+        dim,
+        heads,
+        cfg.query_head_dim,
+        cfg.pos_head_dim,
+        cfg.value_head_dim,
+        ff1,
+        ff2,
+        ff3,
+        effChunk(stack.chunk, ct),
+        stack.left,
+        cfg.pos_dim,
+        wk.kind,
+        out,
+    );
+    if (!ok) metal.logFallback("zipformer.stack", "graph-failed");
+    return ok;
+}
+
 fn encoderLayer(
     alloc: std.mem.Allocator,
     layer: *const Layer,
@@ -1098,7 +1319,9 @@ fn encoderLayer(
     const dbg = dims.debug;
     const aw = alloc.alloc(f32, dims.heads * t * t) catch return error.OutOfMemory;
     try attentionWeights(alloc, layer, x, pe, dims, aw);
-    if (dbg) dumpStats("aw", aw[0 .. dims.heads * t * t]);
+    if (dbg) {
+        dumpStats("aw", aw[0 .. dims.heads * t * t]);
+    }
 
     const src = alloc.alloc(f32, t * c) catch return error.OutOfMemory;
     @memcpy(src, x);
@@ -1232,7 +1455,15 @@ pub fn encodeDebug(self: *const ZipformerModel, alloc: std.mem.Allocator, feats:
             .threads = th,
             .debug = debug and si == 0,
         };
-        for (stack.layers, 0..) |*layer, li| {
+        var used_metal = false;
+        {
+            const mout = try alloc.alloc(f32, ct * dim);
+            if (tryMetalStack(self, alloc, stack, cur, pe, ct, mout)) {
+                cur = mout;
+                used_metal = true;
+            }
+        }
+        if (!used_metal) for (stack.layers, 0..) |*layer, li| {
             var ldims = dims;
             ldims.debug = dims.debug and li == 0;
             cur = try encoderLayer(alloc, layer, cur, pe, ldims);
@@ -1241,7 +1472,7 @@ pub fn encodeDebug(self: *const ZipformerModel, alloc: std.mem.Allocator, feats:
                 const tag = std.fmt.bufPrint(&tag_buf, "s{d}l{d}", .{ si, li }) catch "s?l?";
                 dumpStats(tag, cur);
             }
-        }
+        };
         if (debug) {
             var tag_buf: [32]u8 = undefined;
             const tag = std.fmt.bufPrint(&tag_buf, "stack{d}", .{si}) catch "stack?";
@@ -1328,7 +1559,7 @@ pub fn ctcGreedy(alloc: std.mem.Allocator, ids: []const u32) LoadError![]const u
 // Transducer (RNNT) decode
 // ---------------------------------------------------------------------------
 
-fn decoderStep(self: *const ZipformerModel, ctx: []const u32, out: []f32, tmp: []f32, threads: usize, debug: bool) LoadError!void {
+fn decoderStep(self: *const ZipformerModel, ctx: []const i32, out: []f32, tmp: []f32, threads: usize, debug: bool) LoadError!void {
     const cfg = self.cfg;
     const dd: usize = cfg.decoder_dim;
     const C: usize = cfg.context_size;
@@ -1336,7 +1567,15 @@ fn decoderStep(self: *const ZipformerModel, ctx: []const u32, out: []f32, tmp: [
     const cw = self.dec_conv_w orelse return error.UnsupportedFormat;
     if (tmp.len < dd * C or out.len < dd) return error.DimensionMismatch;
     const e = tmp[0 .. dd * C];
-    for (0..C) |k| dispatch.copyRow(e[k * dd ..][0..dd], emb, ctx[k]);
+    // Negative context ids are left-padding at utterance start: icefall
+    // embeds them as zero vectors (embedding clamp + (y>=0) mask).
+    for (0..C) |k| {
+        if (ctx[k] < 0) {
+            @memset(e[k * dd ..][0..dd], 0);
+        } else {
+            dispatch.copyRow(e[k * dd ..][0..dd], emb, @intCast(ctx[k]));
+        }
+    }
     for (0..dd) |o| {
         const g = o / 4;
         var acc: f32 = 0;
@@ -1367,8 +1606,10 @@ fn transducer(self: *const ZipformerModel, alloc: std.mem.Allocator, enc: EncOut
     const th: usize = params.threads;
     const edim = enc.data.len / enc.len;
     if (edim < jd) return error.DimensionMismatch;
-    const ctx = alloc.alloc(u32, C) catch return error.OutOfMemory;
-    @memset(ctx, cfg.blank_id);
+    const ctx = alloc.alloc(i32, C) catch return error.OutOfMemory;
+    // Icefall initial context: [-1]*(C-1) + [blank] (beam_search.py).
+    for (ctx) |*v| v.* = -1;
+    if (C > 0) ctx[C - 1] = @intCast(cfg.blank_id);
     const dec_tmp = alloc.alloc(f32, dd * C) catch return error.OutOfMemory;
     const dec_out = alloc.alloc(f32, dd) catch return error.OutOfMemory;
     try decoderStep(self, ctx, dec_out, dec_tmp, th, params.debug_dump);
@@ -1405,7 +1646,7 @@ fn transducer(self: *const ZipformerModel, alloc: std.mem.Allocator, enc: EncOut
                 active_len = nl;
             }
             for (1..C) |i| ctx[i - 1] = ctx[i];
-            ctx[C - 1] = best;
+            ctx[C - 1] = @intCast(best);
             try decoderStep(self, ctx, dec_out, dec_tmp, th, false);
         }
     }
@@ -1435,6 +1676,32 @@ pub fn kaldiMelParams(feature_dim: u32) melmod.Params {
     };
 }
 
+/// Whisper-style log-mel setup (OpenAI/knf whisper features): hann periodic
+/// window, no pre-emphasis or DC removal, librosa mel, log10 with the
+/// max-8 clamp and (x+4)/4 normalization (`normalize=true`).
+pub fn whisperMelParams(feature_dim: u32) melmod.Params {
+    return .{
+        .sample_rate = 16000,
+        .n_fft = 400,
+        .hop = 160,
+        .n_mels = feature_dim,
+        .fmin = 0,
+        .fmax = 8000,
+        .win_length = 400,
+        .window_periodic = true,
+        .window_povey = false,
+        .window_hamming = false,
+        .kaldi_mel = false,
+        .snip_edges = false,
+        .pad_mode = .reflect_both,
+        .remove_dc_frame = false,
+        .preemphasis = 0,
+        .input_scale = 1.0,
+        .log_kind = .log10,
+        .normalize = true,
+    };
+}
+
 pub fn transcribe(
     self: *const ZipformerModel,
     alloc: std.mem.Allocator,
@@ -1442,7 +1709,7 @@ pub fn transcribe(
     params: common.DecodeParams,
 ) LoadError![]const u32 {
     const cfg = self.cfg;
-    const p = kaldiMelParams(cfg.feature_dim);
+    const p = if (cfg.use_whisper_features) whisperMelParams(cfg.feature_dim) else kaldiMelParams(cfg.feature_dim);
     const nowNs = struct {
         fn f(io: std.Io) i128 {
             return std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;

@@ -569,13 +569,22 @@ pub fn loadTokenizerJson(alloc: std.mem.Allocator, src: []const u8) LoadError!To
 
     const model = root.get("model") orelse return error.InvalidHeader;
     const vocab_obj = model.get("vocab") orelse return error.InvalidHeader;
-    if (vocab_obj.* != .object) return error.InvalidHeader;
-    for (vocab_obj.object) |f| {
-        const idv = f.value.asInt() orelse return error.InvalidHeader;
-        if (idv < 0) return error.InvalidHeader;
-        const name = try decStr(alloc, f.key);
-        tok.vocab.put(name, @intCast(idv)) catch return error.OutOfMemory;
-    }
+    if (vocab_obj.* == .array) {
+        // Unigram model (e.g. OmniASR): vocab is [[piece, score], ...], id = index.
+        for (vocab_obj.array, 0..) |entry, idx| {
+            if (entry != .array or entry.array.len == 0) return error.InvalidHeader;
+            const piece = entry.array[0].asString() orelse return error.InvalidHeader;
+            const name = try decStr(alloc, piece);
+            tok.vocab.put(name, @intCast(idx)) catch return error.OutOfMemory;
+        }
+    } else if (vocab_obj.* == .object) {
+        for (vocab_obj.object) |f| {
+            const idv = f.value.asInt() orelse return error.InvalidHeader;
+            if (idv < 0) return error.InvalidHeader;
+            const name = try decStr(alloc, f.key);
+            tok.vocab.put(name, @intCast(idv)) catch return error.OutOfMemory;
+        }
+    } else return error.InvalidHeader;
     if (model.get("merges")) |merges| {
         if (merges.* == .array) {
             for (merges.array, 0..) |m, idx| {
@@ -656,7 +665,9 @@ pub fn loadTokensTxt(alloc: std.mem.Allocator, bytes: []const u8) LoadError!Toke
     }
     tok.byte_bpe = all_byte_bpe;
     for (tokens) |t| {
-        if (t.len >= 2 and t[0] == '<' and t[t.len - 1] == '>') {
+        // Byte-fallback pieces (<0xXX>) are content, not specials: marking
+        // them special makes decodeSkippingSpecials drop the bytes.
+        if (t.len >= 2 and t[0] == '<' and t[t.len - 1] == '>' and parseByteFallback(t) == null) {
             const id = tok.vocab.get(t) orelse continue;
             tok.specials.put(t, id) catch return error.OutOfMemory;
         }

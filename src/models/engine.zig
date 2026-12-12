@@ -16,6 +16,8 @@ const whisper = @import("whisper.zig");
 const cohere = @import("cohere_v2.zig");
 const qwen = @import("qwen3_asr.zig");
 const nemotron = @import("nemotron_asr.zig");
+const parakeet = @import("parakeet.zig");
+const omniasr = @import("omniasr.zig");
 const sensevoice = @import("sensevoice.zig");
 const funasr_nano = @import("funasr_nano.zig");
 const moonshine = @import("moonshine.zig");
@@ -25,6 +27,7 @@ const torchzip = @import("../loader/torchzip.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
 const platform = @import("../platform/platform.zig");
 const vulkan = @import("../platform/vulkan.zig");
+const metal = @import("../platform/metal.zig");
 const pool = @import("../kernels/pool.zig");
 
 pub const LoadError = dt.LoadError;
@@ -57,6 +60,8 @@ pub const Engine = struct {
     cohere_model: ?cohere.CohereModel = null,
     qwen_model: ?qwen.QwenModel = null,
     nemotron_model: ?nemotron.NemotronModel = null,
+    parakeet_model: ?parakeet.ParakeetModel = null,
+    omniasr_model: ?omniasr.OmniasrModel = null,
     sensevoice_model: ?sensevoice.SenseVoiceModel = null,
     fun_model: ?funasr_nano.FunAsrNanoModel = null,
     moonshine_model: ?moonshine.MoonshineModel = null,
@@ -118,6 +123,8 @@ fn loadModelStructs(eng: *Engine) LoadError!void {
         .cohere_asr_v2 => eng.cohere_model = try cohere.load(eng.alloc, eng.table, eng.config.cohere),
         .qwen3_asr => eng.qwen_model = try qwen.load(eng.alloc, eng.table, eng.config.qwen),
         .nemotron_asr => eng.nemotron_model = try nemotron.load(eng.alloc, eng.table, eng.config.nemotron),
+        .parakeet_asr => eng.parakeet_model = try parakeet.load(eng.alloc, eng.table, eng.config.parakeet),
+        .omniasr_ctc => eng.omniasr_model = try omniasr.load(eng.alloc, eng.table, eng.config.omniasr),
         .sensevoice => {
             if (eng.config.sensevoice.vocab_size == 0) {
                 eng.config.sensevoice.vocab_size = @intCast(eng.tokenizer.vocabSize());
@@ -213,12 +220,17 @@ pub fn inferZipformerConfig(alloc: std.mem.Allocator, table: st.TensorTable) Loa
     };
     const ld = Helper{ .alloc = alloc, .table = table, .prefix = prefix };
     var zc = cfgmod.ZipCfg{
-        .chunk_frames = 32,
+        // Icefall offline decode uses chunk_size=-1 (whole sequence); 0 is
+        // the dynamic-full sentinel resolved per stack at encode time.
+        .chunk_frames = 0,
         .left_context_frames = 256,
         .feature_dim = 80,
         .blank_id = 0,
         .context_size = 2,
         .use_model_avg = false,
+        // Raw .pt zipformer2 dumps in the wild (multi-zh XL family) are
+        // trained on Whisper-style features; overridable via config/meta.
+        .use_whisper_features = true,
     };
     var p_rows: [8]usize = @splat(0);
     var q_rows: [8]usize = @splat(0);
@@ -237,7 +249,8 @@ pub fn inferZipformerConfig(alloc: std.mem.Allocator, table: st.TensorTable) Loa
         } else if (ld.named(lay_b) != null) {
             base = try std.fmt.allocPrint(alloc, "encoder.encoders.{d}.encoder.layers.", .{i});
             const ds_name = std.fmt.allocPrint(alloc, "{s}encoder.encoders.{d}.downsample.bias", .{ prefix, i }) catch return error.OutOfMemory;
-            const ds_view = table.get(ds_name) orelse return error.MissingTensor;
+            const ds_wname = std.fmt.allocPrint(alloc, "{s}encoder.encoders.{d}.downsample.weights", .{ prefix, i }) catch return error.OutOfMemory;
+            const ds_view = table.get(ds_name) orelse table.get(ds_wname) orelse return error.MissingTensor;
             ds = ds_view.dim(0);
             if (ds == 0) return error.DimensionMismatch;
         } else break;
@@ -275,7 +288,7 @@ pub fn inferZipformerConfig(alloc: std.mem.Allocator, table: st.TensorTable) Loa
     if (stacks == 0) return error.MissingTensor;
     zc.num_stacks = @intCast(stacks);
     // Solve head counts: try standard Zipformer2 head dims first.
-    const candidates = [_][2]u32{ .{ 32, 4 }, .{ 32, 2 }, .{ 16, 4 }, .{ 16, 2 }, .{ 8, 4 }, .{ 8, 2 }, .{ 4, 4 }, .{ 4, 2 }, .{ 32, 1 }, .{ 16, 1 }, .{ 8, 1 }, .{ 4, 1 } };
+    const candidates = [_][2]u32{ .{ 32, 4 }, .{ 32, 2 }, .{ 16, 4 }, .{ 16, 2 }, .{ 8, 4 }, .{ 8, 2 }, .{ 4, 4 }, .{ 4, 2 }, .{ 32, 1 }, .{ 16, 1 }, .{ 8, 1 }, .{ 4, 1 }, .{ 48, 4 }, .{ 48, 2 }, .{ 64, 4 }, .{ 32, 8 }, .{ 48, 8 }, .{ 64, 8 }, .{ 64, 2 }, .{ 64, 1 }, .{ 48, 1 } };
     var solved = false;
     for (candidates) |cand| {
         var ok = true;
@@ -313,11 +326,15 @@ pub fn inferZipformerConfig(alloc: std.mem.Allocator, table: st.TensorTable) Loa
         }
     }
     if (!solved) return error.DimensionMismatch;
-    // Heads: transducer iff joiner tensors present, else CTC.
-    if (ld.view("ctc_output.1.weight")) |cw| {
-        zc.is_ctc = true;
-        zc.vocab_size = @intCast(cw.dim(0));
-        zc.has_encoder_proj = ld.view("encoder_proj.weight") != null;
+    // Heads: transducer iff joiner tensors present, else CTC. (Dual-head
+    // checkpoints carry both; the transducer head is the intended decode.)
+    const has_transducer = ld.view("decoder.embedding.weight") != null and ld.view("joiner.output_linear.weight") != null;
+    if (!has_transducer) {
+        if (ld.view("ctc_output.1.weight")) |cw| {
+            zc.is_ctc = true;
+            zc.vocab_size = @intCast(cw.dim(0));
+            zc.has_encoder_proj = ld.view("encoder_proj.weight") != null;
+        } else return error.MissingTensor;
     } else {
         const emb = ld.view("decoder.embedding.weight") orelse return error.MissingTensor;
         const conv = ld.view("decoder.conv.weight") orelse return error.MissingTensor;
@@ -466,6 +483,8 @@ fn configFromZpack(alloc: std.mem.Allocator, parsed: *const zpack.Parsed) LoadEr
 }
 
 pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, options: Options) LoadError!Engine {
+    metal.setEnabled(options.use_gpu);
+    metal.setDebugEnabled(options.debug_dump);
     vulkan.setEnabled(options.use_gpu);
     var mapped: std.ArrayList(platform.Mapped) = .empty;
     errdefer {
@@ -689,6 +708,8 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
 }
 
 pub fn loadFromMemory(alloc: std.mem.Allocator, config_bytes: []const u8, weights_bytes: []const u8, tokenizer_bytes: []const u8, options: Options) LoadError!Engine {
+    metal.setEnabled(options.use_gpu);
+    metal.setDebugEnabled(options.debug_dump);
     vulkan.setEnabled(options.use_gpu);
     var table = st.TensorTable.init(alloc);
     errdefer table.deinit();
@@ -894,7 +915,65 @@ fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed:
         applyGgufGenMetas(alloc, parsed, &cfg);
         return cfg;
     }
-    if (std.mem.eql(u8, arch, "asr")) {
+        if (std.mem.eql(u8, arch, "parakeet_asr")) {
+        var cfg = cfgmod.ModelConfig{ .family = .parakeet_asr, .frontend = .{} };
+        const ui = struct {
+            fn f(p: *gguf.Parsed, k: []const u8) u32 {
+                const v = ggufInt(p, k) orelse return 0;
+                return if (v < 0) 0 else @intCast(v);
+            }
+        }.f;
+        cfg.parakeet = .{
+            .d_model = ui(parsed, "zstt.d_model"),
+            .encoder_layers = ui(parsed, "zstt.encoder_layers"),
+            .encoder_heads = ui(parsed, "zstt.encoder_heads"),
+            .intermediate = ui(parsed, "zstt.intermediate"),
+            .conv_kernel = if (ggufInt(parsed, "zstt.conv_kernel")) |v| @intCast(v) else 9,
+            .subsample_channels = if (ggufInt(parsed, "zstt.subsample_channels")) |v| @intCast(v) else 256,
+            .n_mels = if (ggufInt(parsed, "zstt.n_mels")) |v| @intCast(v) else 128,
+            .vocab_size = ui(parsed, "zstt.vocab_size"),
+            .blank_id = if (ggufInt(parsed, "zstt.blank_id")) |v| @intCast(@max(v, 0)) else 8192,
+            .decoder_hidden = ui(parsed, "zstt.decoder_hidden"),
+            .decoder_layers = ui(parsed, "zstt.decoder_layers"),
+        };
+        if (ggufIdList(alloc, parsed, "zstt.durations")) |durs| {
+            if (durs.len > 0 and durs.len <= cfg.parakeet.durations.len) {
+                @memcpy(cfg.parakeet.durations[0..durs.len], durs);
+                cfg.parakeet.durations_len = @intCast(durs.len);
+            }
+        }
+        if (cfg.parakeet.d_model == 0 or cfg.parakeet.vocab_size == 0 or cfg.parakeet.decoder_hidden == 0) return error.UnsupportedFormat;
+        cfg.frontend.n_mels = cfg.parakeet.n_mels;
+        applyGgufGenMetas(alloc, parsed, &cfg);
+        return cfg;
+    }
+    if (std.mem.eql(u8, arch, "omniasr_ctc")) {
+        var cfg = cfgmod.ModelConfig{ .family = .omniasr_ctc, .frontend = .{} };
+        const ui = struct {
+            fn f(p: *gguf.Parsed, k: []const u8) u32 {
+                const v = ggufInt(p, k) orelse return 0;
+                return if (v < 0) 0 else @intCast(v);
+            }
+        }.f;
+        cfg.omniasr = .{
+            .hidden = ui(parsed, "zstt.hidden"),
+            .layers = ui(parsed, "zstt.encoder_layers"),
+            .heads = ui(parsed, "zstt.encoder_heads"),
+            .intermediate = ui(parsed, "zstt.intermediate"),
+            .conv_stages = if (ggufInt(parsed, "zstt.conv_stages")) |v| @intCast(@max(v, 0)) else 0,
+            .pos_groups = if (ggufInt(parsed, "zstt.pos_groups")) |v| @intCast(@max(v, 0)) else 16,
+            .pos_kernel = if (ggufInt(parsed, "zstt.pos_kernel")) |v| @intCast(@max(v, 0)) else 128,
+            .vocab_size = ui(parsed, "zstt.vocab_size"),
+            .blank_id = if (ggufInt(parsed, "zstt.blank_id")) |v| @intCast(@max(v, 0)) else 1,
+        };
+        if (ggufIdList(alloc, parsed, "zstt.conv_dim")) |v| @memcpy(cfg.omniasr.conv_dim[0..@min(v.len, cfg.omniasr.conv_dim.len)], v[0..@min(v.len, cfg.omniasr.conv_dim.len)]);
+        if (ggufIdList(alloc, parsed, "zstt.conv_kernel")) |v| @memcpy(cfg.omniasr.conv_kernel[0..@min(v.len, cfg.omniasr.conv_kernel.len)], v[0..@min(v.len, cfg.omniasr.conv_kernel.len)]);
+        if (ggufIdList(alloc, parsed, "zstt.conv_stride")) |v| @memcpy(cfg.omniasr.conv_stride[0..@min(v.len, cfg.omniasr.conv_stride.len)], v[0..@min(v.len, cfg.omniasr.conv_stride.len)]);
+        if (cfg.omniasr.hidden == 0 or cfg.omniasr.vocab_size == 0 or cfg.omniasr.conv_stages == 0) return error.UnsupportedFormat;
+        applyGgufGenMetas(alloc, parsed, &cfg);
+        return cfg;
+    }
+if (std.mem.eql(u8, arch, "asr")) {
         // NeMo-Speech.cpp Nemotron GGUF (general.architecture=asr, asr.* metas).
         var cfg = cfgmod.ModelConfig{ .family = .nemotron_asr, .frontend = .{} };
         const ui = struct {
@@ -1029,8 +1108,33 @@ fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed:
             .pad_id = @intCast(getI(parsed, "zstt.pad_id") orelse 2),
             .rope_theta = ggufFloat(parsed, "zstt.rope_theta") orelse 10000,
             .partial_rotary_factor = ggufFloat(parsed, "zstt.partial_rotary_factor") orelse 1.0,
+            .streaming = (getI(parsed, "zstt.streaming") orelse 0) != 0,
+            .frame_len = @intCast(@max(0, getI(parsed, "zstt.frame_len") orelse 0)),
         };
+        if (cfg.moonshine.streaming) {
+            if (ggufIdList(alloc, parsed, "zstt.enc_sliding")) |wins| {
+                var i: usize = 0;
+                while (i + 1 < wins.len and i / 2 < cfg.moonshine.enc_window_left.len) : (i += 2) {
+                    cfg.moonshine.enc_window_left[i / 2] = wins[i];
+                    cfg.moonshine.enc_window_right[i / 2] = wins[i + 1];
+                }
+            }
+        }
         if (cfg.moonshine.d_model == 0 or cfg.moonshine.encoder_layers == 0 or cfg.moonshine.decoder_layers == 0 or cfg.moonshine.vocab_size == 0 or cfg.moonshine.intermediate == 0) return error.UnsupportedFormat;
+        applyGgufGenMetas(alloc, parsed, &cfg);
+        return cfg;
+    }
+    if (std.mem.eql(u8, arch, "XAsrZipformer2")) {
+        // sherpa-onnx X-ASR Zipformer2 GGUF: dims preset-inferred from shapes
+        // (same tensor naming as icefall checkpoints); decode_chunk_len is in
+        // fbank frames, zstt chunk_frames are 50 Hz frames (half rate).
+        var cfg = try inferZipformerConfig(alloc, table.*);
+        // X-ASR GGUFs use the Kaldi frontend (verified: Whisper features
+        // produce degenerate loops); keep the preset's Whisper default off.
+        cfg.zipformer.use_whisper_features = false;
+        if (ggufInt(parsed, "xasr.encoder.decode_chunk_len")) |v| {
+            if (v >= 2) cfg.zipformer.chunk_frames = @intCast(@divTrunc(v, 2));
+        }
         applyGgufGenMetas(alloc, parsed, &cfg);
         return cfg;
     }
@@ -1062,9 +1166,10 @@ fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed:
         zc.feature_dim = @intCast(@max(1, getI(parsed, "zstt.feature_dim") orelse 80));
         zc.vocab_size = @intCast(@max(0, getI(parsed, "zstt.vocab_size") orelse 0));
         zc.blank_id = @intCast(@max(0, getI(parsed, "zstt.blank_id") orelse 0));
-        zc.chunk_frames = @intCast(@max(1, getI(parsed, "zstt.chunk_frames") orelse 32));
+        zc.chunk_frames = @intCast(@max(0, getI(parsed, "zstt.chunk_frames") orelse 0));
         zc.left_context_frames = @intCast(@max(0, getI(parsed, "zstt.left_context_frames") orelse 256));
         zc.has_encoder_proj = (getI(parsed, "zstt.has_encoder_proj") orelse 0) != 0;
+        zc.use_whisper_features = (getI(parsed, "zstt.use_whisper_features") orelse 0) != 0;
         zc.is_ctc = (getI(parsed, "zstt.is_ctc") orelse 1) != 0;
         zc.decoder_dim = @intCast(@max(0, getI(parsed, "zstt.decoder_dim") orelse 0));
         zc.joiner_dim = @intCast(@max(0, getI(parsed, "zstt.joiner_dim") orelse 0));
@@ -1207,6 +1312,19 @@ fn melParamsFor(self: *Engine) melmod.Params {
             p.log_kind = .ln;
             p.normalize = false;
             p.per_bin_normalize = false;
+        },
+        .omniasr_ctc => {},
+        .parakeet_asr => {
+            p.n_mels = self.config.parakeet.n_mels;
+            p.drop_last_frame = true;
+            p.pad_mode = .zero;
+            p.n_fft = 512;
+            p.win_length = 400;
+            p.window_periodic = false;
+            p.preemphasis = 0.97;
+            p.log_kind = .ln;
+            p.normalize = false;
+            p.per_bin_normalize = true;
         },
         .sensevoice => {
             p.n_mels = self.config.sensevoice.n_mels;
@@ -1454,6 +1572,12 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
         const text = try decodeSkippingSpecials(alloc, &tok, ids);
         return try trimText(result_alloc, text);
     }
+    if (self.config.family == .omniasr_ctc) {
+        const m = &(self.omniasr_model orelse return error.UnsupportedFormat);
+        const ids = try omniasr.transcribe(m, alloc, samples, params.threads);
+        const text = try decodeSkippingSpecials(alloc, &tok, ids);
+        return try trimText(result_alloc, text);
+    }
     if (self.config.family == .zipformer) {
         const m = &(self.zipformer_model orelse return error.UnsupportedFormat);
         const ids = try zipformer.transcribe(m, alloc, samples, params);
@@ -1470,6 +1594,7 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
     const mel = try melmod.computeLogMel(alloc, samples, p);
     var ids: []const u32 = &.{};
     switch (self.config.family) {
+        .omniasr_ctc => return error.UnsupportedFormat, // handled by the waveform branch above
         .whisper => {
             const m = &(self.whisper_model orelse return error.UnsupportedFormat);
             ids = try whisper.transcribe(m, alloc, mel, &tok, lang, params);
@@ -1504,6 +1629,12 @@ fn transcribeSegment(self: *Engine, alloc: std.mem.Allocator, samples: []const f
         .nemotron_asr => {
             const m = &(self.nemotron_model orelse return error.UnsupportedFormat);
             ids = try nemotron.transcribe(m, alloc, mel, lang, params.threads, params.debug_dump);
+            const text = try decodeSkippingSpecials(alloc, &tok, ids);
+            return try trimText(result_alloc, text);
+        },
+        .parakeet_asr => {
+            const m = &(self.parakeet_model orelse return error.UnsupportedFormat);
+            ids = try parakeet.transcribe(m, alloc, mel, params.threads, params.debug_dump);
             const text = try decodeSkippingSpecials(alloc, &tok, ids);
             return try trimText(result_alloc, text);
         },
@@ -1552,7 +1683,12 @@ fn qwenLangName(code: []const u8) []const u8 {
 }
 
 fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenModel, mel: melmod.Mel, lang: []const u8, params: common.DecodeParams, tok: *tokenizer_mod.Tokenizer) ![]const u8 {
+    const encode_t0 = if (params.debug_dump and params.io != null) std.Io.Clock.Timestamp.now(params.io.?, .awake).raw.nanoseconds else 0;
     const enc = try qwen.encodeAudio(m, alloc, mel, params.threads);
+    if (params.debug_dump and params.io != null) {
+        const encode_t1 = std.Io.Clock.Timestamp.now(params.io.?, .awake).raw.nanoseconds;
+        common.dbgPrint("[timing] qwen audio encode {d:.2}ms\n", .{@as(f64, @floatFromInt(encode_t1 - encode_t0)) / 1e6});
+    }
     const hidden: usize = self.config.qwen.hidden_size;
     if (enc.data.len != enc.len * hidden) return error.DimensionMismatch;
     const pad_id = try qwen.audioPadId(tok);
@@ -1594,8 +1730,9 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
             try pushText(&seq, tok, alloc, "<asr_text>");
         }
     }
-    const max_pos: usize = @max(4096, seq.items.len + params.max_new_tokens + 16);
+    const max_pos: usize = seq.items.len + params.max_new_tokens + 16;
     var stt = try qwen.newState(alloc, self.config.qwen, max_pos);
+    defer qwen.releaseState(&stt);
     const vocab: usize = if (self.config.qwen.vocab_size != 0) self.config.qwen.vocab_size else m.embed.dim(0);
     const logits = try alloc.alloc(f32, vocab);
     const xmat = try alloc.alloc(f32, seq.items.len * hidden);
@@ -1609,7 +1746,20 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
             dispatch.copyRow(row, m.embed, tid);
         }
     }
+    const nowNs = struct {
+        fn f(io: std.Io) i128 {
+            return std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
+        }
+    }.f;
+    var t_prev: i128 = 0;
+    if (params.debug_dump and params.io != null) t_prev = nowNs(params.io.?);
     try qwen.llmPrefill(m, alloc, &stt, xmat, params.threads);
+    qwen.syncGpuCacheAfterPrefill(&stt, self.config.qwen);
+    if (params.debug_dump and params.io != null) {
+        const tn = nowNs(params.io.?);
+        common.dbgPrint("[timing] qwen prefill {d:.2}ms\n", .{@as(f64, @floatFromInt(tn - t_prev)) / 1e6});
+        t_prev = tn;
+    }
     {
         const eps: f32 = @floatCast(self.config.qwen.rms_eps);
         const hlast = try alloc.alloc(f32, hidden);
@@ -1634,6 +1784,11 @@ fn transcribeQwen(self: *Engine, alloc: std.mem.Allocator, m: *const qwen.QwenMo
         if (hidden > xbuf.len) return error.DimensionMismatch;
         dispatch.copyRow(xbuf[0..hidden], m.embed, next);
         try qwen.llmStep(m, alloc, &stt, xbuf[0..hidden], logits, params.threads);
+        if (params.debug_dump and params.io != null and step < 8) {
+            const tn = nowNs(params.io.?);
+            common.dbgPrint("[timing] qwen step{d} {d:.2}ms\n", .{ step, @as(f64, @floatFromInt(tn - t_prev)) / 1e6 });
+            t_prev = tn;
+        }
     }
     const full = try tok.decode(out_ids.items);
     if (std.mem.indexOf(u8, full, "<asr_text>")) |idx| {
@@ -1780,6 +1935,12 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
         }),
         .fun_asr_nano => try out.print("n_mels={d} lfr={d}/{d} input={d} win_length={d}\n", .{
             cfg.fun_asr.n_mels, cfg.fun_asr.lfr_m, cfg.fun_asr.lfr_n, cfg.fun_asr.input_size, cfg.fun_asr.win_length,
+        }),
+        .omniasr_ctc => try out.print("hidden={d} enc_layers={d} heads={d} ff={d} conv_stages={d} blank={d} vocab={d}\n", .{
+            cfg.omniasr.hidden, cfg.omniasr.layers, cfg.omniasr.heads, cfg.omniasr.intermediate, cfg.omniasr.conv_stages, cfg.omniasr.blank_id, cfg.omniasr.vocab_size,
+        }),
+        .parakeet_asr => try out.print("d_model={d} enc_layers={d} heads={d} dec_hidden={d} dec_layers={d} blank={d} vocab={d} durations={d}\n", .{
+            cfg.parakeet.d_model, cfg.parakeet.encoder_layers, cfg.parakeet.encoder_heads, cfg.parakeet.decoder_hidden, cfg.parakeet.decoder_layers, cfg.parakeet.blank_id, cfg.parakeet.vocab_size, cfg.parakeet.durations_len,
         }),
         .moonshine => try out.print("d_model={d} enc_layers={d} dec_layers={d} heads={d}/{d} ff={d} vocab={d}\n", .{
             cfg.moonshine.d_model, cfg.moonshine.encoder_layers, cfg.moonshine.decoder_layers, cfg.moonshine.encoder_heads, cfg.moonshine.decoder_heads, cfg.moonshine.intermediate, cfg.moonshine.vocab_size,
@@ -2485,6 +2646,8 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         .cohere_asr_v2 => "cohere_asr_v2",
         .qwen3_asr => "qwen3_asr",
         .nemotron_asr => "nemotron_asr",
+        .parakeet_asr => "parakeet_asr",
+        .omniasr_ctc => "omniasr_ctc",
         .sensevoice => "sensevoice",
         .fun_asr_nano => "funasr_nano",
         .moonshine => "moonshine",
@@ -2576,6 +2739,34 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
             try str_metas.append(aalloc, .{ .k = "zstt.prompt_dict", .v = try aalloc.dupe(u8, buf.items) });
         }
     }
+    if (cfg.family == .parakeet_asr) {
+        try metas.append(aalloc, .{ .k = "zstt.d_model", .v = cfg.parakeet.d_model });
+        try metas.append(aalloc, .{ .k = "zstt.encoder_layers", .v = cfg.parakeet.encoder_layers });
+        try metas.append(aalloc, .{ .k = "zstt.encoder_heads", .v = cfg.parakeet.encoder_heads });
+        try metas.append(aalloc, .{ .k = "zstt.intermediate", .v = cfg.parakeet.intermediate });
+        try metas.append(aalloc, .{ .k = "zstt.conv_kernel", .v = cfg.parakeet.conv_kernel });
+        try metas.append(aalloc, .{ .k = "zstt.subsample_channels", .v = cfg.parakeet.subsample_channels });
+        try metas.append(aalloc, .{ .k = "zstt.n_mels", .v = cfg.parakeet.n_mels });
+        try metas.append(aalloc, .{ .k = "zstt.vocab_size", .v = cfg.parakeet.vocab_size });
+        try metas.append(aalloc, .{ .k = "zstt.blank_id", .v = cfg.parakeet.blank_id });
+        try metas.append(aalloc, .{ .k = "zstt.decoder_hidden", .v = cfg.parakeet.decoder_hidden });
+        try metas.append(aalloc, .{ .k = "zstt.decoder_layers", .v = cfg.parakeet.decoder_layers });
+        try appendIdListStr(aalloc, &str_metas, "zstt.durations", cfg.parakeet.durations[0..cfg.parakeet.durations_len]);
+    }
+    if (cfg.family == .omniasr_ctc) {
+        try metas.append(aalloc, .{ .k = "zstt.hidden", .v = cfg.omniasr.hidden });
+        try metas.append(aalloc, .{ .k = "zstt.encoder_layers", .v = cfg.omniasr.layers });
+        try metas.append(aalloc, .{ .k = "zstt.encoder_heads", .v = cfg.omniasr.heads });
+        try metas.append(aalloc, .{ .k = "zstt.intermediate", .v = cfg.omniasr.intermediate });
+        try metas.append(aalloc, .{ .k = "zstt.conv_stages", .v = cfg.omniasr.conv_stages });
+        try metas.append(aalloc, .{ .k = "zstt.pos_groups", .v = cfg.omniasr.pos_groups });
+        try metas.append(aalloc, .{ .k = "zstt.pos_kernel", .v = cfg.omniasr.pos_kernel });
+        try metas.append(aalloc, .{ .k = "zstt.vocab_size", .v = cfg.omniasr.vocab_size });
+        try metas.append(aalloc, .{ .k = "zstt.blank_id", .v = cfg.omniasr.blank_id });
+        try appendIdListStr(aalloc, &str_metas, "zstt.conv_dim", cfg.omniasr.conv_dim[0..cfg.omniasr.conv_stages]);
+        try appendIdListStr(aalloc, &str_metas, "zstt.conv_kernel", cfg.omniasr.conv_kernel[0..cfg.omniasr.conv_stages]);
+        try appendIdListStr(aalloc, &str_metas, "zstt.conv_stride", cfg.omniasr.conv_stride[0..cfg.omniasr.conv_stages]);
+    }
     if (cfg.family == .sensevoice) {
         try metas.append(aalloc, .{ .k = "zstt.input_size", .v = cfg.sensevoice.input_size });
         try metas.append(aalloc, .{ .k = "zstt.output_size", .v = cfg.sensevoice.output_size });
@@ -2616,6 +2807,17 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.bos_id", .v = cfg.moonshine.bos_id });
         try metas.append(aalloc, .{ .k = "zstt.eos_id", .v = cfg.moonshine.eos_id });
         try metas.append(aalloc, .{ .k = "zstt.pad_id", .v = cfg.moonshine.pad_id });
+        if (cfg.moonshine.streaming) {
+            try metas.append(aalloc, .{ .k = "zstt.streaming", .v = @as(u32, 1) });
+            try metas.append(aalloc, .{ .k = "zstt.frame_len", .v = cfg.moonshine.frame_len });
+            var wins: [48]u32 = @splat(0);
+            const nw = @min(@as(usize, cfg.moonshine.encoder_layers), 24);
+            for (0..nw) |i| {
+                wins[2 * i] = cfg.moonshine.enc_window_left[i];
+                wins[2 * i + 1] = cfg.moonshine.enc_window_right[i];
+            }
+            try appendIdListStr(aalloc, &str_metas, "zstt.enc_sliding", wins[0 .. nw * 2]);
+        }
         try appendFloatStr(aalloc, &str_metas, "zstt.rope_theta", cfg.moonshine.rope_theta);
         try appendFloatStr(aalloc, &str_metas, "zstt.partial_rotary_factor", cfg.moonshine.partial_rotary_factor);
     }
@@ -2640,6 +2842,7 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.chunk_frames", .v = z.chunk_frames });
         try metas.append(aalloc, .{ .k = "zstt.left_context_frames", .v = z.left_context_frames });
         try metas.append(aalloc, .{ .k = "zstt.has_encoder_proj", .v = if (z.has_encoder_proj) 1 else 0 });
+        try metas.append(aalloc, .{ .k = "zstt.use_whisper_features", .v = if (z.use_whisper_features) 1 else 0 });
         try metas.append(aalloc, .{ .k = "zstt.is_ctc", .v = if (z.is_ctc) 1 else 0 });
         try metas.append(aalloc, .{ .k = "zstt.decoder_dim", .v = z.decoder_dim });
         try metas.append(aalloc, .{ .k = "zstt.joiner_dim", .v = z.joiner_dim });

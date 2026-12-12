@@ -5,6 +5,7 @@ const dt = @import("../loader/dtype.zig");
 const pool = @import("pool.zig");
 const cpu = @import("../platform/cpu.zig");
 const vulkan = @import("../platform/vulkan.zig");
+const metal = @import("../platform/metal.zig");
 
 pub const scalar = kern;
 pub const simd = kern;
@@ -71,17 +72,37 @@ pub const GemvJob = struct {
 /// Batch of BF16 GEMVs sharing one activation (e.g. QKV or gate/up): one GPU submission.
 pub fn matVecBatchBf16(jobs: []const GemvJob) bool {
     if (jobs.len == 0 or jobs.len > 8) return false;
+    var mjobs: [8]metal.GemvJob = undefined;
     var vjobs: [8]vulkan.GemvJob = undefined;
     for (jobs, 0..) |job, i| {
         if (job.w.dtype != .bf16) return false;
         if (@as(u128, job.w.dim(0)) * @as(u128, job.w.dim(1)) < (1 << 22)) return false;
         if (job.x.ptr != jobs[0].x.ptr or job.x.len != jobs[0].x.len) return false;
+        mjobs[i] = .{ .x = job.x, .w_bf16 = job.w.bytes, .out = job.out };
         vjobs[i] = .{ .x = job.x, .w_bf16 = job.w.bytes, .out = job.out };
     }
+    if (metal.gemvBf16Batch(std.heap.page_allocator, mjobs[0..jobs.len])) return true;
     return vulkan.gemvBf16Batch(std.heap.page_allocator, vjobs[0..jobs.len]);
 }
 
 pub fn matVec(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: []f32, threads: usize) void {
+    if (((w.dtype == .q8_0 or w.dtype == .q4_0) and w.dim(1) % 32 == 0 or w.dtype == .q4_k and w.dim(1) % 256 == 0) and metal.shouldUseGemv(w.dim(0), w.dim(1))) {
+        const done = if (w.dtype == .q8_0) metal.gemvQ8_0(std.heap.page_allocator, x, w.bytes, out) else if (w.dtype == .q4_0) metal.gemvQ4_0(std.heap.page_allocator, x, w.bytes, out) else metal.gemvQ4K(std.heap.page_allocator, x, w.bytes, out);
+        if (done) {
+            if (bias) |b| {
+                for (0..out.len) |i| out[i] += b[i];
+            }
+            return;
+        }
+    }
+    if (w.dtype == .bf16 and metal.shouldUseGemv(w.dim(0), w.dim(1))) {
+        if (metal.gemvBf16(std.heap.page_allocator, x, w.bytes, out)) {
+            if (bias) |b| {
+                for (0..out.len) |i| out[i] += b[i];
+            }
+            return;
+        }
+    }
     if (w.dtype == .bf16 and vulkan.shouldUseGemv(w.dim(0), w.dim(1))) {
         if (vulkan.gemvBf16(std.heap.page_allocator, x, w.bytes, out)) {
             if (bias) |b| {
@@ -170,8 +191,43 @@ fn packWeight(w: dt.TensorView, k: usize, n: usize) ?[]f32 {
 }
 
 pub fn matMulPar(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, threads: usize) void {
+    matMulParImpl(a, k, n, w, bias, out, threads, false);
+}
+
+/// Same as matMulPar, but the right-hand operand is ephemeral activation data
+/// rather than a persistent model weight. Dynamic BF16 operands use the CPU
+/// path because both GPU backends cache BF16 operands as persistent weights.
+pub fn matMulParDynamic(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, threads: usize) void {
+    matMulParImpl(a, k, n, w, bias, out, threads, true);
+}
+
+fn matMulParImpl(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, threads: usize, dynamic_b: bool) void {
     const rows0 = @divTrunc(out.len, n);
-    if (vulkan.shouldUse(rows0, k, n)) {
+    const quant_metal = !dynamic_b and ((w.dtype == .q8_0 or w.dtype == .q4_0) and k % 32 == 0 or w.dtype == .q4_k and k % 256 == 0);
+    if (((!dynamic_b or w.dtype == .f32) or quant_metal) and metal.shouldUse(rows0, k, n)) {
+        var done = false;
+        if (w.dtype == .f32) {
+            const wf: []align(1) const f32 = @ptrCast(w.bytes[0 .. n * k * 4]);
+            done = if (dynamic_b) metal.gemmDynamic(std.heap.page_allocator, a[0 .. rows0 * k], wf, out[0 .. rows0 * n], rows0, k, n) else metal.gemm(std.heap.page_allocator, a[0 .. rows0 * k], wf, out[0 .. rows0 * n], rows0, k, n);
+        } else if (w.dtype == .bf16) {
+            done = metal.gemmBf16(std.heap.page_allocator, a[0 .. rows0 * k], w.bytes, out[0 .. rows0 * n], rows0, k, n);
+        } else if (w.dtype == .q8_0) {
+            done = metal.gemmQ8_0(std.heap.page_allocator, a[0 .. rows0 * k], w.bytes, out[0 .. rows0 * n], rows0, k, n);
+        } else if (w.dtype == .q4_0) {
+            done = metal.gemmQ4_0(std.heap.page_allocator, a[0 .. rows0 * k], w.bytes, out[0 .. rows0 * n], rows0, k, n);
+        } else if (w.dtype == .q4_k) {
+            done = metal.gemmQ4K(std.heap.page_allocator, a[0 .. rows0 * k], w.bytes, out[0 .. rows0 * n], rows0, k, n);
+        }
+        if (done) {
+            if (bias) |b| {
+                for (0..rows0) |i| {
+                    for (0..n) |j| out[i * n + j] += b[j];
+                }
+            }
+            return;
+        }
+    }
+    if ((!dynamic_b or w.dtype == .f32) and vulkan.shouldUse(rows0, k, n)) {
         var done = false;
         if (w.dtype == .f32) {
             const wf: []align(1) const f32 = @ptrCast(w.bytes[0 .. n * k * 4]);
@@ -407,6 +463,7 @@ pub fn conv2dS2P1Par(out: []f32, inp: []const f32, w: []const f32, cin: usize, c
     const h_out = (h_in + 2 - 3) / 2 + 1;
     const w_out = (w_in + 2 - 3) / 2 + 1;
     const work = @as(u128, cout) * @as(u128, h_out * w_out) * @as(u128, cin) * 9;
+    if (work >= (1 << 24) and metal.conv2dS2P1(std.heap.page_allocator, inp, w, bias, out, cin, cout, h_in, w_in)) return;
     if (work < (1 << 21)) {
         kern.conv2dS2P1(out, inp, w, cin, cout, h_in, w_in, bias);
         return;
@@ -438,6 +495,8 @@ pub fn layerNormRows(out: []f32, inp: []const f32, weight: []const f32, bias: ?[
     pool.parRows(LnRowsCtx, &ctx, rows, threads, lnRowFn);
 }
 pub fn depthwiseConv1d(out: []f32, inp: []const f32, w: []const f32, channels: usize, t_in: usize, kernel: usize, stride: usize, pad: usize, bias: ?[]const f32, t_out: usize) void {
+    const work = @as(u128, channels) * @as(u128, t_out) * @as(u128, kernel);
+    if (work >= (1 << 20) and metal.depthwiseConv1d(std.heap.page_allocator, inp, w, bias, out, channels, t_in, kernel, stride, pad, t_out)) return;
     kern.depthwiseConv1d(out, inp, w, channels, t_in, kernel, stride, pad, bias, t_out);
 }
 pub fn conv2dS2P1(out: []f32, inp: []const f32, w: []const f32, cin: usize, cout: usize, h_in: usize, w_in: usize, bias: ?[]const f32) void {
@@ -704,4 +763,62 @@ test "q8 single-row matmulpar and nonpar matmul match reference" {
         matMul(amat, cols, rows, w, bias, got);
         for (exp, got) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-3);
     }
+}
+
+test "q4_k matvec and matmul match dequantized reference" {
+    const a = std.testing.allocator;
+    // Hand-built Q4_K: d = 1/16, dmin = 0, scale bits 16 (sc = 1.0), min bits 0
+    // (mn = 0), so dequantized values are exactly the nibbles 0..15.
+    const rows: usize = 16384;
+    const cols: usize = 1024;
+    const sbs = cols / 256;
+    const bytes = try a.alloc(u8, rows * sbs * 144);
+    defer a.free(bytes);
+    var rng: u32 = 0x9e3779b9;
+    const nextU = struct {
+        fn f(s: *u32) u32 {
+            s.* = s.* *% 1664525 +% 1013904223;
+            return s.* >> 8;
+        }
+    }.f;
+    for (0..rows * sbs) |sb| {
+        const base = sb * 144;
+        std.mem.writeInt(u16, bytes[base..][0..2], 0x3400, .little); // f16 0.0625
+        std.mem.writeInt(u16, bytes[base + 2 ..][0..2], 0, .little); // dmin = 0
+        var pk: u96 = 0;
+        for (0..8) |g| pk |= @as(u96, 16) << @intCast(g * 6);
+        std.mem.writeInt(u96, bytes[base + 4 ..][0..12], pk, .little);
+        for (0..128) |i| {
+            const lo = nextU(&rng) & 15;
+            const hi = nextU(&rng) & 15;
+            bytes[base + 16 + i] = @intCast(lo | (hi << 4));
+        }
+    }
+    const w = dt.TensorView{ .bytes = bytes, .dtype = .q4_k, .shape = .{ rows, cols, 0, 0 }, .ndim = 2 };
+    const ref = try w.materializeF32(a);
+    defer a.free(ref);
+    const wref = dt.TensorView{ .bytes = std.mem.sliceAsBytes(ref), .dtype = .f32, .shape = .{ rows, cols, 0, 0 }, .ndim = 2 };
+
+    const x = try a.alloc(f32, cols);
+    defer a.free(x);
+    for (x, 0..) |*v, idx| v.* = @cos(@as(f32, @floatFromInt(idx)) * 0.19);
+    const got_mv = try a.alloc(f32, rows);
+    defer a.free(got_mv);
+    const exp_mv = try a.alloc(f32, rows);
+    defer a.free(exp_mv);
+    matVec(w, x, null, got_mv, 4);
+    kern.matVecScalar(wref, x, null, exp_mv);
+    for (exp_mv, got_mv) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-3);
+
+    const mrows: usize = 512;
+    const amat = try a.alloc(f32, mrows * cols);
+    defer a.free(amat);
+    for (amat, 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx)) * 0.11) * 0.5;
+    const got_mm = try a.alloc(f32, mrows * rows);
+    defer a.free(got_mm);
+    const exp_mm = try a.alloc(f32, mrows * rows);
+    defer a.free(exp_mm);
+    matMulPar(amat, cols, rows, w, null, got_mm, 4);
+    kern.matMulScalar(amat, cols, rows, wref, null, exp_mm);
+    for (exp_mm, got_mm) |e, g| try std.testing.expectApproxEqAbs(e, g, 2e-3);
 }

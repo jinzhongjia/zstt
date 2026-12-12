@@ -1,11 +1,11 @@
 # zstt
 
-**zstt** is a pure-Zig, offline speech-to-text engine with no third-party inference engine dependencies. It loads model weights directly, runs optimized CPU kernels with optional Vulkan acceleration, and provides both a CLI and a small C ABI for embedding.
+**zstt** is a pure-Zig, offline speech-to-text engine with no third-party inference engine dependencies. It loads model weights directly, runs optimized CPU kernels with optional native Metal/Vulkan acceleration, and provides both a CLI and a small C ABI for embedding.
 
 ## Highlights
 
 - **Self-contained inference:** no PyTorch, ONNX Runtime, or Python required at runtime.
-- **Fast:** zero-copy weight mapping where supported, SIMD CPU kernels, multithreading, and optional Vulkan GEMM offload.
+- **Fast:** zero-copy weight mapping where supported, SIMD CPU kernels, multithreading, optional native Metal/Vulkan GEMM offload, and graph-level Metal transformer execution for Whisper, Moonshine, SenseVoice/Fun-ASR encoding and Qwen/Fun-ASR decoding.
 - **Portable:** cross-compiles to Windows, macOS, Linux (including static musl), and WebAssembly.
 - **Embeddable:** C ABI with examples for C, Python, Go, and Rust.
 
@@ -81,7 +81,7 @@ Cross-compile targets:
 - `x86_64-linux-musl`, `aarch64-linux-musl`
 - `wasm32-freestanding`, `wasm32-wasi`
 
-Use the standard `-Dtarget` and `-Doptimize` options for cross-compilation and optimization. Project-specific options include `-Dbuild-lib`, `-Denable-avxvnni`, `-Denable-vulkan`, and `-Dwasm-threads`. Vulkan offload is detected at runtime and falls back to CPU on failure; static musl builds are CPU-only.
+Use the standard `-Dtarget` and `-Doptimize` options for cross-compilation and optimization. Project-specific options include `-Dbuild-lib`, `-Denable-avxvnni`, `-Denable-metal`, `-Denable-vulkan`, and `-Dwasm-threads`. Metal is preferred on macOS when available; Vulkan remains the fallback/cross-platform backend. GPU offload is detected at runtime and falls back to CPU on failure; static musl builds are CPU-only.
 
 ## C ABI
 

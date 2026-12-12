@@ -4,6 +4,7 @@ const st = @import("../loader/safetensors.zig");
 const cfgmod = @import("../loader/config.zig");
 const melmod = @import("../frontend/mel.zig");
 const dispatch = @import("../kernels/dispatch.zig");
+const metal = @import("../platform/metal.zig");
 const pool = @import("../kernels/pool.zig");
 const common = @import("common.zig");
 
@@ -221,6 +222,111 @@ pub fn loadEncoder(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg, pr
     };
 }
 
+fn validBf16Sense(w: dt.TensorView, rows: usize, cols: usize) bool {
+    return w.dtype == .bf16 and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * 2;
+}
+
+fn validGraphWeightSense(w: dt.TensorView, rows: usize, cols: usize, want: dt.DType) bool {
+    const esz: usize = switch (want) {
+        .f32 => 4,
+        .f16, .bf16 => 2,
+        else => return false,
+    };
+    return w.dtype == want and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * esz;
+}
+
+/// Graph weight kind: 0 = f32, 1 = bf16, 2 = f16.
+fn graphWeightKindSense(w: dt.TensorView) ?struct { kind: u32, want: dt.DType } {
+    return switch (w.dtype) {
+        .f32 => .{ .kind = 0, .want = .f32 },
+        .bf16 => .{ .kind = 1, .want = .bf16 },
+        .f16 => .{ .kind = 2, .want = .f16 },
+        else => null,
+    };
+}
+
+fn senseF32Bytes(x: []const f32) []const u8 {
+    return std.mem.sliceAsBytes(x);
+}
+
+fn senseGraphLayer(layer: *const SanmLayer, in_dim: usize, want: dt.DType, cfg: Cfg) ?metal.SenseSanmGraphLayer {
+    const d: usize = cfg.output_size;
+    const ff: usize = cfg.linear_units;
+    if (!validGraphWeightSense(layer.qkv_w, 3 * d, in_dim, want) or !validGraphWeightSense(layer.out_w, d, d, want)) return null;
+    if (!validGraphWeightSense(layer.ff1_w, ff, d, want) or !validGraphWeightSense(layer.ff2_w, d, ff, want)) return null;
+    if (layer.qkv_b.len != 3 * d or layer.out_b.len != d or layer.ff1_b.len != ff or layer.ff2_b.len != d) return null;
+    if (layer.fsmn_w.len != d * cfg.kernel_size) return null;
+    return .{
+        .norm1_w = senseF32Bytes(layer.norm1_w),
+        .norm1_b = senseF32Bytes(layer.norm1_b),
+        .qkv_w = layer.qkv_w.bytes,
+        .qkv_b = senseF32Bytes(layer.qkv_b),
+        .out_w = layer.out_w.bytes,
+        .out_b = senseF32Bytes(layer.out_b),
+        .fsmn_w = senseF32Bytes(layer.fsmn_w),
+        .norm2_w = senseF32Bytes(layer.norm2_w),
+        .norm2_b = senseF32Bytes(layer.norm2_b),
+        .ff1_w = layer.ff1_w.bytes,
+        .ff1_b = senseF32Bytes(layer.ff1_b),
+        .ff2_w = layer.ff2_w.bytes,
+        .ff2_b = senseF32Bytes(layer.ff2_b),
+    };
+}
+
+fn tryMetalSenseEncode(self: *const SenseVoiceModel, alloc: std.mem.Allocator, x: []const f32, tokens: usize, out: []f32) bool {
+    if (!metal.supported) { metal.logFallback("sensevoice.encoder", "unsupported"); return false; }
+    const cfg = self.cfg;
+    const in_dim: usize = cfg.input_size;
+    const d: usize = cfg.output_size;
+    const wk = graphWeightKindSense(self.first_layer.qkv_w) orelse {
+        metal.logFallback("sensevoice.encoder", "weight-dtype");
+        return false;
+    };
+    const first = senseGraphLayer(&self.first_layer, in_dim, wk.want, cfg) orelse { metal.logFallback("sensevoice.encoder", "first-layer"); return false; };
+    const glayers = alloc.alloc(metal.SenseSanmGraphLayer, self.layers.len) catch return false;
+    for (self.layers, 0..) |*layer, i| glayers[i] = senseGraphLayer(layer, d, wk.want, cfg) orelse { metal.logFallback("sensevoice.encoder", "layer-weight"); return false; };
+    const gtp = alloc.alloc(metal.SenseSanmGraphLayer, self.tp_layers.len) catch return false;
+    for (self.tp_layers, 0..) |*layer, i| gtp[i] = senseGraphLayer(layer, d, wk.want, cfg) orelse { metal.logFallback("sensevoice.encoder", "tp-weight"); return false; };
+    const ok_sv = metal.senseVoiceEncoderGraph(
+        alloc,
+        x,
+        first,
+        glayers,
+        gtp,
+        senseF32Bytes(self.after_norm_w),
+        senseF32Bytes(self.after_norm_b),
+        senseF32Bytes(self.tp_norm_w),
+        senseF32Bytes(self.tp_norm_b),
+        tokens,
+        in_dim,
+        d,
+        cfg.attention_heads,
+        cfg.linear_units,
+        cfg.kernel_size,
+        out,
+        wk.kind,
+    );
+    if (!ok_sv) metal.logFallback("sensevoice.encoder", "graph-failed");
+    return ok_sv;
+}
+
+fn tryMetalSenseEncodeEncoder(self: *const EncoderModel, alloc: std.mem.Allocator, x: []const f32, tokens: usize, out: []f32) bool {
+    const view = SenseVoiceModel{
+        .cfg = self.cfg,
+        .embed = dt.TensorView{ .bytes = &.{}, .dtype = .f32, .shape = .{ 0, 0, 0, 0 }, .ndim = 2 },
+        .first_layer = self.first_layer,
+        .layers = self.layers,
+        .after_norm_w = self.after_norm_w,
+        .after_norm_b = self.after_norm_b,
+        .tp_layers = self.tp_layers,
+        .tp_norm_w = self.tp_norm_w,
+        .tp_norm_b = self.tp_norm_b,
+        .ctc_w = dt.TensorView{ .bytes = &.{}, .dtype = .f32, .shape = .{ 0, 0, 0, 0 }, .ndim = 2 },
+        .ctc_b = &.{},
+    };
+    return tryMetalSenseEncode(&view, alloc, x, tokens, out);
+}
+
 /// Run the SANM encoder on `mel` with no query tokens prepended: LFR
 /// stacking, `sqrt(output_size)` scaling and sinusoidal positions (matching
 /// `SenseVoiceEncoderSmall.forward`), the main blocks, `after_norm`, the
@@ -236,6 +342,10 @@ pub fn encode(self: *const EncoderModel, alloc: std.mem.Allocator, mel: melmod.M
     const scale: f32 = @floatCast(@sqrt(@as(f64, @floatFromInt(cfg.output_size))));
     for (x) |*v| v.* *= scale;
     addSinusoidal(x, lfr.frames, in_dim);
+    const metal_out = try alloc.alloc(f32, lfr.frames * cfg.output_size);
+    if (tryMetalSenseEncodeEncoder(self, alloc, x, lfr.frames, metal_out)) {
+        return .{ .data = metal_out, .frames = lfr.frames };
+    }
     // Fun-path encoder: skip the per-call packed-panel (and GPU upload)
     // overhead in dispatch for these single-use bf16 GEMMs, and reuse
     // one scratch pool + ping-pong residual buffers across all layers.
@@ -483,20 +593,26 @@ pub fn transcribe(
     const scale: f32 = @floatCast(@sqrt(@as(f64, @floatFromInt(cfg.output_size))));
     for (x) |*v| v.* *= scale;
     addSinusoidal(x, tokens, in_dim);
-    x = try sanmLayer(cfg, alloc, &self.first_layer, x, tokens, in_dim, threads, false, null, null);
-    for (self.layers) |*layer| {
-        x = try sanmLayer(cfg, alloc, layer, x, tokens, cfg.output_size, threads, false, null, null);
-    }
+    const metal_out = try alloc.alloc(f32, tokens * cfg.output_size);
     const h = try alloc.alloc(f32, tokens * cfg.output_size);
-    dispatch.layerNormRows(h, x, self.after_norm_w, self.after_norm_b, 1e-5, cfg.output_size, threads);
-    @memcpy(x, h);
-    for (self.tp_layers) |*layer| {
-        x = try sanmLayer(cfg, alloc, layer, x, tokens, cfg.output_size, threads, false, null, null);
+    var ctc_input: []const f32 = h;
+    if (tryMetalSenseEncode(self, alloc, x, tokens, metal_out)) {
+        ctc_input = metal_out;
+    } else {
+        x = try sanmLayer(cfg, alloc, &self.first_layer, x, tokens, in_dim, threads, false, null, null);
+        for (self.layers) |*layer| {
+            x = try sanmLayer(cfg, alloc, layer, x, tokens, cfg.output_size, threads, false, null, null);
+        }
+        dispatch.layerNormRows(h, x, self.after_norm_w, self.after_norm_b, 1e-5, cfg.output_size, threads);
+        @memcpy(x, h);
+        for (self.tp_layers) |*layer| {
+            x = try sanmLayer(cfg, alloc, layer, x, tokens, cfg.output_size, threads, false, null, null);
+        }
+        dispatch.layerNormRows(h, x, self.tp_norm_w, self.tp_norm_b, 1e-5, cfg.output_size, threads);
     }
-    dispatch.layerNormRows(h, x, self.tp_norm_w, self.tp_norm_b, 1e-5, cfg.output_size, threads);
     const vocab: usize = self.ctc_w.dim(0);
     const logits = try alloc.alloc(f32, tokens * vocab);
-    dispatch.matMulPar(h, cfg.output_size, vocab, self.ctc_w, self.ctc_b, logits, threads);
+    dispatch.matMulPar(ctc_input, cfg.output_size, vocab, self.ctc_w, self.ctc_b, logits, threads);
     var ids: std.ArrayList(u32) = .empty;
     errdefer ids.deinit(alloc);
     var prev: u32 = cfg.blank_id;

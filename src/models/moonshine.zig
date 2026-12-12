@@ -3,6 +3,7 @@ const dt = @import("../loader/dtype.zig");
 const st = @import("../loader/safetensors.zig");
 const cfgmod = @import("../loader/config.zig");
 const dispatch = @import("../kernels/dispatch.zig");
+const metal = @import("../platform/metal.zig");
 const pool = @import("../kernels/pool.zig");
 const common = @import("common.zig");
 
@@ -64,6 +65,18 @@ pub const MoonshineModel = struct {
     enc_sin: []const f32,
     dec_cos: []const f32,
     dec_sin: []const f32,
+    /// Streaming variant only (`streaming` in cfg): waveform embedder
+    /// (frame CMVN + asinh compression + linear + 2 causal convs) and the
+    /// learned encoder pos_emb added to the encoder output before
+    /// cross-attention. Empty/unused for the original Moonshine layout.
+    s_lin_w: dt.TensorView = undefined,
+    s_lin_f32: []const f32 = &.{},
+    s_log_k: f32 = 0,
+    s_conv1_w: []const f32 = &.{},
+    s_conv1_b: []const f32 = &.{},
+    s_conv2_w: []const f32 = &.{},
+    s_conv2_b: []const f32 = &.{},
+    pos_emb: []const f32 = &.{},
 };
 
 fn name(alloc: std.mem.Allocator, comptime fmt: []const u8, args: anytype) LoadError![]const u8 {
@@ -84,6 +97,38 @@ fn packStack(alloc: std.mem.Allocator, table: st.TensorTable, names: []const []c
         rows += v.dim(0);
     }
     if (rows == 0 or cols == 0) return error.DimensionMismatch;
+    // Fast path: all inputs share one plain-float dtype -> pack raw bytes so
+    // the Metal graphs can consume bf16/f16 weights in their native dtype.
+    {
+        const first = table.get(names[0]).?;
+        const esz: usize = switch (first.dtype) {
+            .f32 => 4,
+            .f16, .bf16 => 2,
+            else => 0,
+        };
+        if (esz != 0) {
+            var total: usize = 0;
+            var uniform = true;
+            for (names) |nm| {
+                const v = table.get(nm).?;
+                if (v.dtype != first.dtype or v.bytes.len != v.dim(0) * cols * esz) {
+                    uniform = false;
+                    break;
+                }
+                total += v.bytes.len;
+            }
+            if (uniform) {
+                const raw = alloc.alloc(u8, total) catch return error.OutOfMemory;
+                var offb: usize = 0;
+                for (names) |nm| {
+                    const v = table.get(nm).?;
+                    @memcpy(raw[offb..][0..v.bytes.len], v.bytes);
+                    offb += v.bytes.len;
+                }
+                return .{ .bytes = raw, .dtype = first.dtype, .shape = .{ rows, cols, 0, 0 }, .ndim = 2 };
+            }
+        }
+    }
     const buf = alloc.alloc(f32, rows * cols) catch return error.OutOfMemory;
     var off: usize = 0;
     for (names) |nm| {
@@ -161,7 +206,88 @@ fn buildRope(alloc: std.mem.Allocator, max_pos: usize, rot_dim: usize, theta: f6
     return .{ .cos = cos, .sin = sin };
 }
 
+/// Streaming LayerNorm scale: transformers stores `gamma` with an implicit
+/// +1.0 unit offset (normed * (gamma + 1)); fold the offset in at load so
+/// the shared layerNormRows path applies it directly.
+fn loadGammaPlus1(alloc: std.mem.Allocator, table: st.TensorTable, nm: []const u8) LoadError![]const f32 {
+    const g = try common.loadF32(table, alloc, nm);
+    const out = alloc.alloc(f32, g.len) catch return error.OutOfMemory;
+    for (g, 0..) |v, i| out[i] = v + 1.0;
+    return out;
+}
+
+fn loadEncLayerStreaming(alloc: std.mem.Allocator, table: st.TensorTable, base: []const u8) LoadError!EncLayer {
+    return .{
+        .self_attn = try loadSelfAttn(alloc, table, try name(alloc, "{s}self_attn.", .{base})),
+        .ln1_w = try loadGammaPlus1(alloc, table, try name(alloc, "{s}input_layernorm.gamma", .{base})),
+        .ln2_w = try loadGammaPlus1(alloc, table, try name(alloc, "{s}post_attention_layernorm.gamma", .{base})),
+        .fc1_w = try common.loadView(table, try name(alloc, "{s}mlp.fc1.weight", .{base})),
+        .fc1_b = try common.loadF32(table, alloc, try name(alloc, "{s}mlp.fc1.bias", .{base})),
+        .fc2_w = try common.loadView(table, try name(alloc, "{s}mlp.fc2.weight", .{base})),
+        .fc2_b = try common.loadF32(table, alloc, try name(alloc, "{s}mlp.fc2.bias", .{base})),
+    };
+}
+
+fn loadStreaming(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError!MoonshineModel {
+    const d: usize = cfg.d_model;
+    {
+        const emb = try common.loadView(table, "model.decoder.embed_tokens.weight");
+        if (emb.dim(0) != cfg.vocab_size or emb.dim(1) != d) return error.DimensionMismatch;
+        if (cfg.encoder_kv_heads != cfg.encoder_heads or cfg.decoder_kv_heads != cfg.decoder_heads) return error.UnsupportedFormat;
+        const lin = try common.loadView(table, "model.encoder.embedder.linear.weight");
+        if (lin.ndim != 2 or lin.dim(0) != d or lin.dim(1) != cfg.frame_len) return error.DimensionMismatch;
+        const pe = try common.loadF32(table, alloc, "model.decoder.pos_emb.weight");
+        if (pe.len == 0 or pe.len % d != 0) return error.DimensionMismatch;
+    }
+    const enc_layers = alloc.alloc(EncLayer, cfg.encoder_layers) catch return error.OutOfMemory;
+    for (0..cfg.encoder_layers) |i| {
+        enc_layers[i] = try loadEncLayerStreaming(alloc, table, try name(alloc, "model.encoder.layers.{d}.", .{i}));
+    }
+    const dec_layers = alloc.alloc(DecLayer, cfg.decoder_layers) catch return error.OutOfMemory;
+    for (0..cfg.decoder_layers) |i| {
+        dec_layers[i] = try loadDecLayer(alloc, table, try name(alloc, "model.decoder.layers.{d}.", .{i}));
+    }
+    const enc_head_dim = d / cfg.encoder_heads;
+    const dec_head_dim = d / cfg.decoder_heads;
+    const dec_rot_dim: usize = @intFromFloat(@as(f64, @floatFromInt(dec_head_dim)) * cfg.partial_rotary_factor);
+    const dec_rope = try buildRope(alloc, cfg.max_position_embeddings, dec_rot_dim, cfg.rope_theta);
+    const log_k = try common.loadF32(table, alloc, "model.encoder.embedder.comp.log_k");
+    if (log_k.len != 1) return error.DimensionMismatch;
+    return .{
+        .cfg = cfg,
+        .conv1_w = &.{},
+        .conv2_w = &.{},
+        .conv2_b = &.{},
+        .conv3_w = &.{},
+        .conv3_b = &.{},
+        .gn_w = &.{},
+        .gn_b = &.{},
+        .enc_layers = enc_layers,
+        .enc_ln_w = try loadGammaPlus1(alloc, table, "model.encoder.final_norm.gamma"),
+        .dec_layers = dec_layers,
+        .dec_ln_w = try common.loadF32(table, alloc, "model.decoder.norm.weight"),
+        .embed = try common.loadView(table, "model.decoder.embed_tokens.weight"),
+        .enc_head_dim = enc_head_dim,
+        .dec_head_dim = dec_head_dim,
+        .enc_rot_dim = dec_rot_dim,
+        .dec_rot_dim = dec_rot_dim,
+        .enc_cos = dec_rope.cos,
+        .enc_sin = dec_rope.sin,
+        .dec_cos = dec_rope.cos,
+        .dec_sin = dec_rope.sin,
+        .s_lin_w = try common.loadView(table, "model.encoder.embedder.linear.weight"),
+        .s_lin_f32 = try common.loadF32(table, alloc, "model.encoder.embedder.linear.weight"),
+        .s_log_k = log_k[0],
+        .s_conv1_w = try common.loadF32(table, alloc, "model.encoder.embedder.conv1.weight"),
+        .s_conv1_b = try common.loadF32(table, alloc, "model.encoder.embedder.conv1.bias"),
+        .s_conv2_w = try common.loadF32(table, alloc, "model.encoder.embedder.conv2.weight"),
+        .s_conv2_b = try common.loadF32(table, alloc, "model.encoder.embedder.conv2.bias"),
+        .pos_emb = try common.loadF32(table, alloc, "model.decoder.pos_emb.weight"),
+    };
+}
+
 pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError!MoonshineModel {
+    if (cfg.streaming) return loadStreaming(alloc, table, cfg);
     const d: usize = cfg.d_model;
     {
         const c1 = try common.loadView(table, "model.encoder.conv1.weight");
@@ -287,7 +413,248 @@ fn tanhInPlaceStats(x: []f32, sum: *f64, sumsq: *f64) void {
 
 const EncOut = struct { data: []const f32, len: usize };
 
+fn f32Bytes(x: []const f32) []const u8 {
+    return std.mem.sliceAsBytes(x);
+}
+
+fn validF32Weight(w: dt.TensorView, rows: usize, cols: usize) bool {
+    return w.dtype == .f32 and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * 4;
+}
+
+fn validGraphWeight(w: dt.TensorView, rows: usize, cols: usize, want: dt.DType) bool {
+    const esz: usize = switch (want) {
+        .f32 => 4,
+        .f16, .bf16 => 2,
+        else => return false,
+    };
+    return w.dtype == want and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * esz;
+}
+
+/// Graph weight kind: 0 = f32, 1 = bf16, 2 = f16.
+fn graphWeightKind(w: dt.TensorView) ?struct { kind: u32, want: dt.DType } {
+    return switch (w.dtype) {
+        .f32 => .{ .kind = 0, .want = .f32 },
+        .bf16 => .{ .kind = 1, .want = .bf16 },
+        .f16 => .{ .kind = 2, .want = .f16 },
+        else => null,
+    };
+}
+
+fn tryMetalEncoder(self: *const MoonshineModel, alloc: std.mem.Allocator, x: []f32, frames: usize, d: usize, ff: usize) bool {
+    if (!metal.supported or self.enc_layers.len == 0) { metal.logFallback("moonshine.encoder", "unsupported"); return false; }
+    const heads: usize = self.cfg.encoder_heads;
+    if (heads == 0 or d % heads != 0) { metal.logFallback("moonshine.encoder", "shape"); return false; }
+    const wk = graphWeightKind(self.enc_layers[0].fc1_w) orelse {
+        metal.logFallback("moonshine.encoder", "weight-dtype");
+        return false;
+    };
+    const glayers = alloc.alloc(metal.MoonshineEncoderGraphLayer, self.enc_layers.len) catch return false;
+    for (self.enc_layers, 0..) |*layer, i| {
+        if (!validGraphWeight(layer.self_attn.qkv_w, 3 * d, d, wk.want) or !validGraphWeight(layer.self_attn.o_w, d, d, wk.want)) { metal.logFallback("moonshine.encoder", "attn-weight"); return false; }
+        if (!validGraphWeight(layer.fc1_w, ff, d, wk.want) or !validGraphWeight(layer.fc2_w, d, ff, wk.want)) { metal.logFallback("moonshine.encoder", "ffn-weight"); return false; }
+        glayers[i] = .{
+            .ln1_w = f32Bytes(layer.ln1_w),
+            .qkv_w = layer.self_attn.qkv_w.bytes,
+            .o_w = layer.self_attn.o_w.bytes,
+            .ln2_w = f32Bytes(layer.ln2_w),
+            .fc1_w = layer.fc1_w.bytes,
+            .fc1_b = f32Bytes(layer.fc1_b),
+            .fc2_w = layer.fc2_w.bytes,
+            .fc2_b = f32Bytes(layer.fc2_b),
+        };
+    }
+    const ok_enc = metal.moonshineEncoderGraph(
+        alloc,
+        x,
+        glayers,
+        f32Bytes(self.enc_ln_w),
+        frames,
+        d,
+        heads,
+        ff,
+        self.enc_rot_dim,
+        std.mem.sliceAsBytes(self.enc_cos),
+        std.mem.sliceAsBytes(self.enc_sin),
+        @floatCast(self.cfg.enc_eps),
+        wk.kind,
+    );
+    if (!ok_enc) metal.logFallback("moonshine.encoder", "graph-failed");
+    return ok_enc;
+}
+
+fn tryMetalStreamingEncoder(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []const f32, frames: usize, fl: usize, t2: usize, out: []f32) bool {
+    if (!metal.supported or self.enc_layers.len == 0) { metal.logFallback("moonshine.streaming-encoder", "unsupported"); return false; }
+    const d: usize = self.cfg.d_model;
+    const ff: usize = self.cfg.intermediate;
+    if (self.s_lin_f32.len != d * self.cfg.frame_len) { metal.logFallback("moonshine.streaming-encoder", "embedder-shape"); return false; }
+    if (self.pos_emb.len < t2 * d) { metal.logFallback("moonshine.streaming-encoder", "pos-emb"); return false; }
+    const wk = graphWeightKind(self.enc_layers[0].self_attn.qkv_w) orelse {
+        metal.logFallback("moonshine.streaming-encoder", "weight-dtype");
+        return false;
+    };
+    const glayers = alloc.alloc(metal.MoonshineEncoderGraphLayer, self.enc_layers.len) catch return false;
+    for (self.enc_layers, 0..) |*layer, i| {
+        if (!validGraphWeight(layer.self_attn.qkv_w, 3 * d, d, wk.want) or !validGraphWeight(layer.self_attn.o_w, d, d, wk.want)) { metal.logFallback("moonshine.streaming-encoder", "attn-weight"); return false; }
+        if (!validGraphWeight(layer.fc1_w, ff, d, wk.want) or !validGraphWeight(layer.fc2_w, d, ff, wk.want)) { metal.logFallback("moonshine.streaming-encoder", "ffn-weight"); return false; }
+        glayers[i] = .{
+            .ln1_w = f32Bytes(layer.ln1_w),
+            .qkv_w = layer.self_attn.qkv_w.bytes,
+            .o_w = layer.self_attn.o_w.bytes,
+            .ln2_w = f32Bytes(layer.ln2_w),
+            .fc1_w = layer.fc1_w.bytes,
+            .fc1_b = f32Bytes(layer.fc1_b),
+            .fc2_w = layer.fc2_w.bytes,
+            .fc2_b = f32Bytes(layer.fc2_b),
+        };
+    }
+    const ok = metal.moonshineStreamingEncoderGraph(
+        alloc,
+        samples,
+        glayers,
+        f32Bytes(self.enc_ln_w),
+        f32Bytes(self.s_lin_f32),
+        f32Bytes(self.s_conv1_w),
+        f32Bytes(self.s_conv1_b),
+        f32Bytes(self.s_conv2_w),
+        f32Bytes(self.s_conv2_b),
+        f32Bytes(self.pos_emb),
+        @exp(self.s_log_k),
+        frames,
+        fl,
+        d,
+        self.cfg.encoder_heads,
+        ff,
+        @floatCast(self.cfg.enc_eps),
+        self.cfg.enc_window_left[0..self.enc_layers.len],
+        self.cfg.enc_window_right[0..self.enc_layers.len],
+        wk.kind,
+        out,
+    );
+    if (!ok) metal.logFallback("moonshine.streaming-encoder", "graph-failed");
+    return ok;
+}
+
+/// Streaming encoder: raw waveform -> 80-sample frames -> per-frame CMVN
+/// -> asinh(exp(log_k) * x) -> linear -> silu -> causal conv1 (s2) -> silu
+/// -> causal conv2 (s2) -> transformer layers with per-layer sliding
+/// window attention (no RoPE) -> final gamma LayerNorm -> + pos_emb.
+/// Mirrors transformers MoonshineStreamingEncoderEmbedder/Encoder and the
+/// pos_emb addition in MoonshineStreamingDecoder.forward.
+fn encodeStreaming(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []const f32, threads: u32) LoadError!EncOut {
+    const cfg = self.cfg;
+    const d: usize = cfg.d_model;
+    const H: usize = cfg.encoder_heads;
+    const dh = self.enc_head_dim;
+    const ff: usize = cfg.intermediate;
+    const th: usize = threads;
+    const fl: usize = cfg.frame_len;
+    if (fl == 0 or samples.len == 0) return error.DimensionMismatch;
+    if (self.s_conv1_w.len != 2 * d * d * 5 or self.s_conv2_w.len != d * 2 * d * 5) return error.DimensionMismatch;
+    const frames = (samples.len + fl - 1) / fl;
+    if (frames == 0) return error.DimensionMismatch;
+    const t1 = (frames - 1) / 2 + 1;
+    const t2 = (t1 - 1) / 2 + 1;
+    {
+        const metal_out = alloc.alloc(f32, t2 * d) catch return error.OutOfMemory;
+        if (tryMetalStreamingEncoder(self, alloc, samples, frames, fl, t2, metal_out)) {
+            return .{ .data = metal_out, .len = t2 };
+        }
+    }
+    // Frame CMVN + asinh compression, in place over a zero-padded copy.
+    const fx = alloc.alloc(f32, frames * fl) catch return error.OutOfMemory;
+    @memcpy(fx[0..samples.len], samples);
+    if (frames * fl > samples.len) @memset(fx[samples.len..], 0);
+    const comp_k: f32 = @exp(self.s_log_k);
+    for (0..frames) |t| {
+        const fr = fx[t * fl ..][0..fl];
+        var mean: f32 = 0;
+        for (fr) |v| mean += v;
+        mean /= @floatFromInt(fl);
+        var ss: f32 = 0;
+        for (fr) |*v| {
+            v.* -= mean;
+            ss += v.* * v.*;
+        }
+        const inv: f32 = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(fl)) + 1e-6);
+        for (fr) |*v| v.* = std.math.asinh(comp_k * (v.* * inv));
+    }
+    // linear (no bias) -> silu, still frame-major [frames][d].
+    const hbuf = alloc.alloc(f32, frames * d) catch return error.OutOfMemory;
+    dispatch.matMulPar(fx, fl, d, self.s_lin_w, null, hbuf, th);
+    dispatch.siluInPlace(hbuf);
+    // Transpose to channel-major for the causal convs.
+    const ct = alloc.alloc(f32, d * frames) catch return error.OutOfMemory;
+    for (0..frames) |t| {
+        for (0..d) |c| ct[c * frames + t] = hbuf[t * d + c];
+    }
+    const c1 = alloc.alloc(f32, 2 * d * t1) catch return error.OutOfMemory;
+    try dispatch.conv1dGEMM(alloc, c1, ct, self.s_conv1_w, d, 2 * d, frames, 5, 2, 4, self.s_conv1_b, t1, th);
+    dispatch.siluInPlace(c1);
+    const c2 = alloc.alloc(f32, d * t2) catch return error.OutOfMemory;
+    try dispatch.conv1dGEMM(alloc, c2, c1, self.s_conv2_w, 2 * d, d, t1, 5, 2, 4, self.s_conv2_b, t2, th);
+    const x = alloc.alloc(f32, t2 * d) catch return error.OutOfMemory;
+    for (0..t2) |t| {
+        for (0..d) |j| x[t * d + j] = c2[j * t2 + t];
+    }
+    // Transformer layers: LN(gamma+1) -> sliding-window MHA (no RoPE,
+    // no biases) -> residual -> LN -> GELU MLP -> residual.
+    const hn = alloc.alloc(f32, t2 * d) catch return error.OutOfMemory;
+    const qkv = alloc.alloc(f32, t2 * 3 * d) catch return error.OutOfMemory;
+    const abuf = alloc.alloc(f32, t2 * d) catch return error.OutOfMemory;
+    const tmp = alloc.alloc(f32, t2 * d) catch return error.OutOfMemory;
+    const fbuf = alloc.alloc(f32, t2 * ff) catch return error.OutOfMemory;
+    const scores = alloc.alloc(f32, t2) catch return error.OutOfMemory;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dh)));
+    const T = t2;
+    for (self.enc_layers, 0..) |*layer, li| {
+        const win_l: usize = cfg.enc_window_left[li];
+        const win_r: usize = cfg.enc_window_right[li];
+        dispatch.layerNormRows(hn, x, layer.ln1_w, null, @floatCast(cfg.enc_eps), d, th);
+        dispatch.matMulPar(hn, d, 3 * d, layer.self_attn.qkv_w, null, qkv, th);
+        @memset(abuf, 0);
+        for (0..H) |h| {
+            const boff = h * dh;
+            for (0..T) |t| {
+                const klo: usize = if (win_l == 0) t + 1 else if (t + 1 > win_l) t + 1 - win_l else 0;
+                const khi: usize = if (win_r == 0) t else @min(t + win_r - 1, T - 1);
+                const nk = khi - klo + 1;
+                const sc = scores[0..nk];
+                const qseg = qkv[t * 3 * d + boff ..][0..dh];
+                for (0..nk) |ki| {
+                    const kk = klo + ki;
+                    const kseg = qkv[kk * 3 * d + d + boff ..][0..dh];
+                    sc[ki] = dispatch.dotF32(qseg, kseg) * scale;
+                }
+                dispatch.softmaxInPlace(sc);
+                const oseg = abuf[t * d + boff ..][0..dh];
+                for (0..nk) |ki| {
+                    const kk = klo + ki;
+                    const vseg = qkv[kk * 3 * d + 2 * d + boff ..][0..dh];
+                    const wgt = sc[ki];
+                    for (0..dh) |j| oseg[j] += wgt * vseg[j];
+                }
+            }
+        }
+        dispatch.matMulPar(abuf, d, d, layer.self_attn.o_w, null, tmp, th);
+        dispatch.addInPlace(x, tmp);
+        dispatch.layerNormRows(hn, x, layer.ln2_w, null, @floatCast(cfg.enc_eps), d, th);
+        dispatch.matMulPar(hn, d, ff, layer.fc1_w, layer.fc1_b, fbuf, th);
+        dispatch.geluInPlace(fbuf);
+        dispatch.matMulPar(fbuf, ff, d, layer.fc2_w, layer.fc2_b, tmp, th);
+        dispatch.addInPlace(x, tmp);
+    }
+    const ln_out = alloc.alloc(f32, T * d) catch return error.OutOfMemory;
+    dispatch.layerNormRows(ln_out, x, self.enc_ln_w, null, @floatCast(cfg.enc_eps), d, th);
+    // Decoder-side learned encoder position embedding (added by the
+    // reference decoder before cross-attention; equivalent here).
+    const pe_rows = self.pos_emb.len / d;
+    if (T > pe_rows) return error.DimensionMismatch;
+    for (0..T * d) |i| ln_out[i] += self.pos_emb[i];
+    return .{ .data = ln_out, .len = T };
+}
+
 fn encode(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []const f32, threads: u32) LoadError!EncOut {
+    if (self.cfg.streaming) return encodeStreaming(self, alloc, samples, threads);
     const cfg = self.cfg;
     const d: usize = cfg.d_model;
     const H: usize = cfg.encoder_heads;
@@ -329,6 +696,7 @@ fn encode(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []cons
     for (0..T) |t| {
         for (0..d) |j| x[t * d + j] = c3[j * T + t];
     }
+    if (tryMetalEncoder(self, alloc, x, T, d, ff)) return .{ .data = x, .len = T };
 
     const hbuf = alloc.alloc(f32, T * d) catch return error.OutOfMemory;
     const qkv = alloc.alloc(f32, T * 3 * d) catch return error.OutOfMemory;
@@ -384,10 +752,10 @@ fn encode(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []cons
             var q0: usize = 0;
             while (q0 < Tn) : (q0 += QT) {
                 const qt = @min(QT, Tn - q0);
-                const sc_tile = sc[0..qt * Tn];
-                dispatch.matMulPar(qp[q0 * dhn ..][0..qt * dhn], dhn, Tn, kview, null, sc_tile, 1);
+                const sc_tile = sc[0 .. qt * Tn];
+                dispatch.matMulParDynamic(qp[q0 * dhn ..][0 .. qt * dhn], dhn, Tn, kview, null, sc_tile, 1);
                 dispatch.softmaxRowsPar(sc_tile, Tn, 1);
-                dispatch.matMulPar(sc_tile, Tn, dhn, vview, null, oh[q0 * dhn ..][0..qt * dhn], 1);
+                dispatch.matMulParDynamic(sc_tile, Tn, dhn, vview, null, oh[q0 * dhn ..][0 .. qt * dhn], 1);
             }
             for (0..Tn) |t| {
                 for (0..dhn) |j| ctx.abuf[t * dn + h * dhn + j] = oh[t * dhn + j];
@@ -502,19 +870,58 @@ fn attentionPackedDH(comptime DH: usize, out: []f32, q: []const f32, kk: []const
 /// vector path; reads are sequential per head.
 fn attentionPacked(out: []f32, q: []const f32, kk: []const f32, vv: []const f32, tk: usize, hstride: usize, heads: usize, dh: usize, scores: []f32) void {
     switch (dh) {
-        16 => { attentionPackedDH(16, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        24 => { attentionPackedDH(24, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        32 => { attentionPackedDH(32, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        36 => { attentionPackedDH(36, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        40 => { attentionPackedDH(40, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        48 => { attentionPackedDH(48, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        52 => { attentionPackedDH(52, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        56 => { attentionPackedDH(56, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        64 => { attentionPackedDH(64, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        72 => { attentionPackedDH(72, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        80 => { attentionPackedDH(80, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        96 => { attentionPackedDH(96, out, q, kk, vv, tk, hstride, heads, scores); return; },
-        128 => { attentionPackedDH(128, out, q, kk, vv, tk, hstride, heads, scores); return; },
+        16 => {
+            attentionPackedDH(16, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        24 => {
+            attentionPackedDH(24, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        32 => {
+            attentionPackedDH(32, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        36 => {
+            attentionPackedDH(36, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        40 => {
+            attentionPackedDH(40, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        48 => {
+            attentionPackedDH(48, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        52 => {
+            attentionPackedDH(52, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        56 => {
+            attentionPackedDH(56, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        64 => {
+            attentionPackedDH(64, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        72 => {
+            attentionPackedDH(72, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        80 => {
+            attentionPackedDH(80, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        96 => {
+            attentionPackedDH(96, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
+        128 => {
+            attentionPackedDH(128, out, q, kk, vv, tk, hstride, heads, scores);
+            return;
+        },
         else => {},
     }
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dh)));
@@ -693,7 +1100,7 @@ fn matVecDec(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: []f32, t
         dispatch.matVec(w, x, bias, out, threads);
         return;
     }
-    const wf: []const f32 = @alignCast(@ptrCast(w.bytes[0 .. rows * cols * 4]));
+    const wf: []const f32 = @ptrCast(@alignCast(w.bytes[0 .. rows * cols * 4]));
     if (threads >= 4) {
         var ctx = MvCtx{ .w = wf, .cols = cols, .x = x[0..cols], .bias = bias, .out = out };
         pool.parRows(MvCtx, &ctx, rows, threads, mvRow);
@@ -714,6 +1121,7 @@ const DecState = struct {
     self_v: []f32,
     cross_k: []f32,
     cross_v: []f32,
+    gpu: ?metal.DecoderBuffers = null,
     pos: usize = 0,
 };
 
@@ -728,8 +1136,66 @@ const DecWs = struct {
     scores: []f32,
 };
 
+fn tryMetalDecoderStep(self: *const MoonshineModel, alloc: std.mem.Allocator, stt: *DecState, enc_len: usize, x: []const f32, logits: []f32) bool {
+    if (!metal.supported or self.dec_layers.len == 0) { metal.logFallback("moonshine.decoder", "unsupported"); return false; }
+    const d: usize = self.cfg.d_model;
+    const ff: usize = self.cfg.intermediate;
+    const heads: usize = self.cfg.decoder_heads;
+    const max_pos: usize = self.cfg.max_position_embeddings;
+    if (heads == 0 or d % heads != 0 or x.len != d) { metal.logFallback("moonshine.decoder", "shape"); return false; }
+    const wk = graphWeightKind(self.dec_layers[0].fc1_w) orelse {
+        metal.logFallback("moonshine.decoder", "weight-dtype");
+        return false;
+    };
+    const glayers = alloc.alloc(metal.MoonshineDecoderGraphLayer, self.dec_layers.len) catch return false;
+    for (self.dec_layers, 0..) |*layer, i| {
+        if (!validGraphWeight(layer.self_attn.qkv_w, 3 * d, d, wk.want) or !validGraphWeight(layer.self_attn.o_w, d, d, wk.want)) { metal.logFallback("moonshine.decoder", "attn-weight"); return false; }
+        if (!validGraphWeight(layer.cross_attn.q_w, d, d, wk.want) or !validGraphWeight(layer.cross_attn.o_w, d, d, wk.want)) { metal.logFallback("moonshine.decoder", "cross-weight"); return false; }
+        if (!validGraphWeight(layer.fc1_w, 2 * ff, d, wk.want) or !validGraphWeight(layer.fc2_w, d, ff, wk.want)) { metal.logFallback("moonshine.decoder", "ffn-weight"); return false; }
+        glayers[i] = .{
+            .ln1_w = f32Bytes(layer.ln1_w),
+            .qkv_w = layer.self_attn.qkv_w.bytes,
+            .o_w = layer.self_attn.o_w.bytes,
+            .ln2_w = f32Bytes(layer.ln2_w),
+            .cross_q_w = layer.cross_attn.q_w.bytes,
+            .cross_o_w = layer.cross_attn.o_w.bytes,
+            .ln3_w = f32Bytes(layer.ln3_w),
+            .fc1_w = layer.fc1_w.bytes,
+            .fc1_b = f32Bytes(layer.fc1_b),
+            .fc2_w = layer.fc2_w.bytes,
+            .fc2_b = f32Bytes(layer.fc2_b),
+        };
+    }
+    if (!validGraphWeight(self.embed, logits.len, d, wk.want)) { metal.logFallback("moonshine.decoder", "head-weight"); return false; }
+    const ok_dec = metal.moonshineDecoderStepGraph(
+        alloc,
+        x,
+        glayers,
+        f32Bytes(self.dec_ln_w),
+        self.embed.bytes,
+        stt.gpu orelse return false,
+        stt.self_k,
+        stt.self_v,
+        enc_len,
+        max_pos,
+        stt.pos,
+        d,
+        heads,
+        ff,
+        self.dec_rot_dim,
+        std.mem.sliceAsBytes(self.dec_cos),
+        std.mem.sliceAsBytes(self.dec_sin),
+        @floatCast(self.cfg.dec_eps),
+        logits,
+        wk.kind,
+    );
+    if (!ok_dec) metal.logFallback("moonshine.decoder", "graph-failed");
+    return ok_dec;
+}
+
 fn decStep(
     self: *const MoonshineModel,
+    alloc: std.mem.Allocator,
     ws: DecWs,
     stt: *DecState,
     enc_len: usize,
@@ -756,7 +1222,9 @@ fn decStep(
     const fbuf = ws.fbuf;
     const scores = ws.scores;
     dispatch.copyRow(x, self.embed, token);
+    const metal_decoder_done = tryMetalDecoderStep(self, alloc, stt, enc_len, x, logits);
     for (self.dec_layers, 0..) |*layer, li| {
+        if (metal_decoder_done) break;
         dispatch.layerNorm(h, x, layer.ln1_w, null, @floatCast(cfg.dec_eps));
         matVecDec(layer.self_attn.qkv_w, h, null, qkv, th, helper);
         @memcpy(q, qkv[0..d]);
@@ -790,8 +1258,10 @@ fn decStep(
         matVecDec(layer.fc2_w, fbuf[0..ff], layer.fc2_b, tmp, th, helper);
         dispatch.addInPlace(x, tmp);
     }
-    dispatch.layerNorm(x, x, self.dec_ln_w, null, @floatCast(cfg.dec_eps));
-    matVecDec(self.embed, x, null, logits, th, helper);
+    if (!metal_decoder_done) {
+        dispatch.layerNorm(x, x, self.dec_ln_w, null, @floatCast(cfg.dec_eps));
+        matVecDec(self.embed, x, null, logits, th, helper);
+    }
     stt.pos = pos + 1;
 }
 
@@ -823,6 +1293,8 @@ pub fn transcribe(
         .cross_k = alloc.alloc(f32, @as(usize, cfg.decoder_layers) * enc.len * d) catch return error.OutOfMemory,
         .cross_v = alloc.alloc(f32, @as(usize, cfg.decoder_layers) * enc.len * d) catch return error.OutOfMemory,
     };
+    stt.gpu = metal.createDecoderBuffers(alloc, stt.cross_k.len * 4, stt.self_k.len * 4);
+    defer if (stt.gpu) |bufs| metal.releaseDecoderBuffers(bufs);
     for (self.dec_layers, 0..) |*layer, li| {
         const kv = alloc.alloc(f32, enc.len * 2 * d) catch return error.OutOfMemory;
         dispatch.matMulPar(enc.data, d, 2 * d, layer.cross_attn.kv_w, null, kv, params.threads);
@@ -836,6 +1308,26 @@ pub fn transcribe(
                 @memcpy(cv[(hh * enc.len + t) * dh2 ..][0..dh2], kv[t * 2 * d + d + hh * dh2 ..][0..dh2]);
             }
         }
+    }
+    if (stt.gpu) |bufs| {
+        const gk = alloc.alloc(f32, stt.cross_k.len) catch return error.OutOfMemory;
+        const gv = alloc.alloc(f32, stt.cross_v.len) catch return error.OutOfMemory;
+        const dh2 = self.dec_head_dim;
+        const H2: usize = cfg.decoder_heads;
+        for (0..cfg.decoder_layers) |li| {
+            for (0..H2) |hh| {
+                for (0..enc.len) |t| {
+                    for (0..dh2) |j| {
+                        const packed_off = li * enc.len * d + (hh * enc.len + t) * dh2 + j;
+                        const row_off = li * enc.len * d + t * d + hh * dh2 + j;
+                        gk[row_off] = stt.cross_k[packed_off];
+                        gv[row_off] = stt.cross_v[packed_off];
+                    }
+                }
+            }
+        }
+        _ = metal.writeDecoderBuffer(bufs.cross_k, std.mem.sliceAsBytes(gk));
+        _ = metal.writeDecoderBuffer(bufs.cross_v, std.mem.sliceAsBytes(gv));
     }
     const ws = DecWs{
         .x = alloc.alloc(f32, d) catch return error.OutOfMemory,
@@ -872,7 +1364,7 @@ pub fn transcribe(
     const limit: u32 = @min(params.max_new_tokens, @as(u32, @intCast(max_pos - 1)));
     var step: u32 = 0;
     while (step < limit) : (step += 1) {
-        try decStep(self, ws, &stt, enc.len, next, logits, params.threads, helper_ptr);
+        try decStep(self, alloc, ws, &stt, enc.len, next, logits, params.threads, helper_ptr);
         common.applySuppress(logits, params, step == 0);
         next = common.argmaxPenalty(logits, out_ids.items, params.repetition_penalty);
         if (common.isEos(params.eos_ids, next) or next == cfg.eos_id) break;
