@@ -266,6 +266,7 @@ const Gpu = struct {
     pipeline_f16: *MTLComputePipelineState,
     pipeline_gemm_q8_0: *MTLComputePipelineState,
     pipeline_gemm_q4_0: *MTLComputePipelineState,
+    pipeline_gemm_q4_k: *MTLComputePipelineState,
     pipeline_gemv: *MTLComputePipelineState,
     pipeline_add_bias: *MTLComputePipelineState,
     pipeline_add: *MTLComputePipelineState,
@@ -277,6 +278,7 @@ const Gpu = struct {
     pipeline_gemv_f32: *MTLComputePipelineState,
     pipeline_gemv_q8_0: *MTLComputePipelineState,
     pipeline_gemv_q4_0: *MTLComputePipelineState,
+    pipeline_gemv_q4_k: *MTLComputePipelineState,
     pipeline_copy: *MTLComputePipelineState,
     pipeline_attn1_scores: *MTLComputePipelineState,
     pipeline_attn1_values: *MTLComputePipelineState,
@@ -772,7 +774,103 @@ const shader_source: [:0]const u8 =
     \\    if (lane == 0 && row < pc.n) c[row] = acc;
     \\}
     \\
-\\struct GraphParams { uint rows; uint cols; uint heads; uint dh; float scale; float eps; };
+
+    \\inline uint q4kBits6(device const uchar* b, uint base, uint bitpos) {
+    \\    uint bytepos = bitpos / 8u;
+    \\    uint shift = bitpos % 8u;
+    \\    uint v = uint(b[base + bytepos]) | (uint(b[base + bytepos + 1u]) << 8) | (uint(b[base + bytepos + 2u]) << 16);
+    \\    return (v >> shift) & 63u;
+    \\}
+    \\
+    \\inline float q4kAt(device const uchar* b, uint row, uint k, uint kdim) {
+    \\    uint sb = k / 256u;
+    \\    uint idx = k % 256u;
+    \\    uint base = row * (kdim / 256u) * 144u + sb * 144u;
+    \\    float d = f16At((device const ushort*)b, base / 2u);
+    \\    float dmin = f16At((device const ushort*)b, (base + 2u) / 2u);
+    \\    uint grp = idx / 32u;
+    \\    float sc = float(q4kBits6(b, base + 4u, grp * 6u)) * d;
+    \\    float mn = float(q4kBits6(b, base + 4u, (grp + 8u) * 6u)) * dmin;
+    \\    uint byte = uint(b[base + 16u + idx / 2u]);
+    \\    uint nib = (idx % 2u == 0u) ? (byte & 15u) : (byte >> 4);
+    \\    return mn + float(nib) * sc;
+    \\}
+    \\
+\\kernel void gemm_q4_k(
+    \\    device const float* a [[buffer(0)]],
+    \\    device const uchar* b [[buffer(1)]],
+    \\    device float* c [[buffer(2)]],
+    \\    constant GemmParams& pc [[buffer(3)]],
+    \\    uint2 tgid [[threadgroup_position_in_grid]],
+    \\    uint2 lid [[thread_position_in_threadgroup]]
+    \\) {
+    \\    threadgroup float As[16][65];
+    \\    threadgroup float Bs[16][65];
+    \\    uint tx = lid.x;
+    \\    uint ty = lid.y;
+    \\    uint lin = ty * 16 + tx;
+    \\    uint brow = tgid.y * 64;
+    \\    uint bcol = tgid.x * 64;
+    \\    float acc[4][4];
+    \\    for (uint ii = 0; ii < 4; ii++) {
+    \\        for (uint jj = 0; jj < 4; jj++) acc[ii][jj] = 0.0f;
+    \\    }
+    \\    for (uint t = 0; t < pc.k; t += 16) {
+    \\        for (uint i = 0; i < 4; i++) {
+    \\            uint idx = lin + i * 256;
+    \\            uint ar = idx / 16;
+    \\            uint ak = idx % 16;
+    \\            uint gr = brow + ar;
+    \\            uint gk = t + ak;
+    \\            As[ak][ar] = (gr < pc.m && gk < pc.k) ? a[gr * pc.k + gk] : 0.0f;
+    \\            uint br = idx / 16;
+    \\            uint bk = idx % 16;
+    \\            uint gk2 = t + bk;
+    \\            uint gc = bcol + br;
+    \\            Bs[bk][br] = (gk2 < pc.k && gc < pc.n) ? q4kAt(b, gc, gk2, pc.k) : 0.0f;
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        for (uint kk = 0; kk < 16; kk++) {
+    \\            float av[4];
+    \\            float bv[4];
+    \\            for (uint ii = 0; ii < 4; ii++) av[ii] = As[kk][ty * 4 + ii];
+    \\            for (uint jj = 0; jj < 4; jj++) bv[jj] = Bs[kk][tx * 4 + jj];
+    \\            for (uint ii = 0; ii < 4; ii++) {
+    \\                for (uint jj = 0; jj < 4; jj++) acc[ii][jj] += av[ii] * bv[jj];
+    \\            }
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    for (uint ii = 0; ii < 4; ii++) {
+    \\        uint row = brow + ty * 4 + ii;
+    \\        for (uint jj = 0; jj < 4; jj++) {
+    \\            uint col = bcol + tx * 4 + jj;
+    \\            if (row < pc.m && col < pc.n) c[row * pc.n + col] = acc[ii][jj];
+    \\        }
+    \\    }
+    \\}
+    \\
+    \\kernel void gemv_q4_k(
+    \\    device const float* a [[buffer(0)]],
+    \\    device const uchar* b [[buffer(1)]],
+    \\    device float* c [[buffer(2)]],
+    \\    constant GemvParams& pc [[buffer(3)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lid [[thread_index_in_threadgroup]]
+    \\) {
+    \\    threadgroup float red[256];
+    \\    uint lane = lid % 32;
+    \\    uint warp = lid / 32;
+    \\    uint row = tgid * 8 + warp;
+    \\    float acc = 0.0f;
+    \\    if (row < pc.n) {
+    \\        for (uint kk = lane; kk < pc.k; kk += 32) acc += a[kk] * q4kAt(b, row, kk, pc.k);
+    \\    }
+    \\    for (uint stride = 16; stride > 0; stride >>= 1) acc += simd_shuffle_down(acc, stride);
+    \\    if (lane == 0 && row < pc.n) c[row] = acc;
+    \\}
+    \\
+    \\struct GraphParams { uint rows; uint cols; uint heads; uint dh; float scale; float eps; };
     \\struct GemvFusedParams { uint n; uint k; uint flags; };
     \\struct QkvGemvParams { uint qn; uint kn; uint vn; uint k; };
     \\struct QkRopeParams { uint q_heads; uint kv_heads; uint dh; uint pos; float eps; };
@@ -2105,6 +2203,7 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
     const pipeline_f16 = makePipeline(device, library, "gemm_f16") orelse return null;
     const pipeline_gemm_q8_0 = makePipeline(device, library, "gemm_q8_0") orelse return null;
     const pipeline_gemm_q4_0 = makePipeline(device, library, "gemm_q4_0") orelse return null;
+    const pipeline_gemm_q4_k = makePipeline(device, library, "gemm_q4_k") orelse return null;
     const pipeline_gemv = makePipeline(device, library, "gemv_bf16") orelse return null;
     const pipeline_add_bias = makePipeline(device, library, "add_bias") orelse return null;
     const pipeline_add = makePipeline(device, library, "add_inplace") orelse return null;
@@ -2116,6 +2215,7 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
     const pipeline_gemv_f32 = makePipeline(device, library, "gemv_f32") orelse return null;
     const pipeline_gemv_q8_0 = makePipeline(device, library, "gemv_q8_0") orelse return null;
     const pipeline_gemv_q4_0 = makePipeline(device, library, "gemv_q4_0") orelse return null;
+    const pipeline_gemv_q4_k = makePipeline(device, library, "gemv_q4_k") orelse return null;
     const pipeline_copy = makePipeline(device, library, "copy_vec") orelse return null;
     const pipeline_attn1_scores = makePipeline(device, library, "attn1_scores") orelse return null;
     const pipeline_attn1_values = makePipeline(device, library, "attn1_values") orelse return null;
@@ -2166,6 +2266,7 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
         .pipeline_f16 = pipeline_f16,
         .pipeline_gemm_q8_0 = pipeline_gemm_q8_0,
         .pipeline_gemm_q4_0 = pipeline_gemm_q4_0,
+        .pipeline_gemm_q4_k = pipeline_gemm_q4_k,
         .pipeline_gemv = pipeline_gemv,
         .pipeline_add_bias = pipeline_add_bias,
         .pipeline_add = pipeline_add,
@@ -2177,6 +2278,7 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
         .pipeline_gemv_f32 = pipeline_gemv_f32,
         .pipeline_gemv_q8_0 = pipeline_gemv_q8_0,
         .pipeline_gemv_q4_0 = pipeline_gemv_q4_0,
+        .pipeline_gemv_q4_k = pipeline_gemv_q4_k,
         .pipeline_copy = pipeline_copy,
         .pipeline_attn1_scores = pipeline_attn1_scores,
         .pipeline_attn1_values = pipeline_attn1_values,
@@ -2538,6 +2640,41 @@ pub fn gemvQ4_0(alloc: std.mem.Allocator, x: []const f32, w_q: []const u8, out: 
     @memcpy(ba.mapped[0 .. x.len * 4], std.mem.sliceAsBytes(x));
     var pc = GemvParams{ .n = @intCast(n), .k = @intCast(k) };
     if (!runCompute(g, g.pipeline_gemv_q4_0, ba, bw, bc, std.mem.asBytes(&pc), (n + 7) / 8, 1, 256, 1)) return false;
+    @memcpy(std.mem.sliceAsBytes(out), bc.mapped[0 .. out.len * 4]);
+    return true;
+}
+
+
+pub fn gemmQ4K(alloc: std.mem.Allocator, a: []const f32, b_q: []const u8, c: []f32, m: usize, k: usize, n: usize) bool {
+    if (!supported or k % 256 != 0) return false;
+    if (a.len != m * k or b_q.len != n * (k / 256) * 144 or c.len != m * n) return false;
+    const g = getGpu(alloc) orelse return false;
+    lockGpu();
+    defer unlockGpu();
+    const bw = getWeightBuffer(g, b_q) orelse return false;
+    const ba = getBuffer(g, &g.cache_a, a.len * 4) orelse return false;
+    const bc = getBuffer(g, &g.cache_c, c.len * 4) orelse return false;
+    @memcpy(ba.mapped[0 .. a.len * 4], std.mem.sliceAsBytes(a));
+    var pc = GemmParams{ .m = @intCast(m), .n = @intCast(n), .k = @intCast(k) };
+    if (!runCompute(g, g.pipeline_gemm_q4_k, ba, bw, bc, std.mem.asBytes(&pc), (n + 63) / 64, (m + 63) / 64, 16, 16)) return false;
+    @memcpy(std.mem.sliceAsBytes(c), bc.mapped[0 .. c.len * 4]);
+    return true;
+}
+
+pub fn gemvQ4K(alloc: std.mem.Allocator, x: []const f32, w_q: []const u8, out: []f32) bool {
+    if (!supported) return false;
+    const n = out.len;
+    const k = x.len;
+    if (k % 256 != 0 or w_q.len != n * (k / 256) * 144) return false;
+    const g = getGpu(alloc) orelse return false;
+    lockGpu();
+    defer unlockGpu();
+    const bw = getWeightBuffer(g, w_q) orelse return false;
+    const ba = getBuffer(g, &g.cache_a, x.len * 4) orelse return false;
+    const bc = getBuffer(g, &g.cache_c, out.len * 4) orelse return false;
+    @memcpy(ba.mapped[0 .. x.len * 4], std.mem.sliceAsBytes(x));
+    var pc = GemvParams{ .n = @intCast(n), .k = @intCast(k) };
+    if (!runCompute(g, g.pipeline_gemv_q4_k, ba, bw, bc, std.mem.asBytes(&pc), (n + 7) / 8, 1, 256, 1)) return false;
     @memcpy(std.mem.sliceAsBytes(out), bc.mapped[0 .. out.len * 4]);
     return true;
 }
