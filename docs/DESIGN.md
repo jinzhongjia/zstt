@@ -92,10 +92,48 @@ thread-count invariant. F32/BF16 GEMMs use a 4x2 register-blocked kernel
 with 8 accumulators; softmax/GELU/SiLU use a vector polynomial exp.
 
 `matMulPar` (batched GEMM used by encoder projections and attention scores)
-optionally offloads large f32 GEMMs to Vulkan (`-Denable-vulkan`, default
-on): dynamically loaded `libvulkan`, best device wins (discrete >
+optionally offloads large f32/BF16 GEMMs to GPU. On macOS the preferred
+backend is native Metal (`-Denable-metal`, default on). The host-side backend
+is pure Zig: it dynamically loads `libobjc`, Foundation and Metal, calls the
+Objective-C runtime directly, and embeds MSL compute shaders that are compiled
+by Metal at runtime. There is no Swift, Objective-C or C++ shim. BF16 and
+f32 weights are cached in their original layout in shared Metal buffers keyed
+by their host weight addresses. Ephemeral attention operands are copied per
+call into per-size scratch buffers rather than being mistaken for persistent
+weights; activation/output buffers are reused by size.
+
+Vulkan (`-Denable-vulkan`, default on) remains the fallback/cross-platform
+backend: dynamically loaded `libvulkan`, best device wins (discrete >
 integrated), host-visible buffers with per-size cache, CPU fallback on any
-failure, `--no-gpu` disables. On Linux the offload is only compiled into
+failure. `--no-gpu` disables both GPU backends. Outside the graph paths below,
+both backends use synchronous operation-level offload, so small operations can
+still be dominated by host copies and command completion latency.
+
+Whisper f32 encoder transformers and decoder token steps have graph-level
+Metal paths. Moonshine f32 encoder transformers and decoder token steps use
+the same model: fused QKV/RoPE/attention/FFN/residual/logits kernels,
+GPU-resident self-KV and explicit per-transcription KV buffers. (The
+streaming Moonshine variant's sliding-window encoder stays on CPU; its
+decoder token steps use the same Metal graph.) Qwen3-ASR and
+Fun-ASR's Qwen decoder additionally have BF16 graph paths for the audio
+transformer encoder/projection, causal LLM prefill and each decoder token
+step. Those graphs cover RMSNorm, Q/K RMSNorm, NeoX RoPE, GQA, SwiGLU, KV-cache
+writes and logits; the expensive stride-2 Conv2D frontend stages also have a
+native Metal primitive. SenseVoice/Fun-ASR audio encoding has a SAN-M graph
+covering fused QKV projection, full attention, FSMN depthwise convolution,
+ReLU FFNs, residuals, intermediate norms and final encoder norms. Cohere's
+BF16 encoder transformer and decoder token steps have graph paths covering
+fused projections, RoPE/GQA attention, cross-attention, SwiGLU, residuals and
+logits. Nemotron's streaming FastConformer encoder has a graph path (f32 or
+BF16 weights) covering the SwiGLU FFN blocks, chunk-masked relative-position
+attention with learned bias_u/bias_v, the GLU convolution module and final
+norm; its RNNT joint decoder and language prompting remain host-side. Zipformer
+still uses operation-level GPU offload plus CPU kernels. This is graph-level transformer offload rather than a
+literal single command buffer for the entire model: mel extraction, token
+control/sampling, prompt/embedding assembly and some convolution input/output
+copies remain host-side. The CPU implementation remains the fallback for
+quantized weights, missing Metal support or incompatible shapes. On Linux the Vulkan
+offload is only compiled into
 dynamically linked libc builds (`*-linux-gnu`); musl static and non-libc
 builds are CPU-only, since Zig's built-in ELF loader cannot resolve
 `libvulkan`'s libc imports. See `docs/BENCHMARKS.md`.
@@ -137,7 +175,13 @@ builds are CPU-only, since Zig's built-in ELF loader cannot resolve
   interleaved RoPE (GPT-J pair layout), then a KV-cached decoder with
   causal self-attention, cross-attention and a gated SiLU MLP
   (`fc1` 2× wide, first half up / second half gate). Greedy decoding from
-  `<s>` to `</s>`; the LM head is tied to the token embedding.
+  `<s>` to `</s>`; the LM head is tied to the token embedding. The streaming
+  variant (`moonshine_streaming`, e.g. moonshine-streaming-tiny) uses a
+  different frontend — 5 ms waveform frames with per-frame CMVN, asinh
+  compression, a linear layer and two stride-2 causal convs — plus gamma+1
+  LayerNorms, per-layer sliding-window encoder attention without RoPE, and
+  a learned encoder pos_emb added before cross-attention; its decoder
+  (partial RoPE, gated MLP) matches the layout above.
 - **Zipformer (icefall/k2)**: 80-dim Kaldi fbank (Povey window, per-frame DC
   removal + preemphasis, snip-edges=false with edge-repeating reflection) →
   Conv2dSubsampling (SwooshR, ConvNeXt with a streaming left pad, BiasNorm) →
