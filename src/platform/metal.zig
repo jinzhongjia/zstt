@@ -4061,15 +4061,21 @@ fn graphCohereFfn(
     ff: usize,
     eps: f32,
     residual_scale: f32,
+    wkind: u32,
 ) void {
     var npc = GraphParams{ .rows = @intCast(tokens), .cols = @intCast(d), .heads = 0, .dh = 0, .scale = 0, .eps = eps };
+    const gemmFn: *const fn (*MTLComputeCommandEncoder, *Gpu, MetalBuf, usize, MetalBuf, usize, usize, usize, usize) void = switch (wkind) {
+        0 => graphGemm,
+        1 => graphGemmBf16,
+        else => graphGemmF16,
+    };
     graphRmsNorm(enc, g, scratch, xoff, hoff, lnw, &npc);
-    graphGemmBf16(enc, g, scratch, hoff, gatew, gateoff, tokens, d, ff);
+    gemmFn(enc, g, scratch, hoff, gatew, gateoff, tokens, d, ff);
     graphBias(enc, g, scratch, gateoff, gateb, tokens, ff);
-    graphGemmBf16(enc, g, scratch, hoff, upw, upoff, tokens, d, ff);
+    gemmFn(enc, g, scratch, hoff, upw, upoff, tokens, d, ff);
     graphBias(enc, g, scratch, upoff, upb, tokens, ff);
     graphSwiglu(enc, g, scratch, gateoff, upoff, actoff, tokens * ff);
-    graphGemmBf16(enc, g, scratch, actoff, downw, tmpoff, tokens, ff, d);
+    gemmFn(enc, g, scratch, actoff, downw, tmpoff, tokens, ff, d);
     graphBias(enc, g, scratch, tmpoff, downb, tokens, d);
     graphAddScaled(enc, g, scratch, xoff, tmpoff, tokens * d, residual_scale);
 }
@@ -4078,7 +4084,7 @@ fn graphCohereFfn(
 /// The convolutional subsampling frontend remains outside this graph; `x` is
 /// already projected to d_model. Weights are BF16 row-major [out,in], while
 /// norms/biases/activations are f32.
-pub fn cohereEncoderBf16(
+pub fn cohereEncoderGraph(
     alloc: std.mem.Allocator,
     x: []const f32,
     layers: []const CohereEncoderGraphLayer,
@@ -4091,8 +4097,13 @@ pub fn cohereEncoderBf16(
     ff: usize,
     conv_kernel: usize,
     eps: f32,
-    out: []f32,
+    out: []f32,    wkind: u32,
 ) bool {
+    const gemmFn: *const fn (*MTLComputeCommandEncoder, *Gpu, MetalBuf, usize, MetalBuf, usize, usize, usize, usize) void = switch (wkind) {
+        0 => graphGemm,
+        1 => graphGemmBf16,
+        else => graphGemmF16,
+    };
     if (!supported or layers.len == 0 or tokens == 0 or x.len != tokens * d or out.len != tokens * d) return false;
     if (d == 0 or heads == 0 or d % heads != 0 or ff == 0 or conv_kernel == 0) return false;
     const dh = d / heads;
@@ -4192,33 +4203,33 @@ pub fn cohereEncoderBf16(
         const f2dw = getWeightBuffer(g, layer.ff2_down_w) orelse return false;
         const f2db = biasBuf(g, layer.ff2_down_b, d, zero) orelse return false;
 
-        graphCohereFfn(enc, g, scratch, xoff, hoff, gateoff, upoff, actoff, tmpoff, lnff1, f1gw, f1gb, f1uw, f1ub, f1dw, f1db, tokens, d, ff, eps, 0.5);
+        graphCohereFfn(enc, g, scratch, xoff, hoff, gateoff, upoff, actoff, tmpoff, lnff1, f1gw, f1gb, f1uw, f1ub, f1dw, f1db, tokens, d, ff, eps, 0.5, wkind);
 
         graphRmsNorm(enc, g, scratch, xoff, hoff, lnatt, &npc);
-        graphGemmBf16(enc, g, scratch, hoff, qw, qoff, tokens, d, d);
-        graphGemmBf16(enc, g, scratch, hoff, kw, koff, tokens, d, d);
-        graphGemmBf16(enc, g, scratch, hoff, vw, voff, tokens, d, d);
+        gemmFn(enc, g, scratch, hoff, qw, qoff, tokens, d, d);
+        gemmFn(enc, g, scratch, hoff, kw, koff, tokens, d, d);
+        gemmFn(enc, g, scratch, hoff, vw, voff, tokens, d, d);
         graphRmsNorm(enc, g, scratch, qoff, qoff, qnw, &head_pc);
         graphRmsNorm(enc, g, scratch, koff, koff, knw, &head_pc);
         graphRopeNeoX(enc, g, scratch, qoff, cosb, sinb, tokens, d, heads, dh, dh, 0);
         graphRopeNeoX(enc, g, scratch, koff, cosb, sinb, tokens, d, heads, dh, dh, 0);
         graphAttnFullGqa(enc, g, scratch, qoff, koff, voff, scoreoff, attoff, tokens, d, heads, dh);
-        graphGemmBf16(enc, g, scratch, attoff, ow, tmpoff, tokens, d, d);
+        gemmFn(enc, g, scratch, attoff, ow, tmpoff, tokens, d, d);
         graphBias(enc, g, scratch, tmpoff, ob, tokens, d);
         graphAddScaled(enc, g, scratch, xoff, tmpoff, tokens * d, 1.0);
 
         graphRmsNorm(enc, g, scratch, xoff, hoff, lnconv, &npc);
-        graphGemmBf16(enc, g, scratch, hoff, pw1w, pw1off, tokens, d, 2 * d);
+        gemmFn(enc, g, scratch, hoff, pw1w, pw1off, tokens, d, 2 * d);
         graphBias(enc, g, scratch, pw1off, pw1b, tokens, 2 * d);
         graphGluTransposeCt(enc, g, scratch, pw1off, dwinoff, tokens, d);
         graphDwConv1d(enc, g, scratch, dwinoff, dww, dwoutoff, dwb, d, tokens, conv_kernel, 1, conv_kernel / 2, tokens);
         graphSilu(enc, g, scratch, dwoutoff, tokens * d);
         graphTransposeCt(enc, g, scratch, dwoutoff, hoff, tokens, d);
-        graphGemmBf16(enc, g, scratch, hoff, pw2w, tmpoff, tokens, d, d);
+        gemmFn(enc, g, scratch, hoff, pw2w, tmpoff, tokens, d, d);
         graphBias(enc, g, scratch, tmpoff, pw2b, tokens, d);
         graphAddScaled(enc, g, scratch, xoff, tmpoff, tokens * d, 1.0);
 
-        graphCohereFfn(enc, g, scratch, xoff, hoff, gateoff, upoff, actoff, tmpoff, lnff2, f2gw, f2gb, f2uw, f2ub, f2dw, f2db, tokens, d, ff, eps, 0.5);
+        graphCohereFfn(enc, g, scratch, xoff, hoff, gateoff, upoff, actoff, tmpoff, lnff2, f2gw, f2gb, f2uw, f2ub, f2dw, f2db, tokens, d, ff, eps, 0.5, wkind);
     }
     graphRmsNorm(enc, g, scratch, xoff, hoff, finalw, &npc);
     enc.endEncoding();
@@ -4233,7 +4244,7 @@ pub fn cohereEncoderBf16(
 /// Cross-K/V are precomputed once per transcription and live in gpu_buffers;
 /// self-K/V are appended in-place at the current position. Weights are BF16
 /// row-major [out,in], activations and caches are f32.
-pub fn cohereDecoderStepBf16(
+pub fn cohereDecoderStepGraph(
     alloc: std.mem.Allocator,
     x_input: []const f32,
     layers: []const CohereDecoderGraphLayer,
@@ -4253,14 +4264,14 @@ pub fn cohereDecoderStepBf16(
     cos_bytes: []const u8,
     sin_bytes: []const u8,
     eps: f32,
-    logits: []f32,
+    logits: []f32,    wkind: u32,
 ) bool {
     if (!supported or layers.len == 0 or x_input.len != d or pos >= max_pos or cross_len == 0) return false;
     if (q_heads == 0 or kv_heads == 0 or q_heads % kv_heads != 0 or hd == 0 or hd > 256 or hd % 2 != 0) return false;
     const q_dim = q_heads * hd;
     const kv_dim = kv_heads * hd;
     const vocab = logits.len;
-    if (vocab == 0 or head_w.len != vocab * d * 2) return false;
+    if (vocab == 0 or head_w.len != vocab * d * (if (wkind == 0) @as(usize, 4) else 2)) return false;
     if (self_k_host.len != layers.len * max_pos * kv_dim or self_v_host.len != self_k_host.len) return false;
     if (gpu_buffers.self_k.size != self_k_host.len * 4 or gpu_buffers.self_v.size != self_k_host.len * 4) return false;
     if (gpu_buffers.cross_k.size != layers.len * cross_len * q_dim * 4 or gpu_buffers.cross_v.size != gpu_buffers.cross_k.size) return false;
@@ -4347,24 +4358,24 @@ pub fn cohereDecoderStepBf16(
         const layer_crossv = li * cross_len * q_dim * 4;
 
         graphRmsNorm(enc, g, scratch, xoff, hoff, snw, &npc);
-        graphGemvQkvBf16(enc, g, scratch, hoff, qw, kw, vw, qoff, selfkb, cur_selfk, selfvb, cur_selfv, q_dim, kv_dim, kv_dim, d, 1);
+        graphGemvQkvBf16(enc, g, scratch, hoff, qw, kw, vw, qoff, selfkb, cur_selfk, selfvb, cur_selfv, q_dim, kv_dim, kv_dim, d, wkind);
         graphQkRmsRope(enc, g, scratch, qoff, selfkb, cur_selfk, qnw, knw, cosb, sinb, q_heads, kv_heads, hd, pos, eps);
         graphAttn1Gqa(enc, g, scratch, qoff, selfkb, layer_selfk, selfvb, layer_selfv, scoreoff, attoff, pos + 1, kv_dim, q_heads, hd);
-        graphGemvBf16Fused(enc, g, scratch, attoff, ow, xoff, zero, xoff, d, q_dim, 2, 1);
+        graphGemvBf16Fused(enc, g, scratch, attoff, ow, xoff, zero, xoff, d, q_dim, 2, wkind);
 
         graphRmsNorm(enc, g, scratch, xoff, hoff, cnw, &npc);
-        graphGemvBf16Fused(enc, g, scratch, hoff, cqw, qoff, zero, qoff, q_dim, d, 0, 1);
+        graphGemvBf16Fused(enc, g, scratch, hoff, cqw, qoff, zero, qoff, q_dim, d, 0, wkind);
         graphRmsNorm(enc, g, scratch, qoff, qoff, cqnw, &head_pc);
         graphAttn1Gqa(enc, g, scratch, qoff, crosskb, layer_crossk, crossvb, layer_crossv, scoreoff, attoff, cross_len, q_dim, q_heads, hd);
-        graphGemvBf16Fused(enc, g, scratch, attoff, cow, xoff, zero, xoff, d, q_dim, 2, 1);
+        graphGemvBf16Fused(enc, g, scratch, attoff, cow, xoff, zero, xoff, d, q_dim, 2, wkind);
 
         graphRmsNorm(enc, g, scratch, xoff, hoff, fnw, &npc);
-        graphGemv2Bf16(enc, g, scratch, hoff, gatew, upw, gateoff, upoff, ff, d, 1);
+        graphGemv2Bf16(enc, g, scratch, hoff, gatew, upw, gateoff, upoff, ff, d, wkind);
         graphSwiglu(enc, g, scratch, gateoff, upoff, actoff, ff);
-        graphGemvBf16Fused(enc, g, scratch, actoff, downw, xoff, zero, xoff, d, ff, 2, 1);
+        graphGemvBf16Fused(enc, g, scratch, actoff, downw, xoff, zero, xoff, d, ff, 2, wkind);
     }
     graphRmsNorm(enc, g, scratch, xoff, hoff, finalw, &npc);
-    graphGemvBf16Fused(enc, g, scratch, hoff, headb, logitoff, zero, logitoff, vocab, d, 0, 1);
+    graphGemvBf16Fused(enc, g, scratch, hoff, headb, logitoff, zero, logitoff, vocab, d, 0, wkind);
     enc.endEncoding();
     cb.commit();
     cb.waitUntilCompleted();
