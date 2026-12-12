@@ -311,6 +311,8 @@ const Gpu = struct {
     pipeline_frame_cmvn: *MTLComputePipelineState,
     pipeline_conv1d_im2col: *MTLComputePipelineState,
     pipeline_attn_window: *MTLComputePipelineState,
+    pipeline_lstm_gates: *MTLComputePipelineState,
+    pipeline_add_relu: *MTLComputePipelineState,
     cache_dyn: std.AutoHashMap(usize, MetalBuf),
     cache_session: std.AutoHashMap(usize, MetalBuf),
     graph_scratch: ?MetalBuf = null,
@@ -871,7 +873,37 @@ const shader_source: [:0]const u8 =
     \\    if (lane == 0 && row < pc.n) c[row] = acc;
     \\}
     \\
-    \\struct GraphParams { uint rows; uint cols; uint heads; uint dh; float scale; float eps; };
+    
+    \\kernel void lstm_gates(
+    \\    device const float* gates [[buffer(0)]],
+    \\    device float* cstate [[buffer(1)]],
+    \\    device float* hstate [[buffer(2)]],
+    \\    constant GemvParams& pc [[buffer(3)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    if (gid >= pc.n) return;
+    \\    uint hd = pc.n;
+    \\    float i_gate = 1.0f / (1.0f + exp(-gates[gid]));
+    \\    float f_gate = 1.0f / (1.0f + exp(-gates[hd + gid]));
+    \\    float g_gate = tanh(gates[2u * hd + gid]);
+    \\    float o_gate = 1.0f / (1.0f + exp(-gates[3u * hd + gid]));
+    \\    float c_new = f_gate * cstate[gid] + i_gate * g_gate;
+    \\    cstate[gid] = c_new;
+    \\    hstate[gid] = o_gate * tanh(c_new);
+    \\}
+    \\
+    \\kernel void add_relu(
+    \\    device const float* a [[buffer(0)]],
+    \\    device const float* b [[buffer(1)]],
+    \\    device float* out [[buffer(2)]],
+    \\    constant GemvParams& pc [[buffer(3)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    if (gid >= pc.n) return;
+    \\    out[gid] = max(a[gid] + b[gid], 0.0f);
+    \\}
+    \\
+\\struct GraphParams { uint rows; uint cols; uint heads; uint dh; float scale; float eps; };
     \\struct TiledAttnParams { uint seq; uint cols; uint heads; uint dh; float scale; uint block; };
     \\struct GemvFusedParams { uint n; uint k; uint flags; };
     \\struct QkvGemvParams { uint qn; uint kn; uint vn; uint k; };
@@ -2316,6 +2348,8 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
     const pipeline_frame_cmvn = makePipeline(device, library, "frame_cmvn_comp") orelse return null;
     const pipeline_conv1d_im2col = makePipeline(device, library, "conv1d_im2col") orelse return null;
     const pipeline_attn_window = makePipeline(device, library, "attn_window") orelse return null;
+    const pipeline_lstm_gates = makePipeline(device, library, "lstm_gates") orelse return null;
+    const pipeline_add_relu = makePipeline(device, library, "add_relu") orelse return null;
     return .{
         .device = device,
         .queue = queue,
@@ -2380,6 +2414,8 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
         .pipeline_frame_cmvn = pipeline_frame_cmvn,
         .pipeline_conv1d_im2col = pipeline_conv1d_im2col,
         .pipeline_attn_window = pipeline_attn_window,
+        .pipeline_lstm_gates = pipeline_lstm_gates,
+        .pipeline_add_relu = pipeline_add_relu,
         .cache_a = std.AutoHashMap(usize, MetalBuf).init(alloc),
         .cache_b = std.AutoHashMap(usize, MetalBuf).init(alloc),
         .cache_c = std.AutoHashMap(usize, MetalBuf).init(alloc),
@@ -4913,6 +4949,146 @@ fn graphCohereFfn(
 /// The convolutional subsampling frontend remains outside this graph; `x` is
 /// already projected to d_model. Weights are BF16 row-major [out,in], while
 /// norms/biases/activations are f32.
+
+pub const NemotronLstmGraphLayer = struct {
+    w_ih: []const u8,
+    b_ih: []const u8,
+    w_hh: []const u8,
+    b_hh: []const u8,
+};
+
+fn graphLstmGates(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, gatesoff: usize, coff: usize, hoff: usize, hd: usize) void {
+    var pc = GemvParams{ .n = @intCast(hd), .k = 0 };
+    enc.setComputePipelineState(g.pipeline_lstm_gates);
+    enc.setBuffer(scratch.buffer, gatesoff, 0);
+    enc.setBuffer(scratch.buffer, coff, 1);
+    enc.setBuffer(scratch.buffer, hoff, 2);
+    enc.setBytes(&pc, @sizeOf(GemvParams), 3);
+    enc.dispatchThreadgroups(MTLSize.init((hd + 255) / 256, 1, 1), MTLSize.init(256, 1, 1));
+    barrier(enc);
+}
+
+fn graphAddRelu(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, aoff: usize, boff: usize, outoff: usize, n: usize) void {
+    var pc = GemvParams{ .n = @intCast(n), .k = 0 };
+    enc.setComputePipelineState(g.pipeline_add_relu);
+    enc.setBuffer(scratch.buffer, aoff, 0);
+    enc.setBuffer(scratch.buffer, boff, 1);
+    enc.setBuffer(scratch.buffer, outoff, 2);
+    enc.setBytes(&pc, @sizeOf(GemvParams), 3);
+    enc.dispatchThreadgroups(MTLSize.init((n + 255) / 256, 1, 1), MTLSize.init(256, 1, 1));
+    barrier(enc);
+}
+
+/// One RNNT prediction-network (LSTM) step as a Metal graph. State h/c are
+/// copied in from and back to host buffers each step (they are tiny).
+pub fn nemotronLstmStepGraph(
+    alloc: std.mem.Allocator,
+    input: []const f32,
+    layers: []const NemotronLstmGraphLayer,
+    proj_w: []const u8,
+    proj_b: []const u8,
+    h_host: []f32,
+    c_host: []f32,
+    hd: usize,
+    wkind: u32,
+    out: []f32,
+) bool {
+    if (!supported or layers.len == 0 or hd == 0 or input.len != hd or out.len != hd) return false;
+    if (h_host.len != layers.len * hd or c_host.len != h_host.len) return false;
+    const g = getGpu(alloc) orelse return false;
+    lockGpu();
+    defer unlockGpu();
+    const elems = [5]usize{ hd, 4 * hd, layers.len * hd, layers.len * hd, hd };
+    var off: [5]usize = undefined;
+    var cursor: usize = 0;
+    for (0..5) |i| {
+        off[i] = cursor;
+        cursor += align256(elems[i] * 4);
+    }
+    const inoff = off[0];
+    const gatesoff = off[1];
+    const hoff = off[2];
+    const coff = off[3];
+    const outoff = off[4];
+    const scratch = getGraphScratch(g, cursor) orelse return false;
+    @memcpy(scratch.mapped[inoff..][0..hd * 4], std.mem.sliceAsBytes(input));
+    @memcpy(scratch.mapped[hoff..][0..h_host.len * 4], std.mem.sliceAsBytes(h_host));
+    @memcpy(scratch.mapped[coff..][0..c_host.len * 4], std.mem.sliceAsBytes(c_host));
+    const projb = getBiasBuffer(g, proj_b, hd) orelse return false;
+    const projw = getWeightBuffer(g, proj_w) orelse return false;
+    const token = poolPush();
+    defer poolPop(token);
+    const cb = g.queue.commandBuffer() orelse return false;
+    const enc = cb.computeCommandEncoder() orelse return false;
+    for (layers, 0..) |layer, li| {
+        const wih = getWeightBuffer(g, layer.w_ih) orelse return false;
+        const bih = getBiasBuffer(g, layer.b_ih, 4 * hd) orelse return false;
+        const whh = getWeightBuffer(g, layer.w_hh) orelse return false;
+        const bhh = getBiasBuffer(g, layer.b_hh, 4 * hd) orelse return false;
+        const xoff = if (li == 0) inoff else hoff + (li - 1) * hd * 4;
+        graphGemvFused(enc, g, scratch, xoff, wih, gatesoff, bih, gatesoff, 4 * hd, hd, 0, wkind);
+        graphGemvFused(enc, g, scratch, hoff + li * hd * 4, whh, gatesoff, bhh, gatesoff, 4 * hd, hd, 2, wkind);
+        graphLstmGates(enc, g, scratch, gatesoff, coff + li * hd * 4, hoff + li * hd * 4, hd);
+    }
+    graphGemvFused(enc, g, scratch, hoff + (layers.len - 1) * hd * 4, projw, outoff, projb, outoff, hd, hd, 0, wkind);
+    enc.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    if (cb.status() != MTLCommandBufferStatusCompleted) return false;
+    @memcpy(std.mem.sliceAsBytes(h_host), scratch.mapped[hoff..][0..h_host.len * 4]);
+    @memcpy(std.mem.sliceAsBytes(c_host), scratch.mapped[coff..][0..c_host.len * 4]);
+    @memcpy(std.mem.sliceAsBytes(out), scratch.mapped[outoff..][0..out.len * 4]);
+    return true;
+}
+
+/// RNNT joint network for one encoder frame: relu(enc + dec) then the joint
+/// projection to vocab logits, as one Metal graph.
+pub fn nemotronJointGraph(
+    alloc: std.mem.Allocator,
+    enc_row: []const f32,
+    dec: []const f32,
+    joint_w: []const u8,
+    joint_b: []const u8,
+    hd: usize,
+    wkind: u32,
+    logits: []f32,
+) bool {
+    if (!supported or hd == 0 or enc_row.len != hd or dec.len != hd or logits.len == 0) return false;
+    const vocab = logits.len;
+    const g = getGpu(alloc) orelse return false;
+    lockGpu();
+    defer unlockGpu();
+    const elems = [4]usize{ hd, hd, hd, vocab };
+    var off: [4]usize = undefined;
+    var cursor: usize = 0;
+    for (0..4) |i| {
+        off[i] = cursor;
+        cursor += align256(elems[i] * 4);
+    }
+    const encoff = off[0];
+    const decoff = off[1];
+    const jinoff = off[2];
+    const logitoff = off[3];
+    const scratch = getGraphScratch(g, cursor) orelse return false;
+    @memcpy(scratch.mapped[encoff..][0..hd * 4], std.mem.sliceAsBytes(enc_row));
+    @memcpy(scratch.mapped[decoff..][0..hd * 4], std.mem.sliceAsBytes(dec));
+    const jw = getWeightBuffer(g, joint_w) orelse return false;
+    const jb = getBiasBuffer(g, joint_b, vocab) orelse return false;
+    const token = poolPush();
+    defer poolPop(token);
+    const cb = g.queue.commandBuffer() orelse return false;
+    const enc = cb.computeCommandEncoder() orelse return false;
+    graphAddRelu(enc, g, scratch, encoff, decoff, jinoff, hd);
+    graphGemvFused(enc, g, scratch, jinoff, jw, logitoff, jb, logitoff, vocab, hd, 0, wkind);
+    enc.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    if (cb.status() != MTLCommandBufferStatusCompleted) return false;
+    @memcpy(std.mem.sliceAsBytes(logits), scratch.mapped[logitoff..][0..logits.len * 4]);
+    return true;
+}
+
+
 pub fn cohereEncoderGraph(
     alloc: std.mem.Allocator,
     x: []const f32,
