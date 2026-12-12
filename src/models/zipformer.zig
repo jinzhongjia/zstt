@@ -361,6 +361,8 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         "model."
     else if (table.get("model_avg.encoder_embed.conv.0.weight") != null)
         "model_avg."
+    else if (table.get("encoder_embed.conv.0.weight") != null)
+        ""
     else
         return error.MissingTensor;
     const ld = Loader{ .alloc = alloc, .table = table, .prefix = prefix };
@@ -377,12 +379,20 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
                 std.fmt.allocPrint(alloc, "encoder.encoders.{d}.layers.{d}", .{ i, j }) catch return error.OutOfMemory;
             layers[j] = try loadLayer(ld, base);
         }
-        const ds_bias = if (ds > 1) try ld.flt(std.fmt.allocPrint(alloc, "encoder.encoders.{d}.downsample.bias", .{i}) catch return error.OutOfMemory) else &.{};
         const ds_w = alloc.alloc(f32, ds) catch return error.OutOfMemory;
         if (ds > 1) {
-            var sum: f32 = 0;
-            for (ds_bias) |v| sum += @exp(v);
-            for (0..ds) |g| ds_w[g] = @exp(ds_bias[g]) / sum;
+            const bias_name = std.fmt.allocPrint(alloc, "encoder.encoders.{d}.downsample.bias", .{i}) catch return error.OutOfMemory;
+            if (table.get(try ld.full(bias_name)) != null) {
+                const ds_bias = try ld.flt(bias_name);
+                var sum: f32 = 0;
+                for (ds_bias) |v| sum += @exp(v);
+                for (0..ds) |g| ds_w[g] = @exp(ds_bias[g]) / sum;
+            } else {
+                // GGUF exports store post-softmax downsample weights directly.
+                const wts = try ld.flt(std.fmt.allocPrint(alloc, "encoder.encoders.{d}.downsample.weights", .{i}) catch return error.OutOfMemory);
+                if (wts.len < ds) return error.DimensionMismatch;
+                @memcpy(ds_w, wts[0..ds]);
+            }
         } else ds_w[0] = 1;
         stacks[i] = .{
             .layers = layers,
@@ -396,12 +406,16 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         };
         if (stacks[i].chunk == 0) return error.InvalidConfig;
     }
-    const final_bias = try ld.flt("encoder.downsample_output.bias");
     const final_w = alloc.alloc(f32, 2) catch return error.OutOfMemory;
-    {
+    if (table.get(try ld.full("encoder.downsample_output.bias")) != null) {
+        const final_bias = try ld.flt("encoder.downsample_output.bias");
         var sum: f32 = 0;
         for (final_bias[0..2]) |v| sum += @exp(v);
         for (0..2) |g| final_w[g] = @exp(final_bias[g]) / sum;
+    } else {
+        const wts = try ld.flt("encoder.downsample_output.weights");
+        if (wts.len < 2) return error.DimensionMismatch;
+        @memcpy(final_w, wts[0..2]);
     }
     const norm_log = try ld.flt("encoder_embed.out_norm.log_scale");
     var m = ZipformerModel{
@@ -440,8 +454,20 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         if (cfg.decoder_dim == 0 or cfg.joiner_dim == 0 or cfg.context_size == 0) return error.InvalidConfig;
         m.dec_embed = try ld.view("decoder.embedding.weight");
         m.dec_conv_w = try ld.flt("decoder.conv.weight");
-        m.dec_proj_w = try ld.view("joiner.decoder_proj.weight");
-        m.dec_proj_b = try ld.flt("joiner.decoder_proj.bias");
+        if (table.get(try ld.full("joiner.decoder_proj.weight")) != null) {
+            m.dec_proj_w = try ld.view("joiner.decoder_proj.weight");
+            m.dec_proj_b = try ld.flt("joiner.decoder_proj.bias");
+        } else if (cfg.decoder_dim == cfg.joiner_dim and cfg.decoder_dim > 0) {
+            // sherpa X-ASR GGUF export: no decoder projection (dims already match).
+            const jd: usize = cfg.joiner_dim;
+            const ident = try alloc.alloc(f32, jd * jd);
+            @memset(ident, 0);
+            for (0..jd) |j| ident[j * jd + j] = 1.0;
+            m.dec_proj_w = .{ .bytes = std.mem.sliceAsBytes(ident), .dtype = .f32, .shape = .{ jd, jd, 0, 0 }, .ndim = 2 };
+            const zb = try alloc.alloc(f32, jd);
+            @memset(zb, 0);
+            m.dec_proj_b = zb;
+        } else return error.MissingTensor;
         m.join_out_w = try ld.view("joiner.output_linear.weight");
         m.join_out_b = try ld.flt("joiner.output_linear.bias");
     }
