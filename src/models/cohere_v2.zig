@@ -191,6 +191,25 @@ fn validBf16Weight(w: dt.TensorView, rows: usize, cols: usize) bool {
     return w.dtype == .bf16 and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * 2;
 }
 
+fn validGraphWeight(w: dt.TensorView, rows: usize, cols: usize, want: dt.DType) bool {
+    const esz: usize = switch (want) {
+        .f32 => 4,
+        .f16, .bf16 => 2,
+        else => return false,
+    };
+    return w.dtype == want and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * esz;
+}
+
+/// Graph weight kind: 0 = f32, 1 = bf16, 2 = f16.
+fn graphWeightKind(w: dt.TensorView) ?struct { kind: u32, want: dt.DType } {
+    return switch (w.dtype) {
+        .f32 => .{ .kind = 0, .want = .f32 },
+        .bf16 => .{ .kind = 1, .want = .bf16 },
+        .f16 => .{ .kind = 2, .want = .f16 },
+        else => null,
+    };
+}
+
 fn f32BytesC(x: []const f32) []const u8 {
     return std.mem.sliceAsBytes(x);
 }
@@ -357,13 +376,17 @@ fn tryMetalCohereEncode(self: *const CohereModel, alloc: std.mem.Allocator, x: [
     if (dh == 0 or dh % 2 != 0 or heads * dh != d) { metal.logFallback("cohere.encoder", "head-dim"); return false; }
     const ff = self.enc_layers[0].ff1_gate_w.dim(0);
     if (ff == 0 or self.enc_final_w.len != d) { metal.logFallback("cohere.encoder", "final-norm"); return false; }
+    const wk = graphWeightKind(self.enc_layers[0].ff1_gate_w) orelse {
+        metal.logFallback("cohere.encoder", "weight-dtype");
+        return false;
+    };
     const glayers = alloc.alloc(metal.CohereEncoderGraphLayer, self.enc_layers.len) catch return false;
     for (self.enc_layers, 0..) |*layer, i| {
         if (layer.ff1_gate_w.dim(0) != ff or layer.ff2_gate_w.dim(0) != ff) return false;
-        if (!validBf16Weight(layer.ff1_gate_w, ff, d) or !validBf16Weight(layer.ff1_up_w, ff, d) or !validBf16Weight(layer.ff1_down_w, d, ff)) { metal.logFallback("cohere.encoder", "ff1-weight"); return false; }
-        if (!validBf16Weight(layer.ff2_gate_w, ff, d) or !validBf16Weight(layer.ff2_up_w, ff, d) or !validBf16Weight(layer.ff2_down_w, d, ff)) { metal.logFallback("cohere.encoder", "ff2-weight"); return false; }
-        if (!validBf16Weight(layer.q_w, d, d) or !validBf16Weight(layer.k_w, d, d) or !validBf16Weight(layer.v_w, d, d) or !validBf16Weight(layer.o_w, d, d)) { metal.logFallback("cohere.encoder", "attn-weight"); return false; }
-        if (!validBf16Weight(layer.pw1_w, 2 * d, d) or !validBf16Weight(layer.pw2_w, d, d)) { metal.logFallback("cohere.encoder", "conv-weight"); return false; }
+        if (!validGraphWeight(layer.ff1_gate_w, ff, d, wk.want) or !validGraphWeight(layer.ff1_up_w, ff, d, wk.want) or !validGraphWeight(layer.ff1_down_w, d, ff, wk.want)) { metal.logFallback("cohere.encoder", "ff1-weight"); return false; }
+        if (!validGraphWeight(layer.ff2_gate_w, ff, d, wk.want) or !validGraphWeight(layer.ff2_up_w, ff, d, wk.want) or !validGraphWeight(layer.ff2_down_w, d, ff, wk.want)) { metal.logFallback("cohere.encoder", "ff2-weight"); return false; }
+        if (!validGraphWeight(layer.q_w, d, d, wk.want) or !validGraphWeight(layer.k_w, d, d, wk.want) or !validGraphWeight(layer.v_w, d, d, wk.want) or !validGraphWeight(layer.o_w, d, d, wk.want)) { metal.logFallback("cohere.encoder", "attn-weight"); return false; }
+        if (!validGraphWeight(layer.pw1_w, 2 * d, d, wk.want) or !validGraphWeight(layer.pw2_w, d, d, wk.want)) { metal.logFallback("cohere.encoder", "conv-weight"); return false; }
         if (layer.q_norm_w.len != dh or layer.k_norm_w.len != dh or layer.dw_w.len != d * cfg.conv_kernel or layer.dw_b.len != d) { metal.logFallback("cohere.encoder", "norm-conv-shape"); return false; }
         glayers[i] = .{
             .ln_ff1_w = f32BytesC(layer.ln_ff1_w),
@@ -397,7 +420,7 @@ fn tryMetalCohereEncode(self: *const CohereModel, alloc: std.mem.Allocator, x: [
             .ff2_down_b = f32BytesC(layer.ff2_down_b),
         };
     }
-    const ok_ce = metal.cohereEncoderBf16(
+    const ok_ce = metal.cohereEncoderGraph(
         alloc,
         x,
         glayers,
@@ -411,6 +434,7 @@ fn tryMetalCohereEncode(self: *const CohereModel, alloc: std.mem.Allocator, x: [
         cfg.conv_kernel,
         @floatCast(cfg.enc_eps),
         out,
+        wk.kind,
     );
     if (!ok_ce) metal.logFallback("cohere.encoder", "graph-failed");
     return ok_ce;
@@ -637,20 +661,23 @@ pub fn transcribe(
     var gpu_buffers: ?metal.DecoderBuffers = null;
     defer if (gpu_buffers) |bufs| metal.releaseDecoderBuffers(bufs);
     var glayers: []const metal.CohereDecoderGraphLayer = &.{};
+    var dec_wkind: u32 = 1;
     metal_decoder: {
         if (!metal.supported or self.dec_layers.len == 0 or q_heads == 0 or kv_heads == 0 or q_heads % kv_heads != 0) break :metal_decoder;
         if (head_dim == 0 or head_dim % 2 != 0 or q_heads * head_dim == 0) break :metal_decoder;
         const q_dim = q_heads * head_dim;
         const kv_dim = kv_heads * head_dim;
         const ff = self.dec_layers[0].gate_w.dim(0);
-        if (!validBf16Weight(self.embed, vocab, text_d)) break :metal_decoder;
+        const wk = graphWeightKind(self.dec_layers[0].gate_w) orelse break :metal_decoder;
+        dec_wkind = wk.kind;
+        if (!validGraphWeight(self.embed, vocab, text_d, wk.want)) break :metal_decoder;
         const arr = alloc.alloc(metal.CohereDecoderGraphLayer, self.dec_layers.len) catch break :metal_decoder;
         for (self.dec_layers, 0..) |*layer, i| {
             if (layer.gate_w.dim(0) != ff) break :metal_decoder;
-            if (!validBf16Weight(layer.q_w, q_dim, text_d) or !validBf16Weight(layer.k_w, kv_dim, text_d) or !validBf16Weight(layer.v_w, kv_dim, text_d)) break :metal_decoder;
-            if (!validBf16Weight(layer.o_w, text_d, q_dim)) break :metal_decoder;
-            if (!validBf16Weight(layer.cq_w, q_dim, text_d) or !validBf16Weight(layer.co_w, text_d, q_dim)) break :metal_decoder;
-            if (!validBf16Weight(layer.gate_w, ff, text_d) or !validBf16Weight(layer.up_w, ff, text_d) or !validBf16Weight(layer.down_w, text_d, ff)) break :metal_decoder;
+            if (!validGraphWeight(layer.q_w, q_dim, text_d, wk.want) or !validGraphWeight(layer.k_w, kv_dim, text_d, wk.want) or !validGraphWeight(layer.v_w, kv_dim, text_d, wk.want)) break :metal_decoder;
+            if (!validGraphWeight(layer.o_w, text_d, q_dim, wk.want)) break :metal_decoder;
+            if (!validGraphWeight(layer.cq_w, q_dim, text_d, wk.want) or !validGraphWeight(layer.co_w, text_d, q_dim, wk.want)) break :metal_decoder;
+            if (!validGraphWeight(layer.gate_w, ff, text_d, wk.want) or !validGraphWeight(layer.up_w, ff, text_d, wk.want) or !validGraphWeight(layer.down_w, text_d, ff, wk.want)) break :metal_decoder;
             arr[i] = .{
                 .self_norm_w = f32BytesC(layer.self_norm_w),
                 .q_w = layer.q_w.bytes,
@@ -680,6 +707,7 @@ pub fn transcribe(
         glayers = arr;
         use_metal = true;
     }
+    if (!use_metal and metal.supported and self.dec_layers.len > 0) metal.logFallback("cohere.decoder", "setup-validation");
     const logits = try alloc.alloc(f32, vocab);
     var history: std.ArrayList(u32) = .empty;
     errdefer history.deinit(alloc);
@@ -702,6 +730,7 @@ pub fn transcribe(
         eps: f32,
         threads: u32,
         use_metal: *bool,
+        dec_wkind: u32,
         gpu_buffers: ?metal.DecoderBuffers,
         glayers: []const metal.CohereDecoderGraphLayer,
         fn run(s: *@This(), token: u32, lg: []f32) LoadError!void {
@@ -711,7 +740,7 @@ pub fn transcribe(
             const x = try s.alloc.alloc(f32, d);
             dispatch.copyRow(x, s.self_m.embed, token);
             if (s.use_metal.*) {
-                if (metal.cohereDecoderStepBf16(
+                if (metal.cohereDecoderStepGraph(
                     s.alloc,
                     x,
                     s.glayers,
@@ -732,6 +761,7 @@ pub fn transcribe(
                     std.mem.sliceAsBytes(s.self_m.rope_sin),
                     s.eps,
                     lg,
+                    s.dec_wkind,
                 )) {
                     s.pos.* = p + 1;
                     return;
@@ -800,6 +830,7 @@ pub fn transcribe(
         .eps = eps,
         .threads = params.threads,
         .use_metal = &use_metal,
+        .dec_wkind = dec_wkind,
         .gpu_buffers = gpu_buffers,
         .glayers = glayers,
     };
