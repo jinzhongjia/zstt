@@ -216,6 +216,10 @@ pub const ZipCfg = struct {
     context_size: u32 = 2,
     /// Use the `model_avg` weights when a checkpoint contains both.
     use_model_avg: bool = false,
+    /// Frontend trained on Whisper-style log-mel features (hann window, no
+    /// pre-emphasis/DC removal, librosa mel, log10 clamp normalization)
+    /// instead of Kaldi fbank.
+    use_whisper_features: bool = false,
 };
 
 pub const XasrOnnxCfg = struct {
@@ -649,7 +653,7 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             zc.vocab_size = try uintField(root, "vocab_size", 0);
             zc.blank_id = try uintField(root, "blank_id", 0);
             const dcl = try uintField(root, "decode_chunk_len", 0);
-            zc.chunk_frames = if (dcl > 0) dcl / 2 else try uintField(root, "chunk_frames", 32);
+            zc.chunk_frames = if (dcl > 0) dcl / 2 else try uintField(root, "chunk_frames", 0);
             zc.left_context_frames = try uintField(root, "left_context_frames", 256);
             if (root.get("has_encoder_proj")) |v| if (v.asBool()) |b| {
                 zc.has_encoder_proj = b;
@@ -663,7 +667,11 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             if (root.get("use_model_avg")) |v| if (v.asBool()) |b| {
                 zc.use_model_avg = b;
             };
-            if (zc.vocab_size == 0 or zc.chunk_frames == 0 or zc.output_downsampling_factor != 2) return error.InvalidConfig;
+            if (root.get("use_whisper_features")) |v| if (v.asBool()) |b| {
+                zc.use_whisper_features = b;
+            };
+            // chunk_frames==0 is the dynamic-full sentinel (whole sequence one chunk)
+            if (zc.vocab_size == 0 or zc.output_downsampling_factor != 2) return error.InvalidConfig;
             cfg.zipformer = zc;
             cfg.frontend.n_mels = zc.feature_dim;
         },

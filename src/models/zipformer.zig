@@ -434,7 +434,7 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
             .ds_w = ds_w,
             .out_bypass = if (ds > 1) try ld.flt(std.fmt.allocPrint(alloc, "encoder.encoders.{d}.out_combiner.bypass_scale", .{i}) catch return error.OutOfMemory) else &.{},
         };
-        if (stacks[i].chunk == 0) return error.InvalidConfig;
+        // chunk==0 is the dynamic-full sentinel (see effChunk), not an error.
     }
     const final_w = alloc.alloc(f32, 2) catch return error.OutOfMemory;
     if (table.get(try ld.full("encoder.downsample_output.bias")) != null) {
@@ -823,6 +823,14 @@ const LayerDims = struct {
     debug: bool = false,
 };
 
+/// Icefall chunk semantics: chunk_size -1 (here: 0) or any size >= seq_len
+/// means the whole sequence is a single chunk. Fixed oversized constants
+/// must not leak into the chunkwise-conv scale computation, whose right-edge
+/// corrections are aligned to the true sequence length.
+fn effChunk(chunk: usize, t: usize) usize {
+    return if (chunk == 0 or chunk > t) t else chunk;
+}
+
 /// Relative-position attention weights, shape [heads][t][t].
 fn attentionWeights(
     alloc: std.mem.Allocator,
@@ -871,7 +879,7 @@ fn attentionWeights(
         const sc = aw[h * t * t ..][0 .. t * t];
         dispatch.matMulParDynamic(qh, qhd, t, kv, null, sc, dims.threads);
         // add relative position scores
-        const chunk = dims.chunk;
+        const chunk = effChunk(dims.chunk, t);
         const left_chunks = dims.left / chunk;
 
         for (0..t) |ti| {
@@ -1091,7 +1099,7 @@ fn convModule(
     glu(proj, t, c);
     if (dims.debug) dumpStats("conv_glu", proj[0 .. t * c]);
     // to channel-major with left/right padding
-    const chunk = dims.chunk;
+    const chunk = effChunk(dims.chunk, t);
     const right_pad = (chunk - (t % chunk)) % chunk;
     const len = left_pad + t + right_pad;
     const xc = alloc.alloc(f32, c * len) catch return error.OutOfMemory;
@@ -1289,7 +1297,7 @@ fn tryMetalStack(self: *const ZipformerModel, alloc: std.mem.Allocator, stack: *
         ff1,
         ff2,
         ff3,
-        stack.chunk,
+        effChunk(stack.chunk, ct),
         stack.left,
         cfg.pos_dim,
         wk.kind,
@@ -1551,7 +1559,7 @@ pub fn ctcGreedy(alloc: std.mem.Allocator, ids: []const u32) LoadError![]const u
 // Transducer (RNNT) decode
 // ---------------------------------------------------------------------------
 
-fn decoderStep(self: *const ZipformerModel, ctx: []const u32, out: []f32, tmp: []f32, threads: usize, debug: bool) LoadError!void {
+fn decoderStep(self: *const ZipformerModel, ctx: []const i32, out: []f32, tmp: []f32, threads: usize, debug: bool) LoadError!void {
     const cfg = self.cfg;
     const dd: usize = cfg.decoder_dim;
     const C: usize = cfg.context_size;
@@ -1559,7 +1567,15 @@ fn decoderStep(self: *const ZipformerModel, ctx: []const u32, out: []f32, tmp: [
     const cw = self.dec_conv_w orelse return error.UnsupportedFormat;
     if (tmp.len < dd * C or out.len < dd) return error.DimensionMismatch;
     const e = tmp[0 .. dd * C];
-    for (0..C) |k| dispatch.copyRow(e[k * dd ..][0..dd], emb, ctx[k]);
+    // Negative context ids are left-padding at utterance start: icefall
+    // embeds them as zero vectors (embedding clamp + (y>=0) mask).
+    for (0..C) |k| {
+        if (ctx[k] < 0) {
+            @memset(e[k * dd ..][0..dd], 0);
+        } else {
+            dispatch.copyRow(e[k * dd ..][0..dd], emb, @intCast(ctx[k]));
+        }
+    }
     for (0..dd) |o| {
         const g = o / 4;
         var acc: f32 = 0;
@@ -1590,8 +1606,10 @@ fn transducer(self: *const ZipformerModel, alloc: std.mem.Allocator, enc: EncOut
     const th: usize = params.threads;
     const edim = enc.data.len / enc.len;
     if (edim < jd) return error.DimensionMismatch;
-    const ctx = alloc.alloc(u32, C) catch return error.OutOfMemory;
-    @memset(ctx, cfg.blank_id);
+    const ctx = alloc.alloc(i32, C) catch return error.OutOfMemory;
+    // Icefall initial context: [-1]*(C-1) + [blank] (beam_search.py).
+    for (ctx) |*v| v.* = -1;
+    if (C > 0) ctx[C - 1] = @intCast(cfg.blank_id);
     const dec_tmp = alloc.alloc(f32, dd * C) catch return error.OutOfMemory;
     const dec_out = alloc.alloc(f32, dd) catch return error.OutOfMemory;
     try decoderStep(self, ctx, dec_out, dec_tmp, th, params.debug_dump);
@@ -1628,7 +1646,7 @@ fn transducer(self: *const ZipformerModel, alloc: std.mem.Allocator, enc: EncOut
                 active_len = nl;
             }
             for (1..C) |i| ctx[i - 1] = ctx[i];
-            ctx[C - 1] = best;
+            ctx[C - 1] = @intCast(best);
             try decoderStep(self, ctx, dec_out, dec_tmp, th, false);
         }
     }
@@ -1658,6 +1676,32 @@ pub fn kaldiMelParams(feature_dim: u32) melmod.Params {
     };
 }
 
+/// Whisper-style log-mel setup (OpenAI/knf whisper features): hann periodic
+/// window, no pre-emphasis or DC removal, librosa mel, log10 with the
+/// max-8 clamp and (x+4)/4 normalization (`normalize=true`).
+pub fn whisperMelParams(feature_dim: u32) melmod.Params {
+    return .{
+        .sample_rate = 16000,
+        .n_fft = 400,
+        .hop = 160,
+        .n_mels = feature_dim,
+        .fmin = 0,
+        .fmax = 8000,
+        .win_length = 400,
+        .window_periodic = true,
+        .window_povey = false,
+        .window_hamming = false,
+        .kaldi_mel = false,
+        .snip_edges = false,
+        .pad_mode = .reflect_both,
+        .remove_dc_frame = false,
+        .preemphasis = 0,
+        .input_scale = 1.0,
+        .log_kind = .log10,
+        .normalize = true,
+    };
+}
+
 pub fn transcribe(
     self: *const ZipformerModel,
     alloc: std.mem.Allocator,
@@ -1665,7 +1709,7 @@ pub fn transcribe(
     params: common.DecodeParams,
 ) LoadError![]const u32 {
     const cfg = self.cfg;
-    const p = kaldiMelParams(cfg.feature_dim);
+    const p = if (cfg.use_whisper_features) whisperMelParams(cfg.feature_dim) else kaldiMelParams(cfg.feature_dim);
     const nowNs = struct {
         fn f(io: std.Io) i128 {
             return std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
