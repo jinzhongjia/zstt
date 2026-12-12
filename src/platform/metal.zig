@@ -306,6 +306,7 @@ const Gpu = struct {
     pipeline_attn1_gqa: *MTLComputePipelineState,
     pipeline_attn_prefill_gqa: *MTLComputePipelineState,
     pipeline_attn_full_gqa: *MTLComputePipelineState,
+    pipeline_attn_full_gqa_tiled: *MTLComputePipelineState,
     pipeline_attn_rel_chunk: *MTLComputePipelineState,
     pipeline_frame_cmvn: *MTLComputePipelineState,
     pipeline_conv1d_im2col: *MTLComputePipelineState,
@@ -871,10 +872,11 @@ const shader_source: [:0]const u8 =
     \\}
     \\
     \\struct GraphParams { uint rows; uint cols; uint heads; uint dh; float scale; float eps; };
+    \\struct TiledAttnParams { uint seq; uint cols; uint heads; uint dh; float scale; uint block; };
     \\struct GemvFusedParams { uint n; uint k; uint flags; };
     \\struct QkvGemvParams { uint qn; uint kn; uint vn; uint k; };
     \\struct QkRopeParams { uint q_heads; uint kv_heads; uint dh; uint pos; float eps; };
-    \\struct RelAttnParams { uint seq; uint d; uint heads; uint dh; uint chunk; uint left_chunks; float scale; };
+    \\struct RelAttnParams { uint seq; uint d; uint heads; uint dh; uint chunk; uint left_chunks; float scale; uint q_start; uint block; };
     \\struct CmvnParams { uint frames; uint fl; float kscale; };
     \\struct Conv1dIm2colParams { uint t_in; uint cin; uint k; uint stride; uint pad; uint t_out; };
     \\struct WindowAttnParams { uint seq; uint d; uint heads; uint dh; uint left; uint right; float scale; };
@@ -1865,6 +1867,71 @@ const shader_source: [:0]const u8 =
     \\    }
     \\}
     \\
+    \\kernel void attn_full_gqa_tiled(
+    \\    device const float* q [[buffer(0)]],
+    \\    device const float* k [[buffer(1)]],
+    \\    device const float* v [[buffer(2)]],
+    \\    constant TiledAttnParams& pc [[buffer(3)]],
+    \\    device float* scores [[buffer(4)]],
+    \\    device float* out [[buffer(5)]],
+    \\    uint2 tgid [[threadgroup_position_in_grid]],
+    \\    uint lid [[thread_index_in_threadgroup]]
+    \\) {
+    \\    threadgroup float red[256];
+    \\    uint tl = tgid.x;
+    \\    uint h = tgid.y;
+    \\    uint seq = pc.seq;
+    \\    uint allowed = seq;
+    \\    uint kv_heads = pc.cols / pc.dh;
+    \\    uint q_per_kv = pc.heads / kv_heads;
+    \\    uint kh = h / q_per_kv;
+    \\    device float* sr = scores + (h * pc.block + tl) * seq;
+    \\    device const float* qr = q + tl * pc.heads * pc.dh + h * pc.dh;
+    \\    float local_max = -INFINITY;
+    \\    for (uint key = lid; key < allowed; key += 256) {
+    \\        device const float* kr = k + key * pc.cols + kh * pc.dh;
+    \\        float acc = 0.0f;
+    \\        for (uint j = 0; j < pc.dh; j++) acc += qr[j] * kr[j];
+    \\        acc *= pc.scale;
+    \\        sr[key] = acc;
+    \\        local_max = max(local_max, acc);
+    \\    }
+    \\    red[lid] = local_max;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint stride = 128; stride > 0; stride >>= 1) {
+    \\        if (lid < stride) red[lid] = max(red[lid], red[lid + stride]);
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    float mx = red[0];
+    \\    float local_sum = 0.0f;
+    \\    for (uint key = lid; key < allowed; key += 256) {
+    \\        float e = exp(sr[key] - mx);
+    \\        sr[key] = e;
+    \\        local_sum += e;
+    \\    }
+    \\    red[lid] = local_sum;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint stride = 128; stride > 0; stride >>= 1) {
+    \\        if (lid < stride) red[lid] += red[lid + stride];
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    float inv_sum = 1.0f / red[0];
+    \\    uint parts_per_dim = max(1u, 256u / pc.dh);
+    \\    uint di = lid / parts_per_dim;
+    \\    uint part = lid % parts_per_dim;
+    \\    float acc = 0.0f;
+    \\    if (di < pc.dh) {
+    \\        for (uint key = part; key < allowed; key += parts_per_dim) acc += sr[key] * inv_sum * v[key * pc.cols + kh * pc.dh + di];
+    \\    }
+    \\    red[lid] = acc;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (di < pc.dh && part == 0) {
+    \\        float total = 0.0f;
+    \\        for (uint j = 0; j < parts_per_dim; j++) total += red[di * parts_per_dim + j];
+    \\        out[tl * pc.heads * pc.dh + h * pc.dh + di] = total;
+    \\    }
+    \\}
+    \\
     \\kernel void attn_rel_chunk(
     \\    device const float* q [[buffer(0)]],
     \\    device const float* k [[buffer(1)]],
@@ -1879,15 +1946,16 @@ const shader_source: [:0]const u8 =
     \\    uint lid [[thread_index_in_threadgroup]]
     \\) {
     \\    threadgroup float red[256];
-    \\    uint t = tgid.x;
+    \\    uint tl = tgid.x;
+    \\    uint t = pc.q_start + tl;
     \\    uint h = tgid.y;
     \\    uint seq = pc.seq;
     \\    uint chunk_q = t / pc.chunk;
     \\    uint klo = (chunk_q >= pc.left_chunks) ? (chunk_q - pc.left_chunks) * pc.chunk : 0u;
     \\    uint khi = min(chunk_q * pc.chunk + pc.chunk - 1u, seq - 1u);
     \\    uint nk = khi - klo + 1u;
-    \\    device float* sr = scores + (h * seq + t) * seq;
-    \\    device const float* qr = q + t * pc.d + h * pc.dh;
+    \\    device float* sr = scores + (h * pc.block + tl) * seq;
+    \\    device const float* qr = q + tl * pc.d + h * pc.dh;
     \\    float local_max = -INFINITY;
     \\    for (uint ki = lid; ki < nk; ki += 256) {
     \\        uint key = klo + ki;
@@ -1939,7 +2007,7 @@ const shader_source: [:0]const u8 =
     \\    if (di < pc.dh && part == 0) {
     \\        float total = 0.0f;
     \\        for (uint j = 0; j < parts_per_dim; j++) total += red[di * parts_per_dim + j];
-    \\        out[t * pc.d + h * pc.dh + di] = total;
+    \\        out[tl * pc.d + h * pc.dh + di] = total;
     \\    }
     \\}
     \\
@@ -2243,6 +2311,7 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
     const pipeline_attn1_gqa = makePipeline(device, library, "attn1_gqa_fused") orelse return null;
     const pipeline_attn_prefill_gqa = makePipeline(device, library, "attn_prefill_gqa") orelse return null;
     const pipeline_attn_full_gqa = makePipeline(device, library, "attn_full_gqa") orelse return null;
+    const pipeline_attn_full_gqa_tiled = makePipeline(device, library, "attn_full_gqa_tiled") orelse return null;
     const pipeline_attn_rel_chunk = makePipeline(device, library, "attn_rel_chunk") orelse return null;
     const pipeline_frame_cmvn = makePipeline(device, library, "frame_cmvn_comp") orelse return null;
     const pipeline_conv1d_im2col = makePipeline(device, library, "conv1d_im2col") orelse return null;
@@ -2306,6 +2375,7 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
         .pipeline_attn1_gqa = pipeline_attn1_gqa,
         .pipeline_attn_prefill_gqa = pipeline_attn_prefill_gqa,
         .pipeline_attn_full_gqa = pipeline_attn_full_gqa,
+        .pipeline_attn_full_gqa_tiled = pipeline_attn_full_gqa_tiled,
         .pipeline_attn_rel_chunk = pipeline_attn_rel_chunk,
         .pipeline_frame_cmvn = pipeline_frame_cmvn,
         .pipeline_conv1d_im2col = pipeline_conv1d_im2col,
@@ -2796,6 +2866,17 @@ const RelAttnParams = extern struct {
     chunk: u32,
     left_chunks: u32,
     scale: f32,
+    q_start: u32,
+    block: u32,
+};
+
+const TiledAttnParams = extern struct {
+    seq: u32,
+    cols: u32,
+    heads: u32,
+    dh: u32,
+    scale: f32,
+    block: u32,
 };
 
 const CmvnParams = extern struct {
@@ -3787,6 +3868,19 @@ fn graphAttnFullGqa(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, 
     barrier(enc);
 }
 
+fn graphAttnFullGqaTiled(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, qoff: usize, koff: usize, voff: usize, scoreoff: usize, outoff: usize, seq: usize, kv_dim: usize, q_heads: usize, dh: usize, block: usize, blen: usize) void {
+    var pc = TiledAttnParams{ .seq = @intCast(seq), .cols = @intCast(kv_dim), .heads = @intCast(q_heads), .dh = @intCast(dh), .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dh))), .block = @intCast(block) };
+    enc.setComputePipelineState(g.pipeline_attn_full_gqa_tiled);
+    enc.setBuffer(scratch.buffer, qoff, 0);
+    enc.setBuffer(scratch.buffer, koff, 1);
+    enc.setBuffer(scratch.buffer, voff, 2);
+    enc.setBytes(&pc, @sizeOf(TiledAttnParams), 3);
+    enc.setBuffer(scratch.buffer, scoreoff, 4);
+    enc.setBuffer(scratch.buffer, outoff, 5);
+    enc.dispatchThreadgroups(MTLSize.init(blen, q_heads, 1), MTLSize.init(256, 1, 1));
+    barrier(enc);
+}
+
 fn graphQkvSplit(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, qkvoff: usize, qoff: usize, koff: usize, tokens: usize, d: usize) void {
     var pc = GraphParams{ .rows = @intCast(tokens), .cols = @intCast(d), .heads = 0, .dh = 0, .scale = 0, .eps = 0 };
     enc.setComputePipelineState(g.pipeline_qkv_split);
@@ -4563,7 +4657,7 @@ pub fn nemotronEncoderGraph(
     if (dh == 0 or dh > 256) return false;
     const pe_rows = 2 * tokens - 1;
     if (pe.len != pe_rows * d) return false;
-    if (tokens > 4096) return false;
+    const blk: usize = @min(512, @max(32, (64 * 1024 * 1024) / @max(heads * tokens * 4, 1)));
     const g = getGpu(alloc) orelse return false;
     lockGpu();
     defer unlockGpu();
@@ -4585,7 +4679,7 @@ pub fn nemotronEncoderGraph(
         tokens * d, // GLU depthwise input, channel-major
         tokens * d, // depthwise output, channel-major
         tokens * d, // conv projection output
-        heads * tokens * tokens, // attention scores
+        heads * blk * tokens, // attention scores (query-block tiled)
     };
     for (0..15) |i| {
         off[i] = cursor;
@@ -4675,7 +4769,13 @@ pub fn nemotronEncoderGraph(
         gemmFn(enc, g, scratch, hoff, vw, voff, tokens, d, d);
         graphBias(enc, g, scratch, voff, vb, tokens, d);
         gemmFn(enc, g, scratch, peoff, relkw, relkoff, pe_rows, d, d);
-        graphAttnRelChunk(enc, g, scratch, qoff, koff, voff, relkoff, biasu, biasv, scoreoff, attoff, tokens, d, heads, dh, chunk, left_chunks);
+        {
+            var qs: usize = 0;
+            while (qs < tokens) : (qs += blk) {
+                const bl = @min(blk, tokens - qs);
+                graphAttnRelChunk(enc, g, scratch, qoff + qs * d * 4, koff, voff, relkoff, biasu, biasv, scoreoff, attoff + qs * d * 4, tokens, d, heads, dh, chunk, left_chunks, qs, blk, bl);
+            }
+        }
         gemmFn(enc, g, scratch, attoff, ow, tmpoff, tokens, d, d);
         graphBias(enc, g, scratch, tmpoff, ob, tokens, d);
         graphAddScaled(enc, g, scratch, xoff, tmpoff, tokens * d, 1.0);
@@ -4720,8 +4820,8 @@ pub const CohereDecoderGraphLayer = struct {
     down_w: []const u8,
 };
 
-fn graphAttnRelChunk(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, qoff: usize, koff: usize, voff: usize, relkoff: usize, biasu: MetalBuf, biasv: MetalBuf, scoreoff: usize, outoff: usize, seq: usize, d: usize, heads: usize, dh: usize, chunk: usize, left_chunks: usize) void {
-    var pc = RelAttnParams{ .seq = @intCast(seq), .d = @intCast(d), .heads = @intCast(heads), .dh = @intCast(dh), .chunk = @intCast(chunk), .left_chunks = @intCast(left_chunks), .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dh))) };
+fn graphAttnRelChunk(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, qoff: usize, koff: usize, voff: usize, relkoff: usize, biasu: MetalBuf, biasv: MetalBuf, scoreoff: usize, outoff: usize, seq: usize, d: usize, heads: usize, dh: usize, chunk: usize, left_chunks: usize, q_start: usize, block: usize, blen: usize) void {
+    var pc = RelAttnParams{ .seq = @intCast(seq), .d = @intCast(d), .heads = @intCast(heads), .dh = @intCast(dh), .chunk = @intCast(chunk), .left_chunks = @intCast(left_chunks), .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dh))), .q_start = @intCast(q_start), .block = @intCast(block) };
     enc.setComputePipelineState(g.pipeline_attn_rel_chunk);
     enc.setBuffer(scratch.buffer, qoff, 0);
     enc.setBuffer(scratch.buffer, koff, 1);
@@ -4732,7 +4832,7 @@ fn graphAttnRelChunk(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf,
     enc.setBuffer(scratch.buffer, relkoff, 6);
     enc.setBuffer(biasu.buffer, 0, 7);
     enc.setBuffer(biasv.buffer, 0, 8);
-    enc.dispatchThreadgroups(MTLSize.init(seq, heads, 1), MTLSize.init(256, 1, 1));
+    enc.dispatchThreadgroups(MTLSize.init(blen, heads, 1), MTLSize.init(256, 1, 1));
     barrier(enc);
 }
 
@@ -4839,7 +4939,8 @@ pub fn cohereEncoderGraph(
     if (dh == 0 or dh > 256 or dh % 2 != 0) return false;
     const half = dh / 2;
     if (cos_bytes.len < tokens * half * 4 or sin_bytes.len < tokens * half * 4) return false;
-    if (tokens > 8192) return false;
+    if (tokens > 16384) return false;
+    const blk: usize = @min(512, @max(32, (64 * 1024 * 1024) / @max(heads * tokens * 4, 1)));
     const g = getGpu(alloc) orelse return false;
     lockGpu();
     defer unlockGpu();
@@ -4860,7 +4961,7 @@ pub fn cohereEncoderGraph(
         tokens * 2 * d, // pointwise conv1 output
         tokens * d, // depthwise input, channel-major
         tokens * d, // depthwise output, channel-major
-        heads * tokens * tokens, // attention scores
+        heads * blk * tokens, // attention scores (query-block tiled)
     };
     for (0..14) |i| {
         off[i] = cursor;
@@ -4942,7 +5043,13 @@ pub fn cohereEncoderGraph(
         graphRmsNorm(enc, g, scratch, koff, koff, knw, &head_pc);
         graphRopeNeoX(enc, g, scratch, qoff, cosb, sinb, tokens, d, heads, dh, dh, 0);
         graphRopeNeoX(enc, g, scratch, koff, cosb, sinb, tokens, d, heads, dh, dh, 0);
-        graphAttnFullGqa(enc, g, scratch, qoff, koff, voff, scoreoff, attoff, tokens, d, heads, dh);
+        {
+            var qs: usize = 0;
+            while (qs < tokens) : (qs += blk) {
+                const bl = @min(blk, tokens - qs);
+                graphAttnFullGqaTiled(enc, g, scratch, qoff + qs * d * 4, koff, voff, scoreoff, attoff + qs * d * 4, tokens, d, heads, dh, blk, bl);
+            }
+        }
         gemmFn(enc, g, scratch, attoff, ow, tmpoff, tokens, d, d);
         graphBias(enc, g, scratch, tmpoff, ob, tokens, d);
         graphAddScaled(enc, g, scratch, xoff, tmpoff, tokens * d, 1.0);

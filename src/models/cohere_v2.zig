@@ -215,9 +215,9 @@ fn f32BytesC(x: []const f32) []const u8 {
 }
 
 pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError!CohereModel {
-    const rope = try buildNeoRopeTable(alloc, 4096, cfg.head_dim, cfg.rope_theta);
+    const rope = try buildNeoRopeTable(alloc, 16384, cfg.head_dim, cfg.rope_theta);
     const enc_hd: usize = if (cfg.enc_head_dim != 0) cfg.enc_head_dim else cfg.d_model / @max(cfg.encoder_heads, 1);
-    const enc_rope = try buildNeoRopeTable(alloc, 4096, enc_hd, cfg.rope_theta);
+    const enc_rope = try buildNeoRopeTable(alloc, 16384, enc_hd, cfg.rope_theta);
     const enc = try alloc.alloc(EncLayer, cfg.encoder_layers);
     for (0..cfg.encoder_layers) |i| {
         enc[i] = try loadEncLayer(alloc, table, i, cfg.d_model, cfg.conv_kernel);
@@ -367,7 +367,7 @@ fn swigluFFNBatch(
 }
 
 fn tryMetalCohereEncode(self: *const CohereModel, alloc: std.mem.Allocator, x: []const f32, tokens: usize, out: []f32) bool {
-    if (!metal.supported or self.enc_layers.len == 0 or tokens == 0 or tokens > 4096) { metal.logFallback("cohere.encoder", "unsupported-or-tokens"); return false; }
+    if (!metal.supported or self.enc_layers.len == 0 or tokens == 0 or tokens > 16384) { metal.logFallback("cohere.encoder", "unsupported-or-tokens"); return false; }
     const cfg = self.cfg;
     const d: usize = cfg.d_model;
     const heads: usize = cfg.encoder_heads;
