@@ -4,6 +4,7 @@ const st = @import("../loader/safetensors.zig");
 const cfgmod = @import("../loader/config.zig");
 const melmod = @import("../frontend/mel.zig");
 const dispatch = @import("../kernels/dispatch.zig");
+const metal = @import("../platform/metal.zig");
 const common = @import("common.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
 
@@ -103,6 +104,10 @@ pub const CohereModel = struct {
     dec_final_w: []const f32,
     embed: dt.TensorView,
     bridge_w: dt.TensorView,
+    rope_cos: []const f32,
+    rope_sin: []const f32,
+    enc_rope_cos: []const f32,
+    enc_rope_sin: []const f32,
 };
 
 fn foldBatchNorm(
@@ -166,7 +171,34 @@ fn loadEncLayer(alloc: std.mem.Allocator, table: st.TensorTable, i: usize, chann
     };
 }
 
+fn buildNeoRopeTable(alloc: std.mem.Allocator, positions: usize, head_dim: usize, theta: f64) LoadError!struct { cos: []const f32, sin: []const f32 } {
+    const half = head_dim / 2;
+    if (half == 0) return error.InvalidConfig;
+    const cos = alloc.alloc(f32, positions * half) catch return error.OutOfMemory;
+    const sin = alloc.alloc(f32, positions * half) catch return error.OutOfMemory;
+    for (0..positions) |pos| {
+        for (0..half) |i| {
+            const freq = std.math.pow(f64, theta, -2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(head_dim)));
+            const ang = @as(f64, @floatFromInt(pos)) * freq;
+            cos[pos * half + i] = @floatCast(@cos(ang));
+            sin[pos * half + i] = @floatCast(@sin(ang));
+        }
+    }
+    return .{ .cos = cos, .sin = sin };
+}
+
+fn validBf16Weight(w: dt.TensorView, rows: usize, cols: usize) bool {
+    return w.dtype == .bf16 and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * 2;
+}
+
+fn f32BytesC(x: []const f32) []const u8 {
+    return std.mem.sliceAsBytes(x);
+}
+
 pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError!CohereModel {
+    const rope = try buildNeoRopeTable(alloc, 4096, cfg.head_dim, cfg.rope_theta);
+    const enc_hd: usize = if (cfg.enc_head_dim != 0) cfg.enc_head_dim else cfg.d_model / @max(cfg.encoder_heads, 1);
+    const enc_rope = try buildNeoRopeTable(alloc, 4096, enc_hd, cfg.rope_theta);
     const enc = try alloc.alloc(EncLayer, cfg.encoder_layers);
     for (0..cfg.encoder_layers) |i| {
         enc[i] = try loadEncLayer(alloc, table, i, cfg.d_model, cfg.conv_kernel);
@@ -215,6 +247,10 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         .dec_final_w = try loadF32(table, alloc, "transf_decoder._decoder.final_norm.weight"),
         .embed = try req(table, "transf_decoder._decoder.embedding.token_embedding.weight"),
         .bridge_w = try req(table, "transf_decoder._decoder.encoder_bridge.weight"),
+        .rope_cos = rope.cos,
+        .rope_sin = rope.sin,
+        .enc_rope_cos = enc_rope.cos,
+        .enc_rope_sin = enc_rope.sin,
     };
 }
 
@@ -311,6 +347,73 @@ fn swigluFFNBatch(
     dispatch.matMulPar(act, ff, d, down_w, down_b, out, threads);
 }
 
+fn tryMetalCohereEncode(self: *const CohereModel, alloc: std.mem.Allocator, x: []const f32, tokens: usize, out: []f32) bool {
+    if (!metal.supported or self.enc_layers.len == 0 or tokens == 0 or tokens > 4096) return false;
+    const cfg = self.cfg;
+    const d: usize = cfg.d_model;
+    const heads: usize = cfg.encoder_heads;
+    if (d == 0 or heads == 0 or d % heads != 0) return false;
+    const dh: usize = if (cfg.enc_head_dim != 0) cfg.enc_head_dim else d / heads;
+    if (dh == 0 or dh % 2 != 0 or heads * dh != d) return false;
+    const ff = self.enc_layers[0].ff1_gate_w.dim(0);
+    if (ff == 0 or self.enc_final_w.len != d) return false;
+    const glayers = alloc.alloc(metal.CohereEncoderGraphLayer, self.enc_layers.len) catch return false;
+    for (self.enc_layers, 0..) |*layer, i| {
+        if (layer.ff1_gate_w.dim(0) != ff or layer.ff2_gate_w.dim(0) != ff) return false;
+        if (!validBf16Weight(layer.ff1_gate_w, ff, d) or !validBf16Weight(layer.ff1_up_w, ff, d) or !validBf16Weight(layer.ff1_down_w, d, ff)) return false;
+        if (!validBf16Weight(layer.ff2_gate_w, ff, d) or !validBf16Weight(layer.ff2_up_w, ff, d) or !validBf16Weight(layer.ff2_down_w, d, ff)) return false;
+        if (!validBf16Weight(layer.q_w, d, d) or !validBf16Weight(layer.k_w, d, d) or !validBf16Weight(layer.v_w, d, d) or !validBf16Weight(layer.o_w, d, d)) return false;
+        if (!validBf16Weight(layer.pw1_w, 2 * d, d) or !validBf16Weight(layer.pw2_w, d, d)) return false;
+        if (layer.q_norm_w.len != dh or layer.k_norm_w.len != dh or layer.dw_w.len != d * cfg.conv_kernel or layer.dw_b.len != d) return false;
+        glayers[i] = .{
+            .ln_ff1_w = f32BytesC(layer.ln_ff1_w),
+            .ff1_gate_w = layer.ff1_gate_w.bytes,
+            .ff1_gate_b = f32BytesC(layer.ff1_gate_b),
+            .ff1_up_w = layer.ff1_up_w.bytes,
+            .ff1_up_b = f32BytesC(layer.ff1_up_b),
+            .ff1_down_w = layer.ff1_down_w.bytes,
+            .ff1_down_b = f32BytesC(layer.ff1_down_b),
+            .ln_att_w = f32BytesC(layer.ln_att_w),
+            .q_w = layer.q_w.bytes,
+            .k_w = layer.k_w.bytes,
+            .v_w = layer.v_w.bytes,
+            .o_w = layer.o_w.bytes,
+            .o_b = f32BytesC(layer.o_b),
+            .q_norm_w = f32BytesC(layer.q_norm_w),
+            .k_norm_w = f32BytesC(layer.k_norm_w),
+            .ln_conv_w = f32BytesC(layer.ln_conv_w),
+            .pw1_w = layer.pw1_w.bytes,
+            .pw1_b = f32BytesC(layer.pw1_b),
+            .dw_w = f32BytesC(layer.dw_w),
+            .dw_b = f32BytesC(layer.dw_b),
+            .pw2_w = layer.pw2_w.bytes,
+            .pw2_b = f32BytesC(layer.pw2_b),
+            .ln_ff2_w = f32BytesC(layer.ln_ff2_w),
+            .ff2_gate_w = layer.ff2_gate_w.bytes,
+            .ff2_gate_b = f32BytesC(layer.ff2_gate_b),
+            .ff2_up_w = layer.ff2_up_w.bytes,
+            .ff2_up_b = f32BytesC(layer.ff2_up_b),
+            .ff2_down_w = layer.ff2_down_w.bytes,
+            .ff2_down_b = f32BytesC(layer.ff2_down_b),
+        };
+    }
+    return metal.cohereEncoderBf16(
+        alloc,
+        x,
+        glayers,
+        f32BytesC(self.enc_final_w),
+        std.mem.sliceAsBytes(self.enc_rope_cos),
+        std.mem.sliceAsBytes(self.enc_rope_sin),
+        tokens,
+        d,
+        heads,
+        ff,
+        cfg.conv_kernel,
+        @floatCast(cfg.enc_eps),
+        out,
+    );
+}
+
 fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, threads: u32, debug_dump: bool) LoadError!EncOut {
     const cfg = self.cfg;
     const d: usize = cfg.d_model;
@@ -366,67 +469,72 @@ fn encode(self: *const CohereModel, alloc: std.mem.Allocator, mel: melmod.Mel, t
     dispatch.matMulPar(flat_all, flat_dim, d, self.sub_out_w, self.sub_out_b, x, threads);
     if (debug_dump) dumpStats("enc.subsample", x);
     const t = t_len;
-    const heads: usize = cfg.encoder_heads;
-    const dh: usize = if (cfg.enc_head_dim != 0) cfg.enc_head_dim else d / heads;
-    const hbuf = try alloc.alloc(f32, t * d);
-    const qbuf = try alloc.alloc(f32, t * d);
-    const kbuf = try alloc.alloc(f32, t * d);
-    const vbuf = try alloc.alloc(f32, t * d);
-    const abuf = try alloc.alloc(f32, t * d);
-    const tmp = try alloc.alloc(f32, t * d);
-    const scores = try alloc.alloc(f32, t);
-    const cos_sin = try alloc.alloc(f32, dh);
-    for (self.enc_layers, 0..) |*layer, li| {
-        dispatch.rmsNormRows(hbuf, x, layer.ln_ff1_w, eps, d, threads);
-        try swigluFFNBatch(alloc, layer.ff1_gate_w, layer.ff1_gate_b, layer.ff1_up_w, layer.ff1_up_b, layer.ff1_down_w, layer.ff1_down_b, hbuf, tmp, t, d, threads);
-        dispatch.addScaled(x, tmp[0 .. t * d], 0.5);
-        dispatch.rmsNormRows(hbuf, x, layer.ln_att_w, eps, d, threads);
-        dispatch.matMulPar(hbuf, d, d, layer.q_w, null, qbuf, threads);
-        dispatch.matMulPar(hbuf, d, d, layer.k_w, null, kbuf, threads);
-        dispatch.matMulPar(hbuf, d, d, layer.v_w, null, vbuf, threads);
-        try perHeadNorm(alloc, qbuf, t, heads, dh, layer.q_norm_w, eps);
-        try perHeadNorm(alloc, kbuf, t, heads, dh, layer.k_norm_w, eps);
-        for (0..t) |i| {
-            ropeTable(i, dh, cfg.rope_theta, cos_sin[0 .. dh / 2], cos_sin[dh / 2 ..][0 .. dh / 2]);
-            for (0..heads) |hd| {
-                ropeNeoX(qbuf[(i * heads + hd) * dh ..][0..dh], cos_sin[0 .. dh / 2], cos_sin[dh / 2 ..][0 .. dh / 2]);
-                ropeNeoX(kbuf[(i * heads + hd) * dh ..][0..dh], cos_sin[0 .. dh / 2], cos_sin[dh / 2 ..][0 .. dh / 2]);
+    const metal_out = try alloc.alloc(f32, t * d);
+    const used_metal = tryMetalCohereEncode(self, alloc, x, t, metal_out);
+    if (used_metal) @memcpy(x, metal_out);
+    if (!used_metal) {
+        const heads: usize = cfg.encoder_heads;
+        const dh: usize = if (cfg.enc_head_dim != 0) cfg.enc_head_dim else d / heads;
+        const hbuf = try alloc.alloc(f32, t * d);
+        const qbuf = try alloc.alloc(f32, t * d);
+        const kbuf = try alloc.alloc(f32, t * d);
+        const vbuf = try alloc.alloc(f32, t * d);
+        const abuf = try alloc.alloc(f32, t * d);
+        const tmp = try alloc.alloc(f32, t * d);
+        const scores = try alloc.alloc(f32, t);
+        const cos_sin = try alloc.alloc(f32, dh);
+        for (self.enc_layers, 0..) |*layer, li| {
+            dispatch.rmsNormRows(hbuf, x, layer.ln_ff1_w, eps, d, threads);
+            try swigluFFNBatch(alloc, layer.ff1_gate_w, layer.ff1_gate_b, layer.ff1_up_w, layer.ff1_up_b, layer.ff1_down_w, layer.ff1_down_b, hbuf, tmp, t, d, threads);
+            dispatch.addScaled(x, tmp[0 .. t * d], 0.5);
+            dispatch.rmsNormRows(hbuf, x, layer.ln_att_w, eps, d, threads);
+            dispatch.matMulPar(hbuf, d, d, layer.q_w, null, qbuf, threads);
+            dispatch.matMulPar(hbuf, d, d, layer.k_w, null, kbuf, threads);
+            dispatch.matMulPar(hbuf, d, d, layer.v_w, null, vbuf, threads);
+            try perHeadNorm(alloc, qbuf, t, heads, dh, layer.q_norm_w, eps);
+            try perHeadNorm(alloc, kbuf, t, heads, dh, layer.k_norm_w, eps);
+            for (0..t) |i| {
+                ropeTable(i, dh, cfg.rope_theta, cos_sin[0 .. dh / 2], cos_sin[dh / 2 ..][0 .. dh / 2]);
+                for (0..heads) |hd| {
+                    ropeNeoX(qbuf[(i * heads + hd) * dh ..][0..dh], cos_sin[0 .. dh / 2], cos_sin[dh / 2 ..][0 .. dh / 2]);
+                    ropeNeoX(kbuf[(i * heads + hd) * dh ..][0..dh], cos_sin[0 .. dh / 2], cos_sin[dh / 2 ..][0 .. dh / 2]);
+                }
+            }
+            common.attention(abuf, qbuf, kbuf, vbuf, t, t, d, heads, false, 0, scores);
+            dispatch.matMulPar(abuf, d, d, layer.o_w, layer.o_b, tmp, threads);
+            dispatch.addInPlace(x, tmp[0 .. t * d]);
+            dispatch.rmsNormRows(hbuf, x, layer.ln_conv_w, eps, d, threads);
+            const pw1_out = try alloc.alloc(f32, t * 2 * d);
+            dispatch.matMulPar(hbuf, d, 2 * d, layer.pw1_w, layer.pw1_b, pw1_out, threads);
+            const dw_in = try alloc.alloc(f32, d * t);
+            for (0..t) |i| {
+                for (0..d) |c| {
+                    const a = pw1_out[i * 2 * d + c];
+                    const g = pw1_out[i * 2 * d + d + c];
+                    dw_in[c * t + i] = a / (1.0 + @exp(-g));
+                }
+            }
+            const dw_out = try alloc.alloc(f32, d * t);
+            dispatch.depthwiseConv1d(dw_out, dw_in, layer.dw_w, d, t, cfg.conv_kernel, 1, cfg.conv_kernel / 2, layer.dw_b, t);
+            dispatch.siluInPlace(dw_out);
+            for (0..t) |i| {
+                for (0..d) |c| hbuf[i * d + c] = dw_out[c * t + i];
+            }
+            dispatch.matMulPar(hbuf, d, d, layer.pw2_w, layer.pw2_b, tmp, threads);
+            dispatch.addInPlace(x, tmp[0 .. t * d]);
+            dispatch.rmsNormRows(hbuf, x, layer.ln_ff2_w, eps, d, threads);
+            try swigluFFNBatch(alloc, layer.ff2_gate_w, layer.ff2_gate_b, layer.ff2_up_w, layer.ff2_up_b, layer.ff2_down_w, layer.ff2_down_b, hbuf, tmp, t, d, threads);
+            dispatch.addScaled(x, tmp[0 .. t * d], 0.5);
+            if (debug_dump and (li == 0 or li == 1 or li == self.enc_layers.len - 1)) {
+                var tag_buf: [32]u8 = undefined;
+                const tag = std.fmt.bufPrint(&tag_buf, "enc.layer{d}", .{li}) catch "enc.layer?";
+                dumpStats(tag, x);
             }
         }
-        common.attention(abuf, qbuf, kbuf, vbuf, t, t, d, heads, false, 0, scores);
-        dispatch.matMulPar(abuf, d, d, layer.o_w, layer.o_b, tmp, threads);
-        dispatch.addInPlace(x, tmp[0 .. t * d]);
-        dispatch.rmsNormRows(hbuf, x, layer.ln_conv_w, eps, d, threads);
-        const pw1_out = try alloc.alloc(f32, t * 2 * d);
-        dispatch.matMulPar(hbuf, d, 2 * d, layer.pw1_w, layer.pw1_b, pw1_out, threads);
-        const dw_in = try alloc.alloc(f32, d * t);
-        for (0..t) |i| {
-            for (0..d) |c| {
-                const a = pw1_out[i * 2 * d + c];
-                const g = pw1_out[i * 2 * d + d + c];
-                dw_in[c * t + i] = a / (1.0 + @exp(-g));
-            }
+        if (self.enc_final_w.len == d) {
+            dispatch.rmsNormRows(tmp, x, self.enc_final_w, eps, d, threads);
+            @memcpy(x, tmp[0 .. t * d]);
         }
-        const dw_out = try alloc.alloc(f32, d * t);
-        dispatch.depthwiseConv1d(dw_out, dw_in, layer.dw_w, d, t, cfg.conv_kernel, 1, cfg.conv_kernel / 2, layer.dw_b, t);
-        dispatch.siluInPlace(dw_out);
-        for (0..t) |i| {
-            for (0..d) |c| hbuf[i * d + c] = dw_out[c * t + i];
-        }
-        dispatch.matMulPar(hbuf, d, d, layer.pw2_w, layer.pw2_b, tmp, threads);
-        dispatch.addInPlace(x, tmp[0 .. t * d]);
-        dispatch.rmsNormRows(hbuf, x, layer.ln_ff2_w, eps, d, threads);
-        try swigluFFNBatch(alloc, layer.ff2_gate_w, layer.ff2_gate_b, layer.ff2_up_w, layer.ff2_up_b, layer.ff2_down_w, layer.ff2_down_b, hbuf, tmp, t, d, threads);
-        dispatch.addScaled(x, tmp[0 .. t * d], 0.5);
-        if (debug_dump and (li == 0 or li == 1 or li == self.enc_layers.len - 1)) {
-            var tag_buf: [32]u8 = undefined;
-            const tag = std.fmt.bufPrint(&tag_buf, "enc.layer{d}", .{li}) catch "enc.layer?";
-            dumpStats(tag, x);
-        }
-    }
-    if (self.enc_final_w.len == d) {
-        dispatch.rmsNormRows(tmp, x, self.enc_final_w, eps, d, threads);
-        @memcpy(x, tmp[0 .. t * d]);
     }
     if (debug_dump) dumpStats("enc.final", x);
     return .{ .data = x, .len = t };
@@ -510,23 +618,65 @@ pub fn transcribe(
     const prompt = try buildPrompt(tok, lang, "verbatim");
     const max_pos: usize = 4096;
     const bridged = try alloc.alloc(f32, enc.len * text_d);
-    for (0..enc.len) |t| {
-        dispatch.matVec(self.bridge_w, enc.data[t * cfg.d_model ..][0..cfg.d_model], null, bridged[t * text_d ..][0..text_d], params.threads);
-    }
+    dispatch.matMulPar(enc.data, cfg.d_model, text_d, self.bridge_w, null, bridged, params.threads);
     const self_k = try alloc.alloc(f32, @as(usize, cfg.decoder_layers) * max_pos * kv_heads * head_dim);
     const self_v = try alloc.alloc(f32, @as(usize, cfg.decoder_layers) * max_pos * kv_heads * head_dim);
     const cross_k = try alloc.alloc(f32, @as(usize, cfg.decoder_layers) * enc.len * q_heads * head_dim);
     const cross_v = try alloc.alloc(f32, @as(usize, cfg.decoder_layers) * enc.len * q_heads * head_dim);
     for (self.dec_layers, 0..) |*layer, li| {
         const ck_all = try alloc.alloc(f32, enc.len * q_heads * head_dim);
-        for (0..enc.len) |t| {
-            dispatch.matVec(layer.ck_w, bridged[t * text_d ..][0..text_d], null, ck_all[t * q_heads * head_dim ..][0..q_heads * head_dim], params.threads);
-        }
+        dispatch.matMulPar(bridged, text_d, q_heads * head_dim, layer.ck_w, null, ck_all, params.threads);
         try perHeadNorm(alloc, ck_all, enc.len, q_heads, head_dim, layer.ck_norm_w, eps);
-        @memcpy(cross_k[li * enc.len * q_heads * head_dim ..][0..enc.len * q_heads * head_dim], ck_all);
-        for (0..enc.len) |t| {
-            dispatch.matVec(layer.cv_w, bridged[t * text_d ..][0..text_d], null, cross_v[(li * enc.len + t) * q_heads * head_dim ..][0..q_heads * head_dim], params.threads);
+        @memcpy(cross_k[li * enc.len * q_heads * head_dim ..][0 .. enc.len * q_heads * head_dim], ck_all);
+        const cv_layer = cross_v[li * enc.len * q_heads * head_dim ..][0 .. enc.len * q_heads * head_dim];
+        dispatch.matMulPar(bridged, text_d, q_heads * head_dim, layer.cv_w, null, cv_layer, params.threads);
+    }
+    var use_metal = false;
+    var gpu_buffers: ?metal.DecoderBuffers = null;
+    defer if (gpu_buffers) |bufs| metal.releaseDecoderBuffers(bufs);
+    var glayers: []const metal.CohereDecoderGraphLayer = &.{};
+    metal_decoder: {
+        if (!metal.supported or self.dec_layers.len == 0 or q_heads == 0 or kv_heads == 0 or q_heads % kv_heads != 0) break :metal_decoder;
+        if (head_dim == 0 or head_dim % 2 != 0 or q_heads * head_dim == 0) break :metal_decoder;
+        const q_dim = q_heads * head_dim;
+        const kv_dim = kv_heads * head_dim;
+        const ff = self.dec_layers[0].gate_w.dim(0);
+        if (!validBf16Weight(self.embed, vocab, text_d)) break :metal_decoder;
+        const arr = alloc.alloc(metal.CohereDecoderGraphLayer, self.dec_layers.len) catch break :metal_decoder;
+        for (self.dec_layers, 0..) |*layer, i| {
+            if (layer.gate_w.dim(0) != ff) break :metal_decoder;
+            if (!validBf16Weight(layer.q_w, q_dim, text_d) or !validBf16Weight(layer.k_w, kv_dim, text_d) or !validBf16Weight(layer.v_w, kv_dim, text_d)) break :metal_decoder;
+            if (!validBf16Weight(layer.o_w, text_d, q_dim)) break :metal_decoder;
+            if (!validBf16Weight(layer.cq_w, q_dim, text_d) or !validBf16Weight(layer.co_w, text_d, q_dim)) break :metal_decoder;
+            if (!validBf16Weight(layer.gate_w, ff, text_d) or !validBf16Weight(layer.up_w, ff, text_d) or !validBf16Weight(layer.down_w, text_d, ff)) break :metal_decoder;
+            arr[i] = .{
+                .self_norm_w = f32BytesC(layer.self_norm_w),
+                .q_w = layer.q_w.bytes,
+                .k_w = layer.k_w.bytes,
+                .v_w = layer.v_w.bytes,
+                .o_w = layer.o_w.bytes,
+                .q_norm_w = f32BytesC(layer.q_norm_w),
+                .k_norm_w = f32BytesC(layer.k_norm_w),
+                .cross_norm_w = f32BytesC(layer.cross_norm_w),
+                .cq_w = layer.cq_w.bytes,
+                .co_w = layer.co_w.bytes,
+                .cq_norm_w = f32BytesC(layer.cq_norm_w),
+                .ffn_norm_w = f32BytesC(layer.ffn_norm_w),
+                .gate_w = layer.gate_w.bytes,
+                .up_w = layer.up_w.bytes,
+                .down_w = layer.down_w.bytes,
+            };
         }
+        const cross_bytes = self.dec_layers.len * enc.len * q_heads * head_dim * 4;
+        const self_bytes = self.dec_layers.len * max_pos * kv_heads * head_dim * 4;
+        const bufs = metal.createDecoderBuffers(alloc, cross_bytes, self_bytes) orelse break :metal_decoder;
+        if (!metal.writeDecoderBuffer(bufs.cross_k, std.mem.sliceAsBytes(cross_k)) or !metal.writeDecoderBuffer(bufs.cross_v, std.mem.sliceAsBytes(cross_v))) {
+            metal.releaseDecoderBuffers(bufs);
+            break :metal_decoder;
+        }
+        gpu_buffers = bufs;
+        glayers = arr;
+        use_metal = true;
     }
     const logits = try alloc.alloc(f32, vocab);
     var history: std.ArrayList(u32) = .empty;
@@ -549,12 +699,43 @@ pub fn transcribe(
         text_d: usize,
         eps: f32,
         threads: u32,
+        use_metal: *bool,
+        gpu_buffers: ?metal.DecoderBuffers,
+        glayers: []const metal.CohereDecoderGraphLayer,
         fn run(s: *@This(), token: u32, lg: []f32) LoadError!void {
             const p = s.pos.*;
             if (p >= s.max_pos) return error.DimensionMismatch;
             const d = s.text_d;
             const x = try s.alloc.alloc(f32, d);
             dispatch.copyRow(x, s.self_m.embed, token);
+            if (s.use_metal.*) {
+                if (metal.cohereDecoderStepBf16(
+                    s.alloc,
+                    x,
+                    s.glayers,
+                    f32BytesC(s.self_m.dec_final_w),
+                    s.self_m.embed.bytes,
+                    s.gpu_buffers orelse unreachable,
+                    s.self_k,
+                    s.self_v,
+                    s.enc_len,
+                    s.max_pos,
+                    p,
+                    d,
+                    s.q_heads,
+                    s.kv_heads,
+                    s.head_dim,
+                    s.self_m.dec_layers[0].gate_w.dim(0),
+                    std.mem.sliceAsBytes(s.self_m.rope_cos),
+                    std.mem.sliceAsBytes(s.self_m.rope_sin),
+                    s.eps,
+                    lg,
+                )) {
+                    s.pos.* = p + 1;
+                    return;
+                }
+                s.use_metal.* = false;
+            }
             const h = try s.alloc.alloc(f32, d);
             const q = try s.alloc.alloc(f32, s.q_heads * s.head_dim);
             const kk = try s.alloc.alloc(f32, s.kv_heads * s.head_dim);
@@ -575,18 +756,18 @@ pub fn transcribe(
                 try perHeadNorm(s.alloc, kk, 1, s.kv_heads, s.head_dim, layer.k_norm_w, s.eps);
                 for (0..s.q_heads) |hd| ropeNeoX(q[hd * s.head_dim ..][0..s.head_dim], cs, sn);
                 for (0..s.kv_heads) |hd| ropeNeoX(kk[hd * s.head_dim ..][0..s.head_dim], cs, sn);
-                @memcpy(s.self_k[(li * s.max_pos + p) * s.kv_heads * s.head_dim ..][0..s.kv_heads * s.head_dim], kk);
-                @memcpy(s.self_v[(li * s.max_pos + p) * s.kv_heads * s.head_dim ..][0..s.kv_heads * s.head_dim], vv);
-                const sk = s.self_k[li * s.max_pos * s.kv_heads * s.head_dim ..][0..(p + 1) * s.kv_heads * s.head_dim];
-                const sv = s.self_v[li * s.max_pos * s.kv_heads * s.head_dim ..][0..(p + 1) * s.kv_heads * s.head_dim];
+                @memcpy(s.self_k[(li * s.max_pos + p) * s.kv_heads * s.head_dim ..][0 .. s.kv_heads * s.head_dim], kk);
+                @memcpy(s.self_v[(li * s.max_pos + p) * s.kv_heads * s.head_dim ..][0 .. s.kv_heads * s.head_dim], vv);
+                const sk = s.self_k[li * s.max_pos * s.kv_heads * s.head_dim ..][0 .. (p + 1) * s.kv_heads * s.head_dim];
+                const sv = s.self_v[li * s.max_pos * s.kv_heads * s.head_dim ..][0 .. (p + 1) * s.kv_heads * s.head_dim];
                 attentionGQA(att, q, sk, sv, 1, p + 1, s.q_heads, s.kv_heads, s.head_dim, true, p, scores);
                 dispatch.matVec(layer.o_w, att, null, tmp, s.threads);
                 dispatch.addInPlace(x, tmp);
                 dispatch.rmsNorm(h, x, layer.cross_norm_w, s.eps);
                 dispatch.matVec(layer.cq_w, h, null, q, s.threads);
                 try perHeadNorm(s.alloc, q, 1, s.q_heads, s.head_dim, layer.cq_norm_w, s.eps);
-                const ck = s.cross_k[li * s.enc_len * s.q_heads * s.head_dim ..][0..s.enc_len * s.q_heads * s.head_dim];
-                const cv = s.cross_v[li * s.enc_len * s.q_heads * s.head_dim ..][0..s.enc_len * s.q_heads * s.head_dim];
+                const ck = s.cross_k[li * s.enc_len * s.q_heads * s.head_dim ..][0 .. s.enc_len * s.q_heads * s.head_dim];
+                const cv = s.cross_v[li * s.enc_len * s.q_heads * s.head_dim ..][0 .. s.enc_len * s.q_heads * s.head_dim];
                 attentionGQA(att, q, ck, cv, 1, s.enc_len, s.q_heads, s.q_heads, s.head_dim, false, 0, scores);
                 dispatch.matVec(layer.co_w, att, null, tmp, s.threads);
                 dispatch.addInPlace(x, tmp);
@@ -615,6 +796,9 @@ pub fn transcribe(
         .text_d = text_d,
         .eps = eps,
         .threads = params.threads,
+        .use_metal = &use_metal,
+        .gpu_buffers = gpu_buffers,
+        .glayers = glayers,
     };
     for (prompt) |pid| try ctx.run(pid, logits);
     var out_ids: std.ArrayList(u32) = .empty;
