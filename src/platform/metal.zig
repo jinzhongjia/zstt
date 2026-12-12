@@ -3163,7 +3163,12 @@ const SenseOffsets = struct {
     scores: usize,
 };
 
-fn graphSanmLayer(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, layer: SenseSanmGraphLayer, off: SenseOffsets, zero: MetalBuf, tokens: usize, in_dim: usize, d: usize, heads: usize, ff_dim: usize, kernel: usize) bool {
+fn graphSanmLayer(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, layer: SenseSanmGraphLayer, off: SenseOffsets, zero: MetalBuf, tokens: usize, in_dim: usize, d: usize, heads: usize, ff_dim: usize, kernel: usize, wkind: u32) bool {
+    const gemmFn: *const fn (*MTLComputeCommandEncoder, *Gpu, MetalBuf, usize, MetalBuf, usize, usize, usize, usize) void = switch (wkind) {
+        0 => graphGemm,
+        1 => graphGemmBf16,
+        else => graphGemmF16,
+    };
     const ln1w = getWeightBuffer(g, layer.norm1_w) orelse return false;
     const ln1b = getWeightBuffer(g, layer.norm1_b) orelse return false;
     const qkvw = getWeightBuffer(g, layer.qkv_w) orelse return false;
@@ -3179,7 +3184,7 @@ fn graphSanmLayer(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, la
     const ff2b = getWeightBuffer(g, layer.ff2_b) orelse return false;
     var npc = GraphParams{ .rows = @intCast(tokens), .cols = @intCast(in_dim), .heads = 0, .dh = 0, .scale = 0, .eps = 1e-5 };
     graphLn(enc, g, scratch, off.x, off.h, ln1w, ln1b, &npc);
-    graphGemmBf16(enc, g, scratch, off.h, qkvw, off.qkv, tokens, in_dim, 3 * d);
+    gemmFn(enc, g, scratch, off.h, qkvw, off.qkv, tokens, in_dim, 3 * d);
     graphBias(enc, g, scratch, off.qkv, qkvb, tokens, 3 * d);
     graphQkvSplit(enc, g, scratch, off.qkv, off.q, off.k, tokens, d);
     graphTransposeTc(enc, g, scratch, off.v, off.vt, tokens, d);
@@ -3187,7 +3192,7 @@ fn graphSanmLayer(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, la
     graphTransposeAddCt(enc, g, scratch, off.fsmn_conv, off.v, off.fsmn, tokens, d);
     const dh = d / heads;
     graphAttnFullGqa(enc, g, scratch, off.q, off.k, off.v, off.scores, off.att, tokens, d, heads, dh);
-    graphGemmBf16(enc, g, scratch, off.att, outw, off.attn_out, tokens, d, d);
+    gemmFn(enc, g, scratch, off.att, outw, off.attn_out, tokens, d, d);
     graphBias(enc, g, scratch, off.attn_out, outb, tokens, d);
     graphElement(enc, g.pipeline_add, scratch, off.attn_out, off.fsmn, tokens, d, tokens * d);
     if (in_dim == d) {
@@ -3197,10 +3202,10 @@ fn graphSanmLayer(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, la
     }
     npc.cols = @intCast(d);
     graphLn(enc, g, scratch, off.x, off.h2, ln2w, ln2b, &npc);
-    graphGemmBf16(enc, g, scratch, off.h2, ff1w, off.ff, tokens, d, ff_dim);
+    gemmFn(enc, g, scratch, off.h2, ff1w, off.ff, tokens, d, ff_dim);
     graphBias(enc, g, scratch, off.ff, ff1b, tokens, ff_dim);
     graphElement(enc, g.pipeline_relu, scratch, off.ff, off.ff, tokens, ff_dim, tokens * ff_dim);
-    graphGemmBf16(enc, g, scratch, off.ff, ff2w, off.tmp, tokens, ff_dim, d);
+    gemmFn(enc, g, scratch, off.ff, ff2w, off.tmp, tokens, ff_dim, d);
     graphBias(enc, g, scratch, off.tmp, ff2b, tokens, d);
     graphElement(enc, g.pipeline_add, scratch, off.x, off.tmp, tokens, d, tokens * d);
     return true;
@@ -3209,7 +3214,7 @@ fn graphSanmLayer(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, la
 /// Run the complete SenseVoice SAN-M encoder (main blocks, after-norm,
 /// tp blocks and tp-norm) as one Metal command graph. Input is the LFR/query
 /// feature matrix after scaling and sinusoidal positions.
-pub fn senseVoiceEncoderBf16(
+pub fn senseVoiceEncoderGraph(
     alloc: std.mem.Allocator,
     x_input: []const f32,
     first_layer: SenseSanmGraphLayer,
@@ -3225,7 +3230,7 @@ pub fn senseVoiceEncoderBf16(
     heads: usize,
     ff_dim: usize,
     kernel: usize,
-    out: []f32,
+    out: []f32,    wkind: u32,
 ) bool {
     if (!supported or tokens == 0 or in_dim == 0 or d == 0 or heads == 0 or d % heads != 0 or x_input.len != tokens * in_dim or out.len != tokens * d) return false;
     const dh = d / heads;
@@ -3294,14 +3299,14 @@ pub fn senseVoiceEncoderBf16(
     defer poolPop(token);
     const cb = g.queue.commandBuffer() orelse return false;
     const enc = cb.computeCommandEncoder() orelse return false;
-    if (!graphSanmLayer(enc, g, scratch, first_layer, offs, zero, tokens, in_dim, d, heads, ff_dim, kernel)) return false;
+    if (!graphSanmLayer(enc, g, scratch, first_layer, offs, zero, tokens, in_dim, d, heads, ff_dim, kernel, wkind)) return false;
     for (layers) |layer| {
-        if (!graphSanmLayer(enc, g, scratch, layer, offs, zero, tokens, d, d, heads, ff_dim, kernel)) return false;
+        if (!graphSanmLayer(enc, g, scratch, layer, offs, zero, tokens, d, d, heads, ff_dim, kernel, wkind)) return false;
     }
     var npc = GraphParams{ .rows = @intCast(tokens), .cols = @intCast(d), .heads = 0, .dh = 0, .scale = 0, .eps = 1e-5 };
     graphLn(enc, g, scratch, offs.x, offs.x, anw, anb, &npc);
     for (tp_layers) |layer| {
-        if (!graphSanmLayer(enc, g, scratch, layer, offs, zero, tokens, d, d, heads, ff_dim, kernel)) return false;
+        if (!graphSanmLayer(enc, g, scratch, layer, offs, zero, tokens, d, d, heads, ff_dim, kernel, wkind)) return false;
     }
     graphLn(enc, g, scratch, offs.x, offs.x, tnw, tnb, &npc);
     enc.endEncoding();

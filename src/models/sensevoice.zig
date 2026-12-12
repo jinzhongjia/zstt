@@ -226,15 +226,34 @@ fn validBf16Sense(w: dt.TensorView, rows: usize, cols: usize) bool {
     return w.dtype == .bf16 and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * 2;
 }
 
+fn validGraphWeightSense(w: dt.TensorView, rows: usize, cols: usize, want: dt.DType) bool {
+    const esz: usize = switch (want) {
+        .f32 => 4,
+        .f16, .bf16 => 2,
+        else => return false,
+    };
+    return w.dtype == want and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * esz;
+}
+
+/// Graph weight kind: 0 = f32, 1 = bf16, 2 = f16.
+fn graphWeightKindSense(w: dt.TensorView) ?struct { kind: u32, want: dt.DType } {
+    return switch (w.dtype) {
+        .f32 => .{ .kind = 0, .want = .f32 },
+        .bf16 => .{ .kind = 1, .want = .bf16 },
+        .f16 => .{ .kind = 2, .want = .f16 },
+        else => null,
+    };
+}
+
 fn senseF32Bytes(x: []const f32) []const u8 {
     return std.mem.sliceAsBytes(x);
 }
 
-fn senseGraphLayer(layer: *const SanmLayer, in_dim: usize, cfg: Cfg) ?metal.SenseSanmGraphLayer {
+fn senseGraphLayer(layer: *const SanmLayer, in_dim: usize, want: dt.DType, cfg: Cfg) ?metal.SenseSanmGraphLayer {
     const d: usize = cfg.output_size;
     const ff: usize = cfg.linear_units;
-    if (!validBf16Sense(layer.qkv_w, 3 * d, in_dim) or !validBf16Sense(layer.out_w, d, d)) return null;
-    if (!validBf16Sense(layer.ff1_w, ff, d) or !validBf16Sense(layer.ff2_w, d, ff)) return null;
+    if (!validGraphWeightSense(layer.qkv_w, 3 * d, in_dim, want) or !validGraphWeightSense(layer.out_w, d, d, want)) return null;
+    if (!validGraphWeightSense(layer.ff1_w, ff, d, want) or !validGraphWeightSense(layer.ff2_w, d, ff, want)) return null;
     if (layer.qkv_b.len != 3 * d or layer.out_b.len != d or layer.ff1_b.len != ff or layer.ff2_b.len != d) return null;
     if (layer.fsmn_w.len != d * cfg.kernel_size) return null;
     return .{
@@ -259,12 +278,16 @@ fn tryMetalSenseEncode(self: *const SenseVoiceModel, alloc: std.mem.Allocator, x
     const cfg = self.cfg;
     const in_dim: usize = cfg.input_size;
     const d: usize = cfg.output_size;
-    const first = senseGraphLayer(&self.first_layer, in_dim, cfg) orelse { metal.logFallback("sensevoice.encoder", "first-layer"); return false; };
+    const wk = graphWeightKindSense(self.first_layer.qkv_w) orelse {
+        metal.logFallback("sensevoice.encoder", "weight-dtype");
+        return false;
+    };
+    const first = senseGraphLayer(&self.first_layer, in_dim, wk.want, cfg) orelse { metal.logFallback("sensevoice.encoder", "first-layer"); return false; };
     const glayers = alloc.alloc(metal.SenseSanmGraphLayer, self.layers.len) catch return false;
-    for (self.layers, 0..) |*layer, i| glayers[i] = senseGraphLayer(layer, d, cfg) orelse { metal.logFallback("sensevoice.encoder", "layer-weight"); return false; };
+    for (self.layers, 0..) |*layer, i| glayers[i] = senseGraphLayer(layer, d, wk.want, cfg) orelse { metal.logFallback("sensevoice.encoder", "layer-weight"); return false; };
     const gtp = alloc.alloc(metal.SenseSanmGraphLayer, self.tp_layers.len) catch return false;
-    for (self.tp_layers, 0..) |*layer, i| gtp[i] = senseGraphLayer(layer, d, cfg) orelse { metal.logFallback("sensevoice.encoder", "tp-weight"); return false; };
-    const ok_sv = metal.senseVoiceEncoderBf16(
+    for (self.tp_layers, 0..) |*layer, i| gtp[i] = senseGraphLayer(layer, d, wk.want, cfg) orelse { metal.logFallback("sensevoice.encoder", "tp-weight"); return false; };
+    const ok_sv = metal.senseVoiceEncoderGraph(
         alloc,
         x,
         first,
@@ -281,6 +304,7 @@ fn tryMetalSenseEncode(self: *const SenseVoiceModel, alloc: std.mem.Allocator, x
         cfg.linear_units,
         cfg.kernel_size,
         out,
+        wk.kind,
     );
     if (!ok_sv) metal.logFallback("sensevoice.encoder", "graph-failed");
     return ok_sv;
