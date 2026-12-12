@@ -1032,7 +1032,18 @@ fn inferConfigFromGguf(alloc: std.mem.Allocator, table: *st.TensorTable, parsed:
             .pad_id = @intCast(getI(parsed, "zstt.pad_id") orelse 2),
             .rope_theta = ggufFloat(parsed, "zstt.rope_theta") orelse 10000,
             .partial_rotary_factor = ggufFloat(parsed, "zstt.partial_rotary_factor") orelse 1.0,
+            .streaming = (getI(parsed, "zstt.streaming") orelse 0) != 0,
+            .frame_len = @intCast(@max(0, getI(parsed, "zstt.frame_len") orelse 0)),
         };
+        if (cfg.moonshine.streaming) {
+            if (ggufIdList(alloc, parsed, "zstt.enc_sliding")) |wins| {
+                var i: usize = 0;
+                while (i + 1 < wins.len and i / 2 < cfg.moonshine.enc_window_left.len) : (i += 2) {
+                    cfg.moonshine.enc_window_left[i / 2] = wins[i];
+                    cfg.moonshine.enc_window_right[i / 2] = wins[i + 1];
+                }
+            }
+        }
         if (cfg.moonshine.d_model == 0 or cfg.moonshine.encoder_layers == 0 or cfg.moonshine.decoder_layers == 0 or cfg.moonshine.vocab_size == 0 or cfg.moonshine.intermediate == 0) return error.UnsupportedFormat;
         applyGgufGenMetas(alloc, parsed, &cfg);
         return cfg;
@@ -2643,6 +2654,17 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.bos_id", .v = cfg.moonshine.bos_id });
         try metas.append(aalloc, .{ .k = "zstt.eos_id", .v = cfg.moonshine.eos_id });
         try metas.append(aalloc, .{ .k = "zstt.pad_id", .v = cfg.moonshine.pad_id });
+        if (cfg.moonshine.streaming) {
+            try metas.append(aalloc, .{ .k = "zstt.streaming", .v = @as(u32, 1) });
+            try metas.append(aalloc, .{ .k = "zstt.frame_len", .v = cfg.moonshine.frame_len });
+            var wins: [48]u32 = @splat(0);
+            const nw = @min(@as(usize, cfg.moonshine.encoder_layers), 24);
+            for (0..nw) |i| {
+                wins[2 * i] = cfg.moonshine.enc_window_left[i];
+                wins[2 * i + 1] = cfg.moonshine.enc_window_right[i];
+            }
+            try appendIdListStr(aalloc, &str_metas, "zstt.enc_sliding", wins[0 .. nw * 2]);
+        }
         try appendFloatStr(aalloc, &str_metas, "zstt.rope_theta", cfg.moonshine.rope_theta);
         try appendFloatStr(aalloc, &str_metas, "zstt.partial_rotary_factor", cfg.moonshine.partial_rotary_factor);
     }
