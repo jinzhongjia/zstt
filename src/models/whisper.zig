@@ -158,19 +158,39 @@ fn f32Bytes(x: []const f32) []const u8 {
     return std.mem.sliceAsBytes(x);
 }
 
-fn validAttnWeight(w: dt.TensorView, rows: usize, cols: usize) bool {
-    return w.dtype == .f32 and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * 4;
+fn validAttnWeight(w: dt.TensorView, rows: usize, cols: usize, want: dt.DType) bool {
+    const esz: usize = switch (want) {
+        .f32 => 4,
+        .f16, .bf16 => 2,
+        else => return false,
+    };
+    return w.dtype == want and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * esz;
+}
+
+/// Graph weight kind: 0 = f32, 1 = bf16, 2 = f16 (all weights in a graph
+/// call must share one kind).
+fn graphWeightKind(w: dt.TensorView) ?struct { kind: u32, want: dt.DType } {
+    return switch (w.dtype) {
+        .f32 => .{ .kind = 0, .want = .f32 },
+        .bf16 => .{ .kind = 1, .want = .bf16 },
+        .f16 => .{ .kind = 2, .want = .f16 },
+        else => null,
+    };
 }
 
 fn tryMetalEncoder(self: *const WhisperModel, alloc: std.mem.Allocator, x: []f32, frames: usize, d: usize, ff: usize) bool {
     if (!metal.supported or self.enc_layers.len == 0) { metal.logFallback("whisper.encoder", "unsupported"); return false; }
     const heads: usize = self.cfg.encoder_heads;
     if (heads == 0 or d % heads != 0) { metal.logFallback("whisper.encoder", "shape"); return false; }
+    const wk = graphWeightKind(self.enc_layers[0].self_attn.q_w) orelse {
+        metal.logFallback("whisper.encoder", "weight-dtype");
+        return false;
+    };
     const glayers = alloc.alloc(metal.WhisperGraphLayer, self.enc_layers.len) catch return false;
     for (self.enc_layers, 0..) |*layer, i| {
         const a = layer.self_attn;
-        if (!validAttnWeight(a.q_w, d, d) or !validAttnWeight(a.k_w, d, d) or !validAttnWeight(a.v_w, d, d) or !validAttnWeight(a.o_w, d, d)) { metal.logFallback("whisper.encoder", "attn-weight"); return false; }
-        if (!validAttnWeight(layer.fc1_w, ff, d) or !validAttnWeight(layer.fc2_w, d, ff)) { metal.logFallback("whisper.encoder", "ffn-weight"); return false; }
+        if (!validAttnWeight(a.q_w, d, d, wk.want) or !validAttnWeight(a.k_w, d, d, wk.want) or !validAttnWeight(a.v_w, d, d, wk.want) or !validAttnWeight(a.o_w, d, d, wk.want)) { metal.logFallback("whisper.encoder", "attn-weight"); return false; }
+        if (!validAttnWeight(layer.fc1_w, ff, d, wk.want) or !validAttnWeight(layer.fc2_w, d, ff, wk.want)) { metal.logFallback("whisper.encoder", "ffn-weight"); return false; }
         glayers[i] = .{
             .ln1_w = f32Bytes(layer.ln1_w),
             .ln1_b = f32Bytes(layer.ln1_b),
@@ -190,7 +210,7 @@ fn tryMetalEncoder(self: *const WhisperModel, alloc: std.mem.Allocator, x: []f32
             .fc2_b = f32Bytes(layer.fc2_b),
         };
     }
-    const ok_enc = metal.whisperEncoderF32(alloc, x, glayers, f32Bytes(self.enc_ln_w), f32Bytes(self.enc_ln_b), frames, d, heads, ff);
+    const ok_enc = metal.whisperEncoderGraph(alloc, x, glayers, f32Bytes(self.enc_ln_w), f32Bytes(self.enc_ln_b), frames, d, heads, ff, wk.kind);
     if (!ok_enc) metal.logFallback("whisper.encoder", "graph-failed");
     return ok_enc;
 }
@@ -311,13 +331,17 @@ fn tryMetalDecoderStep(self: *const WhisperModel, alloc: std.mem.Allocator, stt:
     const heads: usize = self.cfg.decoder_heads;
     const max_pos: usize = self.cfg.max_target_positions;
     if (heads == 0 or d % heads != 0 or x.len != d or kk.len != d or vv.len != d) { metal.logFallback("whisper.decoder", "shape"); return false; }
+    const wk = graphWeightKind(self.dec_layers[0].self_attn.q_w) orelse {
+        metal.logFallback("whisper.decoder", "weight-dtype");
+        return false;
+    };
     const glayers = alloc.alloc(metal.WhisperDecoderGraphLayer, self.dec_layers.len) catch return false;
     for (self.dec_layers, 0..) |*layer, i| {
         const a = layer.self_attn;
         const ca = layer.cross_attn orelse { metal.logFallback("whisper.decoder", "no-cross-attn"); return false; };
-        if (!validAttnWeight(a.q_w, d, d) or !validAttnWeight(a.k_w, d, d) or !validAttnWeight(a.v_w, d, d) or !validAttnWeight(a.o_w, d, d)) { metal.logFallback("whisper.decoder", "attn-weight"); return false; }
-        if (!validAttnWeight(ca.q_w, d, d) or !validAttnWeight(ca.o_w, d, d)) { metal.logFallback("whisper.decoder", "cross-weight"); return false; }
-        if (!validAttnWeight(layer.fc1_w, ff, d) or !validAttnWeight(layer.fc2_w, d, ff)) { metal.logFallback("whisper.decoder", "ffn-weight"); return false; }
+        if (!validAttnWeight(a.q_w, d, d, wk.want) or !validAttnWeight(a.k_w, d, d, wk.want) or !validAttnWeight(a.v_w, d, d, wk.want) or !validAttnWeight(a.o_w, d, d, wk.want)) { metal.logFallback("whisper.decoder", "attn-weight"); return false; }
+        if (!validAttnWeight(ca.q_w, d, d, wk.want) or !validAttnWeight(ca.o_w, d, d, wk.want)) { metal.logFallback("whisper.decoder", "cross-weight"); return false; }
+        if (!validAttnWeight(layer.fc1_w, ff, d, wk.want) or !validAttnWeight(layer.fc2_w, d, ff, wk.want)) { metal.logFallback("whisper.decoder", "ffn-weight"); return false; }
         glayers[i] = .{
             .ln1_w = f32Bytes(layer.ln1_w),
             .ln1_b = f32Bytes(layer.ln1_b),
@@ -344,8 +368,8 @@ fn tryMetalDecoderStep(self: *const WhisperModel, alloc: std.mem.Allocator, stt:
         };
     }
     const head = self.lm_head orelse self.embed;
-    if (!validAttnWeight(head, logits.len, d)) { metal.logFallback("whisper.decoder", "head-weight"); return false; }
-    const ok_dec = metal.whisperDecoderStepF32(
+    if (!validAttnWeight(head, logits.len, d, wk.want)) { metal.logFallback("whisper.decoder", "head-weight"); return false; }
+    const ok_dec = metal.whisperDecoderStepGraph(
         alloc,
         x,
         glayers,
@@ -364,6 +388,7 @@ fn tryMetalDecoderStep(self: *const WhisperModel, alloc: std.mem.Allocator, stt:
         kk,
         vv,
         logits,
+        wk.kind,
     );
     if (!ok_dec) metal.logFallback("whisper.decoder", "graph-failed");
     return ok_dec;

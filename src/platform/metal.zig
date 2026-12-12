@@ -263,6 +263,7 @@ const Gpu = struct {
     pipeline_silu: *MTLComputePipelineState,
     pipeline_relu: *MTLComputePipelineState,
     pipeline_bf16: *MTLComputePipelineState,
+    pipeline_f16: *MTLComputePipelineState,
     pipeline_gemv: *MTLComputePipelineState,
     pipeline_add_bias: *MTLComputePipelineState,
     pipeline_add: *MTLComputePipelineState,
@@ -277,6 +278,8 @@ const Gpu = struct {
     pipeline_attn1_values: *MTLComputePipelineState,
     pipeline_gemv_fused: *MTLComputePipelineState,
     pipeline_gemv3: *MTLComputePipelineState,
+    pipeline_gemv3_bf16: *MTLComputePipelineState,
+    pipeline_gemv3_f16: *MTLComputePipelineState,
     pipeline_attn1_fused: *MTLComputePipelineState,
     pipeline_unpack_qkv: *MTLComputePipelineState,
     pipeline_rope: *MTLComputePipelineState,
@@ -285,6 +288,8 @@ const Gpu = struct {
     pipeline_rope_neox: *MTLComputePipelineState,
     pipeline_swiglu: *MTLComputePipelineState,
     pipeline_gemv_bf16_fused: *MTLComputePipelineState,
+    pipeline_gemv_bf16_fused_gelu: *MTLComputePipelineState,
+    pipeline_gemv_f16_fused: *MTLComputePipelineState,
     pipeline_gemv_qkv_bf16: *MTLComputePipelineState,
     pipeline_gemv2_bf16: *MTLComputePipelineState,
     pipeline_qk_rms_rope: *MTLComputePipelineState,
@@ -357,6 +362,28 @@ const shader_source: [:0]const u8 =
     \\
     \\inline float bf16At(device const ushort* b, uint idx) {
     \\    return as_type<float>(uint(b[idx]) << 16);
+    \\}
+    \\inline float f16At(device const ushort* b, uint idx) {
+    \\    uint h = uint(b[idx]);
+    \\    uint sign = (h >> 15) & 1u;
+    \\    uint exp = (h >> 10) & 0x1fu;
+    \\    uint frac = h & 0x3ffu;
+    \\    uint f;
+    \\    if (exp == 0u) {
+    \\        if (frac == 0u) {
+    \\            f = sign << 31;
+    \\        } else {
+    \\            uint e = 0u;
+    \\            uint m = frac;
+    \\            while ((m & 0x400u) == 0u) { m <<= 1; e += 1u; }
+    \\            f = (sign << 31) | ((113u - e) << 23) | ((m & 0x3ffu) << 13);
+    \\        }
+    \\    } else if (exp == 31u) {
+    \\        f = (sign << 31) | (255u << 23) | (frac << 13);
+    \\    } else {
+    \\        f = (sign << 31) | ((exp + 112u) << 23) | (frac << 13);
+    \\    }
+    \\    return as_type<float>(f);
     \\}
     \\
     \\kernel void gemm_f32(
@@ -445,6 +472,60 @@ const shader_source: [:0]const u8 =
     \\            uint gk2 = t + bk;
     \\            uint gc = bcol + br;
     \\            Bs[bk][br] = (gk2 < pc.k && gc < pc.n) ? bf16At(b, gc * pc.k + gk2) : 0.0f;
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        for (uint kk = 0; kk < 16; kk++) {
+    \\            float av[4];
+    \\            float bv[4];
+    \\            for (uint ii = 0; ii < 4; ii++) av[ii] = As[kk][ty * 4 + ii];
+    \\            for (uint jj = 0; jj < 4; jj++) bv[jj] = Bs[kk][tx * 4 + jj];
+    \\            for (uint ii = 0; ii < 4; ii++) {
+    \\                for (uint jj = 0; jj < 4; jj++) acc[ii][jj] += av[ii] * bv[jj];
+    \\            }
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    for (uint ii = 0; ii < 4; ii++) {
+    \\        uint row = brow + ty * 4 + ii;
+    \\        for (uint jj = 0; jj < 4; jj++) {
+    \\            uint col = bcol + tx * 4 + jj;
+    \\            if (row < pc.m && col < pc.n) c[row * pc.n + col] = acc[ii][jj];
+    \\        }
+    \\    }
+    \\}
+    \\
+    \\kernel void gemm_f16(
+    \\    device const float* a [[buffer(0)]],
+    \\    device const ushort* b [[buffer(1)]],
+    \\    device float* c [[buffer(2)]],
+    \\    constant GemmParams& pc [[buffer(3)]],
+    \\    uint2 tgid [[threadgroup_position_in_grid]],
+    \\    uint2 lid [[thread_position_in_threadgroup]]
+    \\) {
+    \\    threadgroup float As[16][65];
+    \\    threadgroup float Bs[16][65];
+    \\    uint tx = lid.x;
+    \\    uint ty = lid.y;
+    \\    uint lin = ty * 16 + tx;
+    \\    uint brow = tgid.y * 64;
+    \\    uint bcol = tgid.x * 64;
+    \\    float acc[4][4];
+    \\    for (uint ii = 0; ii < 4; ii++) {
+    \\        for (uint jj = 0; jj < 4; jj++) acc[ii][jj] = 0.0f;
+    \\    }
+    \\    for (uint t = 0; t < pc.k; t += 16) {
+    \\        for (uint i = 0; i < 4; i++) {
+    \\            uint idx = lin + i * 256;
+    \\            uint ar = idx / 16;
+    \\            uint ak = idx % 16;
+    \\            uint gr = brow + ar;
+    \\            uint gk = t + ak;
+    \\            As[ak][ar] = (gr < pc.m && gk < pc.k) ? a[gr * pc.k + gk] : 0.0f;
+    \\            uint br = idx / 16;
+    \\            uint bk = idx % 16;
+    \\            uint gk2 = t + bk;
+    \\            uint gc = bcol + br;
+    \\            Bs[bk][br] = (gk2 < pc.k && gc < pc.n) ? f16At(b, gc * pc.k + gk2) : 0.0f;
     \\        }
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\        for (uint kk = 0; kk < 16; kk++) {
@@ -564,6 +645,62 @@ const shader_source: [:0]const u8 =
     \\    }
     \\}
     \\
+    \\kernel void gemv_bf16_fused_gelu(
+    \\    device const float* x [[buffer(0)]],
+    \\    device const ushort* w [[buffer(1)]],
+    \\    device float* out [[buffer(2)]],
+    \\    constant GemvFusedParams& pc [[buffer(3)]],
+    \\    device const float* bias [[buffer(4)]],
+    \\    device const float* residual [[buffer(5)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lid [[thread_index_in_threadgroup]]
+    \\) {
+    \\    threadgroup float red[256];
+    \\    uint lane = lid % 32;
+    \\    uint warp = lid / 32;
+    \\    uint row = tgid * 8 + warp;
+    \\    float acc = 0.0f;
+    \\    if (row < pc.n) {
+    \\        device const ushort* wr = w + row * pc.k;
+    \\        for (uint kk = lane; kk < pc.k; kk += 32) acc += x[kk] * bf16At(wr, kk);
+    \\    }
+    \\    for (uint stride = 16; stride > 0; stride >>= 1) acc += simd_shuffle_down(acc, stride);
+    \\    if (lane == 0 && row < pc.n) {
+    \\        float v = acc + bias[row];
+    \\        if ((pc.flags & 1u) != 0u) v = gelu_msl(v);
+    \\        if ((pc.flags & 2u) != 0u) v += residual[row];
+    \\        out[row] = v;
+    \\    }
+    \\}
+    \\
+    \\kernel void gemv_f16_fused(
+    \\    device const float* x [[buffer(0)]],
+    \\    device const ushort* w [[buffer(1)]],
+    \\    device float* out [[buffer(2)]],
+    \\    constant GemvFusedParams& pc [[buffer(3)]],
+    \\    device const float* bias [[buffer(4)]],
+    \\    device const float* residual [[buffer(5)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lid [[thread_index_in_threadgroup]]
+    \\) {
+    \\    threadgroup float red[256];
+    \\    uint lane = lid % 32;
+    \\    uint warp = lid / 32;
+    \\    uint row = tgid * 8 + warp;
+    \\    float acc = 0.0f;
+    \\    if (row < pc.n) {
+    \\        device const ushort* wr = w + row * pc.k;
+    \\        for (uint kk = lane; kk < pc.k; kk += 32) acc += x[kk] * f16At(wr, kk);
+    \\    }
+    \\    for (uint stride = 16; stride > 0; stride >>= 1) acc += simd_shuffle_down(acc, stride);
+    \\    if (lane == 0 && row < pc.n) {
+    \\        float v = acc + bias[row];
+    \\        if ((pc.flags & 1u) != 0u) v = gelu_msl(v);
+    \\        if ((pc.flags & 2u) != 0u) v += residual[row];
+    \\        out[row] = v;
+    \\    }
+    \\}
+    \\
     \\kernel void gemv3_f32(
     \\    device const float* x [[buffer(0)]],
     \\    device const float* wq [[buffer(1)]],
@@ -604,6 +741,84 @@ const shader_source: [:0]const u8 =
     \\        } else {
     \\            for (uint kk = lane; kk < pc.k; kk += 32) acc += x[kk] * wr[kk];
     \\        }
+    \\    }
+    \\    for (uint stride = 16; stride > 0; stride >>= 1) acc += simd_shuffle_down(acc, stride);
+    \\    if (lane == 0 && row < pc.n) out[row] = acc + bias[row];
+    \\}
+    \\
+    \\kernel void gemv3_f16(
+    \\    device const float* x [[buffer(0)]],
+    \\    device const ushort* wq [[buffer(1)]],
+    \\    device const ushort* wk [[buffer(2)]],
+    \\    device const ushort* wv [[buffer(3)]],
+    \\    device float* qout [[buffer(4)]],
+    \\    device float* kout [[buffer(5)]],
+    \\    device float* vout [[buffer(6)]],
+    \\    constant GemvParams& pc [[buffer(7)]],
+    \\    device const float* bq [[buffer(8)]],
+    \\    device const float* bk [[buffer(9)]],
+    \\    device const float* bv [[buffer(10)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lid [[thread_index_in_threadgroup]]
+    \\) {
+    \\    threadgroup float red[256];
+    \\    uint groups_per_part = (pc.n + 7u) / 8u;
+    \\    uint part = tgid / groups_per_part;
+    \\    uint local_group = tgid % groups_per_part;
+    \\    uint lane = lid % 32;
+    \\    uint warp = lid / 32;
+    \\    uint row = local_group * 8 + warp;
+    \\    device const ushort* w = wq;
+    \\    device float* out = qout;
+    \\    device const float* bias = bq;
+    \\    if (part == 1) {
+    \\        w = wk; out = kout; bias = bk;
+    \\    } else if (part == 2) {
+    \\        w = wv; out = vout; bias = bv;
+    \\    }
+    \\    float acc = 0.0f;
+    \\    if (row < pc.n) {
+    \\        device const ushort* wr = w + row * pc.k;
+    \\        for (uint kk = lane; kk < pc.k; kk += 32) acc += x[kk] * f16At(wr, kk);
+    \\    }
+    \\    for (uint stride = 16; stride > 0; stride >>= 1) acc += simd_shuffle_down(acc, stride);
+    \\    if (lane == 0 && row < pc.n) out[row] = acc + bias[row];
+    \\}
+    \\
+    \\kernel void gemv3_bf16(
+    \\    device const float* x [[buffer(0)]],
+    \\    device const ushort* wq [[buffer(1)]],
+    \\    device const ushort* wk [[buffer(2)]],
+    \\    device const ushort* wv [[buffer(3)]],
+    \\    device float* qout [[buffer(4)]],
+    \\    device float* kout [[buffer(5)]],
+    \\    device float* vout [[buffer(6)]],
+    \\    constant GemvParams& pc [[buffer(7)]],
+    \\    device const float* bq [[buffer(8)]],
+    \\    device const float* bk [[buffer(9)]],
+    \\    device const float* bv [[buffer(10)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lid [[thread_index_in_threadgroup]]
+    \\) {
+    \\    threadgroup float red[256];
+    \\    uint groups_per_part = (pc.n + 7u) / 8u;
+    \\    uint part = tgid / groups_per_part;
+    \\    uint local_group = tgid % groups_per_part;
+    \\    uint lane = lid % 32;
+    \\    uint warp = lid / 32;
+    \\    uint row = local_group * 8 + warp;
+    \\    device const ushort* w = wq;
+    \\    device float* out = qout;
+    \\    device const float* bias = bq;
+    \\    if (part == 1) {
+    \\        w = wk; out = kout; bias = bk;
+    \\    } else if (part == 2) {
+    \\        w = wv; out = vout; bias = bv;
+    \\    }
+    \\    float acc = 0.0f;
+    \\    if (row < pc.n) {
+    \\        device const ushort* wr = w + row * pc.k;
+    \\        for (uint kk = lane; kk < pc.k; kk += 32) acc += x[kk] * bf16At(wr, kk);
     \\    }
     \\    for (uint stride = 16; stride > 0; stride >>= 1) acc += simd_shuffle_down(acc, stride);
     \\    if (lane == 0 && row < pc.n) out[row] = acc + bias[row];
@@ -1476,6 +1691,7 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
     const pipeline_silu = makePipeline(device, library, "silu_inplace") orelse return null;
     const pipeline_relu = makePipeline(device, library, "relu_inplace") orelse return null;
     const pipeline_bf16 = makePipeline(device, library, "gemm_bf16") orelse return null;
+    const pipeline_f16 = makePipeline(device, library, "gemm_f16") orelse return null;
     const pipeline_gemv = makePipeline(device, library, "gemv_bf16") orelse return null;
     const pipeline_add_bias = makePipeline(device, library, "add_bias") orelse return null;
     const pipeline_add = makePipeline(device, library, "add_inplace") orelse return null;
@@ -1490,6 +1706,8 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
     const pipeline_attn1_values = makePipeline(device, library, "attn1_values") orelse return null;
     const pipeline_gemv_fused = makePipeline(device, library, "gemv_fused") orelse return null;
     const pipeline_gemv3 = makePipeline(device, library, "gemv3_f32") orelse return null;
+    const pipeline_gemv3_bf16 = makePipeline(device, library, "gemv3_bf16") orelse return null;
+    const pipeline_gemv3_f16 = makePipeline(device, library, "gemv3_f16") orelse return null;
     const pipeline_attn1_fused = makePipeline(device, library, "attn1_fused") orelse return null;
     const pipeline_unpack_qkv = makePipeline(device, library, "unpack_qkv") orelse return null;
     const pipeline_rope = makePipeline(device, library, "rope_interleaved") orelse return null;
@@ -1498,6 +1716,8 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
     const pipeline_rope_neox = makePipeline(device, library, "rope_neox") orelse return null;
     const pipeline_swiglu = makePipeline(device, library, "swiglu_mul") orelse return null;
     const pipeline_gemv_bf16_fused = makePipeline(device, library, "gemv_bf16_fused") orelse return null;
+    const pipeline_gemv_bf16_fused_gelu = makePipeline(device, library, "gemv_bf16_fused_gelu") orelse return null;
+    const pipeline_gemv_f16_fused = makePipeline(device, library, "gemv_f16_fused") orelse return null;
     const pipeline_gemv_qkv_bf16 = makePipeline(device, library, "gemv_qkv_bf16") orelse return null;
     const pipeline_gemv2_bf16 = makePipeline(device, library, "gemv2_bf16") orelse return null;
     const pipeline_qk_rms_rope = makePipeline(device, library, "qk_rms_rope_neox") orelse return null;
@@ -1521,6 +1741,7 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
         .pipeline_silu = pipeline_silu,
         .pipeline_relu = pipeline_relu,
         .pipeline_bf16 = pipeline_bf16,
+        .pipeline_f16 = pipeline_f16,
         .pipeline_gemv = pipeline_gemv,
         .pipeline_add_bias = pipeline_add_bias,
         .pipeline_add = pipeline_add,
@@ -1535,6 +1756,8 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
         .pipeline_attn1_values = pipeline_attn1_values,
         .pipeline_gemv_fused = pipeline_gemv_fused,
         .pipeline_gemv3 = pipeline_gemv3,
+        .pipeline_gemv3_bf16 = pipeline_gemv3_bf16,
+        .pipeline_gemv3_f16 = pipeline_gemv3_f16,
         .pipeline_attn1_fused = pipeline_attn1_fused,
         .pipeline_unpack_qkv = pipeline_unpack_qkv,
         .pipeline_rope = pipeline_rope,
@@ -1543,6 +1766,8 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
         .pipeline_rope_neox = pipeline_rope_neox,
         .pipeline_swiglu = pipeline_swiglu,
         .pipeline_gemv_bf16_fused = pipeline_gemv_bf16_fused,
+        .pipeline_gemv_bf16_fused_gelu = pipeline_gemv_bf16_fused_gelu,
+        .pipeline_gemv_f16_fused = pipeline_gemv_f16_fused,
         .pipeline_gemv_qkv_bf16 = pipeline_gemv_qkv_bf16,
         .pipeline_gemv2_bf16 = pipeline_gemv2_bf16,
         .pipeline_qk_rms_rope = pipeline_qk_rms_rope,
@@ -2114,7 +2339,12 @@ pub const WhisperGraphLayer = struct {
 
 /// Run the Whisper encoder transformer stack as one Metal command graph.
 /// `x` is row-major [frames,d]; weights are raw f32 row-major [out,in] tensors.
-pub fn whisperEncoderF32(alloc: std.mem.Allocator, x: []f32, layers: []const WhisperGraphLayer, final_ln_w: []const u8, final_ln_b: []const u8, frames: usize, d: usize, heads: usize, ff: usize) bool {
+pub fn whisperEncoderGraph(alloc: std.mem.Allocator, x: []f32, layers: []const WhisperGraphLayer, final_ln_w: []const u8, final_ln_b: []const u8, frames: usize, d: usize, heads: usize, ff: usize, wkind: u32) bool {
+    const gemmFn: *const fn (*MTLComputeCommandEncoder, *Gpu, MetalBuf, usize, MetalBuf, usize, usize, usize, usize) void = switch (wkind) {
+        0 => graphGemm,
+        1 => graphGemmBf16,
+        else => graphGemmF16,
+    };
     if (!supported or layers.len == 0 or x.len != frames * d or d % heads != 0) return false;
     const g = getGpu(alloc) orelse return false;
     lockGpu();
@@ -2165,7 +2395,7 @@ pub fn whisperEncoderF32(alloc: std.mem.Allocator, x: []f32, layers: []const Whi
         const b2 = getBiasBuffer(g, layer.fc2_b, d) orelse return false;
         var lnpc = GraphParams{ .rows = @intCast(frames), .cols = @intCast(d), .heads = 0, .dh = 0, .scale = 0, .eps = 1e-5 };
         graphLn(enc, g, scratch, xoff, lnoff, lw1, lb1, &lnpc);
-        graphGemm(enc, g, scratch, lnoff, qw, qoff, frames, d, d);
+        gemmFn(enc, g, scratch, lnoff, qw, qoff, frames, d, d);
         // Bias tensors are separate Metal allocations, so encode these small ops manually.
         enc.setComputePipelineState(g.pipeline_add_bias);
         enc.setBuffer(scratch.buffer, qoff, 0);
@@ -2174,14 +2404,14 @@ pub fn whisperEncoderF32(alloc: std.mem.Allocator, x: []f32, layers: []const Whi
         enc.setBytes(&bpc, @sizeOf(GraphParams), 3);
         enc.dispatchThreadgroups(MTLSize.init((frames * d + 255) / 256, 1, 1), MTLSize.init(256, 1, 1));
         barrier(enc);
-        graphGemm(enc, g, scratch, lnoff, kw, koff, frames, d, d);
+        gemmFn(enc, g, scratch, lnoff, kw, koff, frames, d, d);
         enc.setComputePipelineState(g.pipeline_add_bias);
         enc.setBuffer(scratch.buffer, koff, 0);
         enc.setBuffer(kb.buffer, 0, 1);
         enc.setBytes(&bpc, @sizeOf(GraphParams), 3);
         enc.dispatchThreadgroups(MTLSize.init((frames * d + 255) / 256, 1, 1), MTLSize.init(256, 1, 1));
         barrier(enc);
-        graphGemm(enc, g, scratch, lnoff, vw, voff, frames, d, d);
+        gemmFn(enc, g, scratch, lnoff, vw, voff, frames, d, d);
         enc.setComputePipelineState(g.pipeline_add_bias);
         enc.setBuffer(scratch.buffer, voff, 0);
         enc.setBuffer(vb.buffer, 0, 1);
@@ -2206,7 +2436,7 @@ pub fn whisperEncoderF32(alloc: std.mem.Allocator, x: []f32, layers: []const Whi
         enc.dispatchThreadgroups(MTLSize.init((frames * d + 255) / 256, 1, 1), MTLSize.init(256, 1, 1));
         barrier(enc);
 
-        graphGemm(enc, g, scratch, attnoff, ow, projoff, frames, d, d);
+        gemmFn(enc, g, scratch, attnoff, ow, projoff, frames, d, d);
         enc.setComputePipelineState(g.pipeline_add_bias);
         enc.setBuffer(scratch.buffer, projoff, 0);
         enc.setBuffer(ob.buffer, 0, 1);
@@ -2215,7 +2445,7 @@ pub fn whisperEncoderF32(alloc: std.mem.Allocator, x: []f32, layers: []const Whi
         barrier(enc);
         graphElement(enc, g.pipeline_add, scratch, xoff, projoff, frames, d, frames * d);
         graphLn(enc, g, scratch, xoff, lnoff, lw2, lb2, &lnpc);
-        graphGemm(enc, g, scratch, lnoff, fc1, ffoff, frames, d, ff);
+        gemmFn(enc, g, scratch, lnoff, fc1, ffoff, frames, d, ff);
         var fpc = GraphParams{ .rows = @intCast(frames), .cols = @intCast(ff), .heads = 0, .dh = 0, .scale = 0, .eps = 0 };
         enc.setComputePipelineState(g.pipeline_add_bias);
         enc.setBuffer(scratch.buffer, ffoff, 0);
@@ -2224,7 +2454,7 @@ pub fn whisperEncoderF32(alloc: std.mem.Allocator, x: []f32, layers: []const Whi
         enc.dispatchThreadgroups(MTLSize.init((frames * ff + 255) / 256, 1, 1), MTLSize.init(256, 1, 1));
         barrier(enc);
         graphElement(enc, g.pipeline_gelu, scratch, ffoff, ffoff, frames, ff, frames * ff);
-        graphGemm(enc, g, scratch, ffoff, fc2, projoff, frames, ff, d);
+        gemmFn(enc, g, scratch, ffoff, fc2, projoff, frames, ff, d);
         enc.setComputePipelineState(g.pipeline_add_bias);
         enc.setBuffer(scratch.buffer, projoff, 0);
         enc.setBuffer(b2.buffer, 0, 1);
@@ -2245,9 +2475,14 @@ pub fn whisperEncoderF32(alloc: std.mem.Allocator, x: []f32, layers: []const Whi
     return true;
 }
 
-fn graphGemvFused(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xoff: usize, weight: MetalBuf, outoff: usize, bias: MetalBuf, residual_off: usize, rows: usize, cols: usize, flags: u32) void {
+fn graphGemvFused(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xoff: usize, weight: MetalBuf, outoff: usize, bias: MetalBuf, residual_off: usize, rows: usize, cols: usize, flags: u32, kind: u32) void {
     var pc = GemvFusedParams{ .n = @intCast(rows), .k = @intCast(cols), .flags = flags };
-    enc.setComputePipelineState(g.pipeline_gemv_fused);
+    const pipe = switch (kind) {
+        0 => g.pipeline_gemv_fused,
+        1 => g.pipeline_gemv_bf16_fused_gelu,
+        else => g.pipeline_gemv_f16_fused,
+    };
+    enc.setComputePipelineState(pipe);
     enc.setBuffer(scratch.buffer, xoff, 0);
     enc.setBuffer(weight.buffer, 0, 1);
     enc.setBuffer(scratch.buffer, outoff, 2);
@@ -2258,9 +2493,14 @@ fn graphGemvFused(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xo
     barrier(enc);
 }
 
-fn graphQkv(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xoff: usize, qw: MetalBuf, kw: MetalBuf, vw: MetalBuf, qoff: usize, kb_out: MetalBuf, kout_off: usize, vb_out: MetalBuf, vout_off: usize, bq: MetalBuf, bk: MetalBuf, bv: MetalBuf, d: usize) void {
+fn graphQkv(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xoff: usize, qw: MetalBuf, kw: MetalBuf, vw: MetalBuf, qoff: usize, kb_out: MetalBuf, kout_off: usize, vb_out: MetalBuf, vout_off: usize, bq: MetalBuf, bk: MetalBuf, bv: MetalBuf, d: usize, kind: u32) void {
     var pc = GemvParams{ .n = @intCast(d), .k = @intCast(d) };
-    enc.setComputePipelineState(g.pipeline_gemv3);
+    const pipe = switch (kind) {
+        0 => g.pipeline_gemv3,
+        1 => g.pipeline_gemv3_bf16,
+        else => g.pipeline_gemv3_f16,
+    };
+    enc.setComputePipelineState(pipe);
     enc.setBuffer(scratch.buffer, xoff, 0);
     enc.setBuffer(qw.buffer, 0, 1);
     enc.setBuffer(kw.buffer, 0, 2);
@@ -2631,6 +2871,16 @@ fn graphQkRmsRope(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, qo
 fn graphGemmBf16(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, aoff: usize, bw: MetalBuf, coff: usize, m: usize, k: usize, n: usize) void {
     var pc = GemmParams{ .m = @intCast(m), .n = @intCast(n), .k = @intCast(k) };
     enc.setComputePipelineState(g.pipeline_bf16);
+    enc.setBuffer(scratch.buffer, aoff, 0);
+    enc.setBuffer(bw.buffer, 0, 1);
+    enc.setBuffer(scratch.buffer, coff, 2);
+    enc.setBytes(&pc, @sizeOf(GemmParams), 3);
+    enc.dispatchThreadgroups(MTLSize.init((n + 63) / 64, (m + 63) / 64, 1), MTLSize.init(16, 16, 1));
+    barrier(enc);
+}
+fn graphGemmF16(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, aoff: usize, bw: MetalBuf, coff: usize, m: usize, k: usize, n: usize) void {
+    var pc = GemmParams{ .m = @intCast(m), .n = @intCast(n), .k = @intCast(k) };
+    enc.setComputePipelineState(g.pipeline_f16);
     enc.setBuffer(scratch.buffer, aoff, 0);
     enc.setBuffer(bw.buffer, 0, 1);
     enc.setBuffer(scratch.buffer, coff, 2);
@@ -4077,27 +4327,27 @@ pub fn moonshineDecoderStepF32(
         const cur_selfk = layer_selfk + pos * d * 4;
         const cur_selfv = layer_selfv + pos * d * 4;
         graphLn(enc, g, scratch, xoff, hoff, lw1, zero_d, &lnpc);
-        graphGemvFused(enc, g, scratch, hoff, qkvw, qkvoff, zero_3d, qkvoff, 3 * d, d, 0);
+        graphGemvFused(enc, g, scratch, hoff, qkvw, qkvoff, zero_3d, qkvoff, 3 * d, d, 0, 0);
         graphRope(enc, g, scratch, qkvoff, cosb, sinb, 1, 3 * d, heads, dh, rot_dim, pos);
         graphRope(enc, g, scratch, qkvoff + d * 4, cosb, sinb, 1, 3 * d, heads, dh, rot_dim, pos);
         graphCopyToBuffer(enc, g, scratch, qkvoff + d * 4, selfkb, cur_selfk, d);
         graphCopyToBuffer(enc, g, scratch, qkvoff + 2 * d * 4, selfvb, cur_selfv, d);
         graphAttn1Fused(enc, g, scratch, qkvoff, selfkb, layer_selfk, selfvb, layer_selfv, scoreoff, attoff, pos + 1, d, heads, dh);
-        graphGemvFused(enc, g, scratch, attoff, ow, xoff, zero_d, xoff, d, d, 2);
+        graphGemvFused(enc, g, scratch, attoff, ow, xoff, zero_d, xoff, d, d, 2, 0);
 
         graphLn(enc, g, scratch, xoff, hoff, lw2, zero_d, &lnpc);
-        graphGemvFused(enc, g, scratch, hoff, cqw, qkvoff, zero_d, qkvoff, d, d, 0);
+        graphGemvFused(enc, g, scratch, hoff, cqw, qkvoff, zero_d, qkvoff, d, d, 0, 0);
         const cross_off = li * enc_len * d * 4;
         graphAttn1Fused(enc, g, scratch, qkvoff, cross_kb, cross_off, cross_vb, cross_off, scoreoff, attoff, enc_len, d, heads, dh);
-        graphGemvFused(enc, g, scratch, attoff, cow, xoff, zero_d, xoff, d, d, 2);
+        graphGemvFused(enc, g, scratch, attoff, cow, xoff, zero_d, xoff, d, d, 2, 0);
 
         graphLn(enc, g, scratch, xoff, hoff, lw3, zero_d, &lnpc);
-        graphGemvFused(enc, g, scratch, hoff, fc1, ffoff, b1, ffoff, 2 * ff, d, 0);
+        graphGemvFused(enc, g, scratch, hoff, fc1, ffoff, b1, ffoff, 2 * ff, d, 0, 0);
         graphElement(enc, g.pipeline_silu_gate, scratch, ffoff, ffoff, 1, ff, ff);
-        graphGemvFused(enc, g, scratch, ffoff, fc2, xoff, b2, xoff, d, ff, 2);
+        graphGemvFused(enc, g, scratch, ffoff, fc2, xoff, b2, xoff, d, ff, 2, 0);
     }
     graphLn(enc, g, scratch, xoff, hoff, finalw, zero_d, &lnpc);
-    graphGemvFused(enc, g, scratch, hoff, headb, logitoff, zero_vocab, logitoff, vocab, d, 0);
+    graphGemvFused(enc, g, scratch, hoff, headb, logitoff, zero_vocab, logitoff, vocab, d, 0, 0);
     enc.endEncoding();
     cb.commit();
     cb.waitUntilCompleted();
@@ -4147,7 +4397,7 @@ fn graphMatvecBias(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, x
 /// Run one Whisper decoder token step as a single Metal command graph.
 /// Self KV cache is GPU-resident in the graph scratch allocation; the current
 /// token K/V vectors are copied back to host slices as a CPU fallback mirror.
-pub fn whisperDecoderStepF32(
+pub fn whisperDecoderStepGraph(
     alloc: std.mem.Allocator,
     x_input: []const f32,
     layers: []const WhisperDecoderGraphLayer,
@@ -4166,6 +4416,7 @@ pub fn whisperDecoderStepF32(
     kk_host: []f32,
     vv_host: []f32,
     logits: []f32,
+    wkind: u32,
 ) bool {
     if (!supported or layers.len == 0 or x_input.len != d or kk_host.len != d or vv_host.len != d or pos >= max_pos or d % heads != 0) return false;
     if (self_k_host.len != layers.len * max_pos * d or self_v_host.len != self_k_host.len) return false;
@@ -4173,7 +4424,7 @@ pub fn whisperDecoderStepF32(
     const cross_bytes_len = layers.len * enc_len * d * 4;
     if (gpu_buffers.cross_k.size != cross_bytes_len or gpu_buffers.cross_v.size != cross_bytes_len) return false;
     const vocab = logits.len;
-    if (vocab == 0 or head_w.len != vocab * d * 4) return false;
+    if (vocab == 0 or head_w.len != vocab * d * (if (wkind == 0) @as(usize, 4) else 2)) return false;
     const g = getGpu(alloc) orelse return false;
     lockGpu();
     defer unlockGpu();
@@ -4244,23 +4495,23 @@ pub fn whisperDecoderStepF32(
         const cur_selfk = layer_selfk + pos * d * 4;
         const cur_selfv = layer_selfv + pos * d * 4;
         graphLn(enc, g, scratch, xoff, hoff, lw1, lb1, &lnpc);
-        graphQkv(enc, g, scratch, hoff, qw, kw, vw, qoff, selfkb, cur_selfk, selfvb, cur_selfv, qb, kb, vb, d);
+        graphQkv(enc, g, scratch, hoff, qw, kw, vw, qoff, selfkb, cur_selfk, selfvb, cur_selfv, qb, kb, vb, d, wkind);
         graphAttn1Fused(enc, g, scratch, qoff, selfkb, layer_selfk, selfvb, layer_selfv, scoreoff, attoff, pos + 1, d, heads, dh);
-        graphGemvFused(enc, g, scratch, attoff, ow, xoff, ob, xoff, d, d, 2);
+        graphGemvFused(enc, g, scratch, attoff, ow, xoff, ob, xoff, d, d, 2, wkind);
 
         graphLn(enc, g, scratch, xoff, hoff, lcw, lcb, &lnpc);
-        graphGemvFused(enc, g, scratch, hoff, cqw, qoff, cqb, qoff, d, d, 0);
+        graphGemvFused(enc, g, scratch, hoff, cqw, qoff, cqb, qoff, d, d, 0, wkind);
         const cross_off = li * enc_len * d * 4;
         graphAttn1Fused(enc, g, scratch, qoff, cross_kb, cross_off, cross_vb, cross_off, scoreoff, attoff, enc_len, d, heads, dh);
-        graphGemvFused(enc, g, scratch, attoff, cow, xoff, cob, xoff, d, d, 2);
+        graphGemvFused(enc, g, scratch, attoff, cow, xoff, cob, xoff, d, d, 2, wkind);
 
         graphLn(enc, g, scratch, xoff, hoff, lw2, lb2, &lnpc);
-        graphGemvFused(enc, g, scratch, hoff, fc1, ffoff, b1, ffoff, ff, d, 1);
-        graphGemvFused(enc, g, scratch, ffoff, fc2, xoff, b2, xoff, d, ff, 2);
+        graphGemvFused(enc, g, scratch, hoff, fc1, ffoff, b1, ffoff, ff, d, 1, wkind);
+        graphGemvFused(enc, g, scratch, ffoff, fc2, xoff, b2, xoff, d, ff, 2, wkind);
     }
     graphLn(enc, g, scratch, xoff, hoff, finalw, finalb, &lnpc);
     const zero_logits = getBiasBuffer(g, &.{}, vocab) orelse return false;
-    graphGemvFused(enc, g, scratch, hoff, headb, logitoff, zero_logits, logitoff, vocab, d, 0);
+    graphGemvFused(enc, g, scratch, hoff, headb, logitoff, zero_logits, logitoff, vocab, d, 0, wkind);
     enc.endEncoding();
     cb.commit();
     cb.waitUntilCompleted();
