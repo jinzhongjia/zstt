@@ -4385,10 +4385,14 @@ fn graphSiluFfn(
     tokens: usize,
     d: usize,
     ff: usize,
-    bf16: bool,
+    wkind: u32,
 ) void {
     var npc = GraphParams{ .rows = @intCast(tokens), .cols = @intCast(d), .heads = 0, .dh = 0, .scale = 0, .eps = 1e-5 };
-    const gemmFn: *const fn (*MTLComputeCommandEncoder, *Gpu, MetalBuf, usize, MetalBuf, usize, usize, usize, usize) void = if (bf16) graphGemmBf16 else graphGemm;
+    const gemmFn: *const fn (*MTLComputeCommandEncoder, *Gpu, MetalBuf, usize, MetalBuf, usize, usize, usize, usize) void = switch (wkind) {
+        0 => graphGemm,
+        1 => graphGemmBf16,
+        else => graphGemmF16,
+    };
     graphLn(enc, g, scratch, xoff, hoff, lnw, lnb, &npc);
     gemmFn(enc, g, scratch, hoff, w1, midoff, tokens, d, ff);
     graphBias(enc, g, scratch, midoff, b1, tokens, ff);
@@ -4413,7 +4417,7 @@ pub fn nemotronEncoderGraph(
     conv_kernel: usize,
     chunk: usize,
     left_chunks: usize,
-    weights_bf16: bool,
+    wkind: u32,
     out: []f32,
 ) bool {
     if (!supported or layers.len == 0 or tokens == 0 or x.len != tokens * d or out.len != tokens * d) return false;
@@ -4519,8 +4523,12 @@ pub fn nemotronEncoderGraph(
         const now = getWeightBuffer(g, layer.norm_out_w) orelse return false;
         const nob = biasBuf(g, layer.norm_out_b, d, zero) orelse return false;
 
-        const gemmFn: *const fn (*MTLComputeCommandEncoder, *Gpu, MetalBuf, usize, MetalBuf, usize, usize, usize, usize) void = if (weights_bf16) graphGemmBf16 else graphGemm;
-        graphSiluFfn(enc, g, scratch, xoff, hoff, ffmidoff, tmpoff, nf1w, nf1b, f1w1, f1b1, f1w2, f1b2, tokens, d, ff, weights_bf16);
+        const gemmFn: *const fn (*MTLComputeCommandEncoder, *Gpu, MetalBuf, usize, MetalBuf, usize, usize, usize, usize) void = switch (wkind) {
+            0 => graphGemm,
+            1 => graphGemmBf16,
+            else => graphGemmF16,
+        };
+        graphSiluFfn(enc, g, scratch, xoff, hoff, ffmidoff, tmpoff, nf1w, nf1b, f1w1, f1b1, f1w2, f1b2, tokens, d, ff, wkind);
 
         graphLn(enc, g, scratch, xoff, hoff, natw, natb, &npc);
         gemmFn(enc, g, scratch, hoff, qw, qoff, tokens, d, d);
@@ -4545,7 +4553,7 @@ pub fn nemotronEncoderGraph(
         gemmFn(enc, g, scratch, tmpoff, pw2w, convoutoff, tokens, d, d);
         graphAddScaled(enc, g, scratch, xoff, convoutoff, tokens * d, 1.0);
 
-        graphSiluFfn(enc, g, scratch, xoff, hoff, ffmidoff, tmpoff, nf2w, nf2b, f2w1, f2b1, f2w2, f2b2, tokens, d, ff, weights_bf16);
+        graphSiluFfn(enc, g, scratch, xoff, hoff, ffmidoff, tmpoff, nf2w, nf2b, f2w1, f2b1, f2w2, f2b2, tokens, d, ff, wkind);
         graphLn(enc, g, scratch, xoff, tmpoff, now, nob, &npc);
         graphCopy(enc, g, scratch, tmpoff, xoff, tokens * d);
     }
