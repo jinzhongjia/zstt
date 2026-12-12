@@ -321,11 +321,15 @@ pub fn inferZipformerConfig(alloc: std.mem.Allocator, table: st.TensorTable) Loa
         }
     }
     if (!solved) return error.DimensionMismatch;
-    // Heads: transducer iff joiner tensors present, else CTC.
-    if (ld.view("ctc_output.1.weight")) |cw| {
-        zc.is_ctc = true;
-        zc.vocab_size = @intCast(cw.dim(0));
-        zc.has_encoder_proj = ld.view("encoder_proj.weight") != null;
+    // Heads: transducer iff joiner tensors present, else CTC. (Dual-head
+    // checkpoints carry both; the transducer head is the intended decode.)
+    const has_transducer = ld.view("decoder.embedding.weight") != null and ld.view("joiner.output_linear.weight") != null;
+    if (!has_transducer) {
+        if (ld.view("ctc_output.1.weight")) |cw| {
+            zc.is_ctc = true;
+            zc.vocab_size = @intCast(cw.dim(0));
+            zc.has_encoder_proj = ld.view("encoder_proj.weight") != null;
+        } else return error.MissingTensor;
     } else {
         const emb = ld.view("decoder.embedding.weight") orelse return error.MissingTensor;
         const conv = ld.view("decoder.conv.weight") orelse return error.MissingTensor;
