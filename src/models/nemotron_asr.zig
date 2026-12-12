@@ -546,10 +546,34 @@ const RnntState = struct {
     c: []f32,
     layers: usize,
     hidden: usize,
+    lstm_metal_ok: bool = true,
 };
 
 fn sigmoid(v: f32) f32 {
     return 1.0 / (1.0 + @exp(-v));
+}
+
+fn tryMetalLstmStep(self: *const NemotronModel, alloc: std.mem.Allocator, stt: *RnntState, input: []const f32, out: []f32) bool {
+    if (!metal.supported or self.lstm_layers.len == 0) { metal.logFallback("nemotron.lstm", "unsupported"); return false; }
+    const hd: usize = self.cfg.decoder_hidden;
+    const wk = graphWeightKind(self.dec_proj_w) orelse {
+        metal.logFallback("nemotron.lstm", "weight-dtype");
+        return false;
+    };
+    if (!validGraphWeight(self.dec_proj_w, hd, hd, wk.want)) { metal.logFallback("nemotron.lstm", "proj-weight"); return false; }
+    const glayers = alloc.alloc(metal.NemotronLstmGraphLayer, self.lstm_layers.len) catch return false;
+    for (self.lstm_layers, 0..) |*layer, i| {
+        if (!validGraphWeight(layer.w_ih, 4 * hd, hd, wk.want) or !validGraphWeight(layer.w_hh, 4 * hd, hd, wk.want)) { metal.logFallback("nemotron.lstm", "lstm-weight"); return false; }
+        glayers[i] = .{
+            .w_ih = layer.w_ih.bytes,
+            .b_ih = f32BytesN(layer.b_ih),
+            .w_hh = layer.w_hh.bytes,
+            .b_hh = f32BytesN(layer.b_hh),
+        };
+    }
+    const ok = metal.nemotronLstmStepGraph(alloc, input, glayers, self.dec_proj_w.bytes, f32BytesN(self.dec_proj_b), stt.h, stt.c, hd, wk.kind, out);
+    if (!ok) metal.logFallback("nemotron.lstm", "graph-failed");
+    return ok;
 }
 
 fn lstmStep(
@@ -562,6 +586,11 @@ fn lstmStep(
     const hd: usize = self.cfg.decoder_hidden;
     const input = try alloc.alloc(f32, hd);
     dispatch.copyRow(input, self.embed, token);
+    if (stt.lstm_metal_ok) {
+        const projected = try alloc.alloc(f32, hd);
+        if (tryMetalLstmStep(self, alloc, stt, input, projected)) return projected;
+        stt.lstm_metal_ok = false;
+    }
     var out_h: []const f32 = input;
     const gates = try alloc.alloc(f32, 4 * hd);
     const tmp_in = try alloc.alloc(f32, hd);
@@ -634,6 +663,20 @@ pub fn transcribe(
     var ids: std.ArrayList(u32) = .empty;
     errdefer ids.deinit(alloc);
     const vocab: usize = cfg.vocab_size;
+    var use_joint_metal = false;
+    var joint_wkind: u32 = 0;
+    if (metal.supported) {
+        if (graphWeightKind(self.joint_w)) |wk| {
+            if (validGraphWeight(self.joint_w, vocab, dh, wk.want)) {
+                use_joint_metal = true;
+                joint_wkind = wk.kind;
+            } else {
+                metal.logFallback("nemotron.joint", "weight-shape");
+            }
+        } else {
+            metal.logFallback("nemotron.joint", "weight-dtype");
+        }
+    }
     const logits = try alloc.alloc(f32, vocab);
     const joint_in = try alloc.alloc(f32, dh);
     for (0..enc.len) |t| {
@@ -643,7 +686,15 @@ pub fn transcribe(
                 const s = enc640[t * dh + j] + dec[j];
                 joint_in[j] = if (s > 0) s else 0;
             }
-            dispatch.matVec(self.joint_w, joint_in, self.joint_b, logits, threads);
+            if (use_joint_metal) {
+                if (!metal.nemotronJointGraph(alloc, enc640[t * dh ..][0..dh], dec, self.joint_w.bytes, f32BytesN(self.joint_b), dh, joint_wkind, logits)) {
+                    use_joint_metal = false;
+                    metal.logFallback("nemotron.joint", "graph-failed");
+                    dispatch.matVec(self.joint_w, joint_in, self.joint_b, logits, threads);
+                }
+            } else {
+                dispatch.matVec(self.joint_w, joint_in, self.joint_b, logits, threads);
+            }
             var best: u32 = 0;
             var best_v: f32 = logits[0];
             for (logits[1..], 1..) |v, vi| {
