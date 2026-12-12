@@ -283,7 +283,7 @@ pub fn inferZipformerConfig(alloc: std.mem.Allocator, table: st.TensorTable) Loa
     if (stacks == 0) return error.MissingTensor;
     zc.num_stacks = @intCast(stacks);
     // Solve head counts: try standard Zipformer2 head dims first.
-    const candidates = [_][2]u32{ .{ 32, 4 }, .{ 32, 2 }, .{ 16, 4 }, .{ 16, 2 }, .{ 8, 4 }, .{ 8, 2 }, .{ 4, 4 }, .{ 4, 2 }, .{ 32, 1 }, .{ 16, 1 }, .{ 8, 1 }, .{ 4, 1 } };
+    const candidates = [_][2]u32{ .{ 32, 4 }, .{ 32, 2 }, .{ 16, 4 }, .{ 16, 2 }, .{ 8, 4 }, .{ 8, 2 }, .{ 4, 4 }, .{ 4, 2 }, .{ 32, 1 }, .{ 16, 1 }, .{ 8, 1 }, .{ 4, 1 }, .{ 48, 4 }, .{ 48, 2 }, .{ 64, 4 }, .{ 32, 8 }, .{ 48, 8 }, .{ 64, 8 }, .{ 64, 2 }, .{ 64, 1 }, .{ 48, 1 } };
     var solved = false;
     for (candidates) |cand| {
         var ok = true;

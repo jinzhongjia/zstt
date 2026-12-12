@@ -5798,7 +5798,9 @@ pub fn zipformerStackGraph(
     qhd: usize,
     phd: usize,
     vhd: usize,
-    ff: usize,
+    ff1: usize,
+    ff2: usize,
+    ff3: usize,
     chunk: usize,
     left: usize,
     pos_dim: usize,
@@ -5849,7 +5851,7 @@ pub fn zipformerStackGraph(
         pack_elems, // packed attn out
         t * @max(V, hidden), // res
         t * dim, // tmp
-        t * ff, // ffmid
+        t * @max(ff1, @max(ff2, ff3)), // ffmid
         t * 2 * dim, // conv proj
         dim * len, // conv xc padded
         dim * t, // conv dw out
@@ -5910,13 +5912,13 @@ pub fn zipformerStackGraph(
         // --- ff1 ---
         {
             const w1 = getWeightBuffer(g, layer.ff1_in_w) orelse return false;
-            const b1 = getBiasBuffer(g, layer.ff1_in_b, ff) orelse return false;
+            const b1 = getBiasBuffer(g, layer.ff1_in_b, ff1) orelse return false;
             const w2 = getWeightBuffer(g, layer.ff1_out_w) orelse return false;
             const b2 = getBiasBuffer(g, layer.ff1_out_b, dim) orelse return false;
-            gemmFn(enc, g, scratch, xoff, w1, ffmidoff, t, dim, ff);
-            graphBias(enc, g, scratch, ffmidoff, b1, t, ff);
-            graphSwoosh(enc, g, scratch, ffmidoff, t * ff, 4.0, 0.035);
-            gemmFn(enc, g, scratch, ffmidoff, w2, tmpoff, t, ff, dim);
+            gemmFn(enc, g, scratch, xoff, w1, ffmidoff, t, dim, ff1);
+            graphBias(enc, g, scratch, ffmidoff, b1, t, ff1);
+            graphSwoosh(enc, g, scratch, ffmidoff, t * ff1, 4.0, 0.035);
+            gemmFn(enc, g, scratch, ffmidoff, w2, tmpoff, t, ff1, dim);
             graphBias(enc, g, scratch, tmpoff, b2, t, dim);
             graphAddScaled(enc, g, scratch, xoff, tmpoff, t * dim, 1.0);
         }
@@ -5979,13 +5981,13 @@ pub fn zipformerStackGraph(
         // --- ff2 ---
         {
             const w1 = getWeightBuffer(g, layer.ff2_in_w) orelse return false;
-            const b1 = getBiasBuffer(g, layer.ff2_in_b, ff) orelse return false;
+            const b1 = getBiasBuffer(g, layer.ff2_in_b, ff2) orelse return false;
             const w2 = getWeightBuffer(g, layer.ff2_out_w) orelse return false;
             const b2 = getBiasBuffer(g, layer.ff2_out_b, dim) orelse return false;
-            gemmFn(enc, g, scratch, xoff, w1, ffmidoff, t, dim, ff);
-            graphBias(enc, g, scratch, ffmidoff, b1, t, ff);
-            graphSwoosh(enc, g, scratch, ffmidoff, t * ff, 4.0, 0.035);
-            gemmFn(enc, g, scratch, ffmidoff, w2, tmpoff, t, ff, dim);
+            gemmFn(enc, g, scratch, xoff, w1, ffmidoff, t, dim, ff2);
+            graphBias(enc, g, scratch, ffmidoff, b1, t, ff2);
+            graphSwoosh(enc, g, scratch, ffmidoff, t * ff2, 4.0, 0.035);
+            gemmFn(enc, g, scratch, ffmidoff, w2, tmpoff, t, ff2, dim);
             graphBias(enc, g, scratch, tmpoff, b2, t, dim);
             graphAddScaled(enc, g, scratch, xoff, tmpoff, t * dim, 1.0);
         }
@@ -6035,13 +6037,13 @@ pub fn zipformerStackGraph(
         // --- ff3 ---
         {
             const w1 = getWeightBuffer(g, layer.ff3_in_w) orelse return false;
-            const b1 = getBiasBuffer(g, layer.ff3_in_b, ff) orelse return false;
+            const b1 = getBiasBuffer(g, layer.ff3_in_b, ff3) orelse return false;
             const w2 = getWeightBuffer(g, layer.ff3_out_w) orelse return false;
             const b2 = getBiasBuffer(g, layer.ff3_out_b, dim) orelse return false;
-            gemmFn(enc, g, scratch, xoff, w1, ffmidoff, t, dim, ff);
-            graphBias(enc, g, scratch, ffmidoff, b1, t, ff);
-            graphSwoosh(enc, g, scratch, ffmidoff, t * ff, 4.0, 0.035);
-            gemmFn(enc, g, scratch, ffmidoff, w2, tmpoff, t, ff, dim);
+            gemmFn(enc, g, scratch, xoff, w1, ffmidoff, t, dim, ff3);
+            graphBias(enc, g, scratch, ffmidoff, b1, t, ff3);
+            graphSwoosh(enc, g, scratch, ffmidoff, t * ff3, 4.0, 0.035);
+            gemmFn(enc, g, scratch, ffmidoff, w2, tmpoff, t, ff3, dim);
             graphBias(enc, g, scratch, tmpoff, b2, t, dim);
             graphAddScaled(enc, g, scratch, xoff, tmpoff, t * dim, 1.0);
         }

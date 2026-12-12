@@ -1155,13 +1155,26 @@ fn tryMetalStack(self: *const ZipformerModel, alloc: std.mem.Allocator, stack: *
     const V = heads * cfg.value_head_dim;
     const hidden = 3 * dim / 4;
     const glayers = alloc.alloc(metal.ZipformerGraphLayer, stack.layers.len) catch return false;
+    var ff1_0: usize = 0;
+    var ff2_0: usize = 0;
+    var ff3_0: usize = 0;
     for (stack.layers, 0..) |*layer, i| {
-        const ff = layer.ff1.in_proj.w.dim(0);
+        const ff1 = layer.ff1.in_proj.w.dim(0);
+        const ff2 = layer.ff2.in_proj.w.dim(0);
+        const ff3 = layer.ff3.in_proj.w.dim(0);
+        if (i == 0) {
+            ff1_0 = ff1;
+            ff2_0 = ff2;
+            ff3_0 = ff3;
+        } else if (ff1 != ff1_0 or ff2 != ff2_0 or ff3 != ff3_0) {
+            metal.logFallback("zipformer.stack", "ff-mismatch");
+            return false;
+        }
         if (!validGraphWeight(layer.attn_weights.in_proj.w, 2 * Q + P, dim, wk.want)) { metal.logFallback("zipformer.stack", "aw-weight"); return false; }
         if (!validGraphWeight(layer.attn_weights.linear_pos, P, cfg.pos_dim, wk.want)) { metal.logFallback("zipformer.stack", "linpos-weight"); return false; }
-        if (!validGraphWeight(layer.ff1.in_proj.w, ff, dim, wk.want) or !validGraphWeight(layer.ff1.out_proj.w, dim, ff, wk.want)) { metal.logFallback("zipformer.stack", "ff1-weight"); return false; }
-        if (!validGraphWeight(layer.ff2.in_proj.w, ff, dim, wk.want) or !validGraphWeight(layer.ff2.out_proj.w, dim, ff, wk.want)) { metal.logFallback("zipformer.stack", "ff2-weight"); return false; }
-        if (!validGraphWeight(layer.ff3.in_proj.w, ff, dim, wk.want) or !validGraphWeight(layer.ff3.out_proj.w, dim, ff, wk.want)) { metal.logFallback("zipformer.stack", "ff3-weight"); return false; }
+        if (!validGraphWeight(layer.ff1.in_proj.w, ff1, dim, wk.want) or !validGraphWeight(layer.ff1.out_proj.w, dim, ff1, wk.want)) { metal.logFallback("zipformer.stack", "ff1-weight"); return false; }
+        if (!validGraphWeight(layer.ff2.in_proj.w, ff2, dim, wk.want) or !validGraphWeight(layer.ff2.out_proj.w, dim, ff2, wk.want)) { metal.logFallback("zipformer.stack", "ff2-weight"); return false; }
+        if (!validGraphWeight(layer.ff3.in_proj.w, ff3, dim, wk.want) or !validGraphWeight(layer.ff3.out_proj.w, dim, ff3, wk.want)) { metal.logFallback("zipformer.stack", "ff3-weight"); return false; }
         if (!validGraphWeight(layer.self_attn1.in_proj.w, V, dim, wk.want) or !validGraphWeight(layer.self_attn1.out_proj.w, dim, V, wk.want)) { metal.logFallback("zipformer.stack", "sa1-weight"); return false; }
         if (!validGraphWeight(layer.self_attn2.in_proj.w, V, dim, wk.want) or !validGraphWeight(layer.self_attn2.out_proj.w, dim, V, wk.want)) { metal.logFallback("zipformer.stack", "sa2-weight"); return false; }
         if (!validGraphWeight(layer.nonlin.in_proj.w, 3 * hidden, dim, wk.want) or !validGraphWeight(layer.nonlin.out_proj.w, dim, hidden, wk.want)) { metal.logFallback("zipformer.stack", "nonlin-weight"); return false; }
@@ -1219,7 +1232,9 @@ fn tryMetalStack(self: *const ZipformerModel, alloc: std.mem.Allocator, stack: *
             .bypass_mid_scale = std.mem.sliceAsBytes(layer.bypass_mid_scale),
         };
     }
-    const ff = stack.layers[0].ff1.in_proj.w.dim(0);
+    const ff1 = stack.layers[0].ff1.in_proj.w.dim(0);
+    const ff2 = stack.layers[0].ff2.in_proj.w.dim(0);
+    const ff3 = stack.layers[0].ff3.in_proj.w.dim(0);
     const ok = metal.zipformerStackGraph(
         alloc,
         cur,
@@ -1231,7 +1246,9 @@ fn tryMetalStack(self: *const ZipformerModel, alloc: std.mem.Allocator, stack: *
         cfg.query_head_dim,
         cfg.pos_head_dim,
         cfg.value_head_dim,
-        ff,
+        ff1,
+        ff2,
+        ff3,
         stack.chunk,
         stack.left,
         cfg.pos_dim,
