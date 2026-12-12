@@ -4,6 +4,7 @@ const st = @import("../loader/safetensors.zig");
 const cfgmod = @import("../loader/config.zig");
 const melmod = @import("../frontend/mel.zig");
 const dispatch = @import("../kernels/dispatch.zig");
+const metal = @import("../platform/metal.zig");
 const common = @import("common.zig");
 
 const LoadError = dt.LoadError;
@@ -251,6 +252,97 @@ pub fn load(alloc: std.mem.Allocator, table_in: st.TensorTable, cfg: Cfg) LoadEr
     };
 }
 
+fn validGraphWeight(w: dt.TensorView, rows: usize, cols: usize, bf16: bool) bool {
+    const want: @TypeOf(w.dtype) = if (bf16) .bf16 else .f32;
+    return w.dtype == want and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * (if (bf16) @as(usize, 2) else 4);
+}
+
+fn f32BytesN(x: []const f32) []const u8 {
+    return std.mem.sliceAsBytes(x);
+}
+
+fn optF32BytesN(x: ?[]const f32) []const u8 {
+    return if (x) |v| std.mem.sliceAsBytes(v) else &.{};
+}
+
+fn tryMetalNemotronEncode(self: *const NemotronModel, alloc: std.mem.Allocator, x: []const f32, pe: []const f32, tokens: usize, out: []f32) bool {
+    if (!metal.supported or self.layers.len == 0 or tokens == 0) return false;
+    const cfg = self.cfg;
+    const d: usize = cfg.d_model;
+    const heads: usize = cfg.encoder_heads;
+    if (d == 0 or heads == 0 or d % heads != 0) return false;
+    const ff = self.layers[0].ff1_w1.dim(0);
+    if (ff == 0) return false;
+    const chunk: usize = @as(usize, cfg.default_lookahead) + 1;
+    if (chunk == 0) return false;
+    const left_chunks: usize = if (cfg.sliding_window > 0) (cfg.sliding_window - 1) / chunk else 0;
+    const weights_bf16 = switch (self.layers[0].ff1_w1.dtype) {
+        .bf16 => true,
+        .f32 => false,
+        else => return false,
+    };
+    const glayers = alloc.alloc(metal.NemotronEncoderGraphLayer, self.layers.len) catch return false;
+    for (self.layers, 0..) |*layer, i| {
+        if (layer.ff1_w1.dim(0) != ff or layer.ff2_w1.dim(0) != ff) return false;
+        if (!validGraphWeight(layer.ff1_w1, ff, d, weights_bf16) or !validGraphWeight(layer.ff1_w2, d, ff, weights_bf16)) return false;
+        if (!validGraphWeight(layer.ff2_w1, ff, d, weights_bf16) or !validGraphWeight(layer.ff2_w2, d, ff, weights_bf16)) return false;
+        if (!validGraphWeight(layer.q_w, d, d, weights_bf16) or !validGraphWeight(layer.k_w, d, d, weights_bf16) or !validGraphWeight(layer.v_w, d, d, weights_bf16) or !validGraphWeight(layer.o_w, d, d, weights_bf16) or !validGraphWeight(layer.relk_w, d, d, weights_bf16)) return false;
+        if (!validGraphWeight(layer.conv_pw1_w, 2 * d, d, weights_bf16) or !validGraphWeight(layer.conv_pw2_w, d, d, weights_bf16)) return false;
+        if (layer.bias_u.len != d or layer.bias_v.len != d or layer.conv_dw_w.len != d * cfg.conv_kernel) return false;
+        glayers[i] = .{
+            .norm_ff1_w = f32BytesN(layer.norm_ff1_w),
+            .norm_ff1_b = f32BytesN(layer.norm_ff1_b),
+            .ff1_w1 = layer.ff1_w1.bytes,
+            .ff1_b1 = optF32BytesN(layer.ff1_b1),
+            .ff1_w2 = layer.ff1_w2.bytes,
+            .ff1_b2 = optF32BytesN(layer.ff1_b2),
+            .norm_att_w = f32BytesN(layer.norm_att_w),
+            .norm_att_b = f32BytesN(layer.norm_att_b),
+            .q_w = layer.q_w.bytes,
+            .q_b = optF32BytesN(layer.q_b),
+            .k_w = layer.k_w.bytes,
+            .k_b = optF32BytesN(layer.k_b),
+            .v_w = layer.v_w.bytes,
+            .v_b = optF32BytesN(layer.v_b),
+            .o_w = layer.o_w.bytes,
+            .o_b = optF32BytesN(layer.o_b),
+            .relk_w = layer.relk_w.bytes,
+            .bias_u = f32BytesN(layer.bias_u),
+            .bias_v = f32BytesN(layer.bias_v),
+            .norm_conv_w = f32BytesN(layer.norm_conv_w),
+            .norm_conv_b = f32BytesN(layer.norm_conv_b),
+            .conv_pw1_w = layer.conv_pw1_w.bytes,
+            .conv_dw_w = f32BytesN(layer.conv_dw_w),
+            .conv_norm_w = f32BytesN(layer.conv_norm_w),
+            .conv_norm_b = f32BytesN(layer.conv_norm_b),
+            .conv_pw2_w = layer.conv_pw2_w.bytes,
+            .norm_ff2_w = f32BytesN(layer.norm_ff2_w),
+            .norm_ff2_b = f32BytesN(layer.norm_ff2_b),
+            .ff2_w1 = layer.ff2_w1.bytes,
+            .ff2_b1 = optF32BytesN(layer.ff2_b1),
+            .ff2_w2 = layer.ff2_w2.bytes,
+            .ff2_b2 = optF32BytesN(layer.ff2_b2),
+            .norm_out_w = f32BytesN(layer.norm_out_w),
+            .norm_out_b = f32BytesN(layer.norm_out_b),
+        };
+    }
+    return metal.nemotronEncoderGraph(
+        alloc,
+        x,
+        pe,
+        glayers,
+        tokens,
+        d,
+        heads,
+        ff,
+        cfg.conv_kernel,
+        chunk,
+        left_chunks,
+        weights_bf16,
+        out,
+    );
+}
+
 fn ffBlock(alloc: std.mem.Allocator, w1: dt.TensorView, b1: ?[]const f32, w2: dt.TensorView, b2: ?[]const f32, h: []const f32, tokens: usize, d: usize, threads: u32) LoadError![]const f32 {
     const ff: usize = w1.dim(0);
     const mid = try alloc.alloc(f32, tokens * ff);
@@ -335,6 +427,9 @@ fn encode(self: *const NemotronModel, alloc: std.mem.Allocator, mel: melmod.Mel,
     const heads: usize = cfg.encoder_heads;
     const dh: usize = d / heads;
     const pe = try relativePositions(alloc, t_len, d);
+    const metal_out = try alloc.alloc(f32, t_len * d);
+    const used_metal = tryMetalNemotronEncode(self, alloc, x, pe, t_len, metal_out);
+    if (used_metal) @memcpy(x, metal_out);
     const chunk: usize = @as(usize, cfg.default_lookahead) + 1;
     const left_chunks: usize = if (cfg.sliding_window > 0) (cfg.sliding_window - 1) / @max(chunk, 1) else 0;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dh)));
@@ -345,7 +440,7 @@ fn encode(self: *const NemotronModel, alloc: std.mem.Allocator, mel: melmod.Mel,
     const abuf = try alloc.alloc(f32, t_len * d);
     const tmp = try alloc.alloc(f32, t_len * d);
     const scores = try alloc.alloc(f32, t_len);
-    for (self.layers, 0..) |*layer, li| {
+    if (!used_metal) for (self.layers, 0..) |*layer, li| {
         dispatch.layerNormRows(hbuf, x, layer.norm_ff1_w, layer.norm_ff1_b, 1e-5, d, threads);
         const ff1 = try ffBlock(alloc, layer.ff1_w1, layer.ff1_b1, layer.ff1_w2, layer.ff1_b2, hbuf, t_len, d, threads);
         dispatch.addScaled(x, ff1[0 .. t_len * d], 0.5);
@@ -426,7 +521,7 @@ fn encode(self: *const NemotronModel, alloc: std.mem.Allocator, mel: melmod.Mel,
             const tag = std.fmt.bufPrint(&tag_buf, "enc.layer{d}", .{li}) catch "enc.layer?";
             dumpStats(tag, x);
         }
-    }
+    };
     if (debug_dump) dumpStats("enc.final", x);
     return .{ .data = x, .len = t_len };
 }
