@@ -4,6 +4,7 @@ const st = @import("../loader/safetensors.zig");
 const cfgmod = @import("../loader/config.zig");
 const melmod = @import("../frontend/mel.zig");
 const dispatch = @import("../kernels/dispatch.zig");
+const metal = @import("../platform/metal.zig");
 const pool = @import("../kernels/pool.zig");
 const common = @import("common.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
@@ -81,6 +82,8 @@ pub const QwenModel = struct {
     proj2_b: ?[]const f32,
     llm_layers: []const LlmLayer,
     llm_final_w: []const f32,
+    rope_cos: []const f32,
+    rope_sin: []const f32,
     embed: dt.TensorView,
     lm_head: ?dt.TensorView,
     /// Set only by `loadLlmOnly` (Fun-ASR-Nano): run LLM GEMMs/GEMVs on
@@ -112,6 +115,24 @@ fn tryConvNames(table: st.TensorTable, alloc: std.mem.Allocator, stage: usize) L
         }
     }
     return error.MissingTensor;
+}
+
+const NeoRopeTable = struct { cos: []const f32, sin: []const f32 };
+
+fn buildNeoRopeTable(alloc: std.mem.Allocator, positions: usize, head_dim: usize, theta: f64) LoadError!NeoRopeTable {
+    const half = head_dim / 2;
+    if (half == 0) return error.InvalidConfig;
+    const cos = alloc.alloc(f32, positions * half) catch return error.OutOfMemory;
+    const sin = alloc.alloc(f32, positions * half) catch return error.OutOfMemory;
+    for (0..positions) |pos| {
+        for (0..half) |i| {
+            const freq = std.math.pow(f64, theta, -2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(head_dim)));
+            const ang = @as(f64, @floatFromInt(pos)) * freq;
+            cos[pos * half + i] = @floatCast(@cos(ang));
+            sin[pos * half + i] = @floatCast(@sin(ang));
+        }
+    }
+    return .{ .cos = cos, .sin = sin };
 }
 
 pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError!QwenModel {
@@ -156,6 +177,7 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         };
     }
     const llm = try alloc.alloc(LlmLayer, cfg.text_layers);
+    const llm_rope = try buildNeoRopeTable(alloc, 8192, if (cfg.head_dim != 0) cfg.head_dim else 128, cfg.rope_theta);
     for (0..cfg.text_layers) |i| {
         const exact = try fmtAlloc(alloc, "thinker.model.layers.{d}.", .{i});
         const pfx1 = try fmtAlloc(alloc, ".model.layers.{d}.", .{i});
@@ -190,6 +212,8 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         .proj2_w = try reqSuffix(table, "proj2.weight"),
         .proj2_b = try loadF32SuffixOpt(table, alloc, "proj2.bias"),
         .llm_layers = llm,
+        .rope_cos = llm_rope.cos,
+        .rope_sin = llm_rope.sin,
         .llm_final_w = blk: {
             if (table.get("thinker.model.norm.weight")) |v| break :blk try v.materializeF32(alloc);
             if (optSuffix(table, "language_model.norm.weight")) |v| break :blk try v.materializeF32(alloc);
@@ -209,6 +233,7 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
 /// mirrors `load`, with an `llm.`-prefixed spelling tried first.
 pub fn loadLlmOnly(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError!QwenModel {
     const llm = try alloc.alloc(LlmLayer, cfg.text_layers);
+    const llm_rope = try buildNeoRopeTable(alloc, 8192, if (cfg.head_dim != 0) cfg.head_dim else 128, cfg.rope_theta);
     for (0..cfg.text_layers) |i| {
         const exact = try fmtAlloc(alloc, "thinker.model.layers.{d}.", .{i});
         const pfx1 = try fmtAlloc(alloc, ".model.layers.{d}.", .{i});
@@ -244,6 +269,8 @@ pub fn loadLlmOnly(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) Lo
         .proj2_w = dummy_view,
         .proj2_b = null,
         .llm_layers = llm,
+        .rope_cos = llm_rope.cos,
+        .rope_sin = llm_rope.sin,
         .llm_final_w = blk: {
             if (table.get("llm.model.norm.weight")) |v| break :blk try v.materializeF32(alloc);
             if (optSuffix(table, "llm.model.norm.weight")) |v| break :blk try v.materializeF32(alloc);
@@ -310,6 +337,64 @@ fn sinusoidAdd(dst: []f32, d: usize, pos_in_chunk: usize) void {
     }
 }
 
+fn optF32BytesQ(x: ?[]const f32) []const u8 {
+    return if (x) |v| std.mem.sliceAsBytes(v) else &.{};
+}
+
+fn tryMetalAudioEncode(self: *const QwenModel, alloc: std.mem.Allocator, x: []const f32, ntok: usize, out: []f32) bool {
+    if (!metal.supported or self.enc_layers.len == 0) return false;
+    const d: usize = self.cfg.audio_d_model;
+    const heads: usize = if (self.cfg.audio_heads != 0) self.cfg.audio_heads else 1;
+    if (d == 0 or heads == 0 or d % heads != 0) return false;
+    const ff = self.enc_layers[0].fc1_w.dim(0);
+    const pdim = self.proj1_w.dim(0);
+    const out_d = self.cfg.hidden_size;
+    const glayers = alloc.alloc(metal.QwenAudioEncoderGraphLayer, self.enc_layers.len) catch return false;
+    for (self.enc_layers, 0..) |*layer, i| {
+        if (layer.fc1_w.dim(0) != ff) return false;
+        if (!validBf16Weight(layer.q_w, d, d) or !validBf16Weight(layer.k_w, d, d) or !validBf16Weight(layer.v_w, d, d) or !validBf16Weight(layer.o_w, d, d)) return false;
+        if (!validBf16Weight(layer.fc1_w, ff, d) or !validBf16Weight(layer.fc2_w, d, ff)) return false;
+        glayers[i] = .{
+            .ln1_w = f32BytesQ(layer.ln1_w),
+            .ln1_b = f32BytesQ(layer.ln1_b),
+            .q_w = layer.q_w.bytes,
+            .q_b = optF32BytesQ(layer.q_b),
+            .k_w = layer.k_w.bytes,
+            .k_b = optF32BytesQ(layer.k_b),
+            .v_w = layer.v_w.bytes,
+            .v_b = optF32BytesQ(layer.v_b),
+            .o_w = layer.o_w.bytes,
+            .o_b = optF32BytesQ(layer.o_b),
+            .ln2_w = f32BytesQ(layer.ln2_w),
+            .ln2_b = f32BytesQ(layer.ln2_b),
+            .fc1_w = layer.fc1_w.bytes,
+            .fc1_b = optF32BytesQ(layer.fc1_b),
+            .fc2_w = layer.fc2_w.bytes,
+            .fc2_b = optF32BytesQ(layer.fc2_b),
+        };
+    }
+    if (!validBf16Weight(self.proj1_w, pdim, d) or !validBf16Weight(self.proj2_w, out_d, pdim)) return false;
+    return metal.qwenAudioEncoderBf16(
+        alloc,
+        x,
+        glayers,
+        f32BytesQ(self.ln_post_w),
+        f32BytesQ(self.ln_post_b),
+        self.proj1_w.bytes,
+        optF32BytesQ(self.proj1_b),
+        self.proj2_w.bytes,
+        optF32BytesQ(self.proj2_b),
+        ntok,
+        d,
+        heads,
+        ff,
+        pdim,
+        out_d,
+        self.cfg.window_tokens,
+        out,
+    );
+}
+
 pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod.Mel, threads: u32) LoadError!struct { data: []const f32, len: usize } {
     const n_mels = mel.n_mels;
     const chunk: usize = self.cfg.chunk_frames;
@@ -365,6 +450,11 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
     const ff = if (self.enc_layers.len > 0) self.enc_layers[0].fc1_w.dim(0) else d_audio * 4;
     const fbuf = try alloc.alloc(f32, ntok_total * ff);
     const win: usize = self.cfg.window_tokens;
+    const out_d: usize = self.cfg.hidden_size;
+    const out = try alloc.alloc(f32, ntok_total * out_d);
+    if (tryMetalAudioEncode(self, alloc, x, ntok_total, out)) {
+        return .{ .data = out, .len = ntok_total };
+    }
     for (self.enc_layers) |*layer| {
         dispatch.layerNormRows(hbuf, x, layer.ln1_w, layer.ln1_b, 1e-5, d_audio, threads);
         dispatch.matMulPar(hbuf, d_audio, d_audio, layer.q_w, layer.q_b, qbuf, threads);
@@ -385,8 +475,6 @@ pub fn encodeAudio(self: *const QwenModel, alloc: std.mem.Allocator, mel: melmod
         dispatch.matMulPar(fbuf, ff, d_audio, layer.fc2_w, layer.fc2_b, tmp_all, threads);
         dispatch.addInPlace(x, tmp_all);
     }
-    const out_d: usize = self.cfg.hidden_size;
-    const out = try alloc.alloc(f32, ntok_total * out_d);
     dispatch.layerNormRows(hbuf, x, self.ln_post_w, self.ln_post_b, 1e-5, d_audio, threads);
     const pdim = self.proj1_w.dim(0);
     const mid_all = try alloc.alloc(f32, ntok_total * pdim);
@@ -403,6 +491,8 @@ pub fn audioPadId(tok: *tokenizer_mod.Tokenizer) LoadError!u32 {
 const LlmState = struct {
     self_k: []f32,
     self_v: []f32,
+    gpu: ?metal.KvBuffers = null,
+    gpu_prefill_synced: bool = false,
     pos: usize = 0,
     max_pos: usize = 4096,
 };
@@ -485,6 +575,70 @@ pub fn matVecParCpu(w: dt.TensorView, x: []const f32, out: []f32, threads: u32) 
     matVecBatchCpu(&.{.{ .w = w, .x = x, .out = out }}, threads);
 }
 
+fn validBf16Weight(w: dt.TensorView, rows: usize, cols: usize) bool {
+    return w.dtype == .bf16 and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * 2;
+}
+
+fn f32BytesQ(x: []const f32) []const u8 {
+    return std.mem.sliceAsBytes(x);
+}
+
+fn tryMetalLlmStep(self: *const QwenModel, alloc: std.mem.Allocator, stt: *LlmState, x: []const f32, logits: []f32) bool {
+    if (!metal.supported or self.llm_layers.len == 0) return false;
+    const cfg = self.cfg;
+    const d: usize = cfg.hidden_size;
+    const q_heads: usize = cfg.text_heads;
+    const kv_heads: usize = cfg.text_kv_heads;
+    const hd: usize = if (cfg.head_dim != 0) cfg.head_dim else d / q_heads;
+    if (x.len != d or q_heads == 0 or kv_heads == 0 or q_heads % kv_heads != 0) return false;
+    const q_dim = q_heads * hd;
+    const kv_dim = kv_heads * hd;
+    const ff = self.llm_layers[0].gate_w.dim(0);
+    const glayers = alloc.alloc(metal.QwenDecoderGraphLayer, self.llm_layers.len) catch return false;
+    for (self.llm_layers, 0..) |*layer, i| {
+        if (layer.gate_w.dim(0) != ff) return false;
+        if (!validBf16Weight(layer.q_w, q_dim, d) or !validBf16Weight(layer.k_w, kv_dim, d) or !validBf16Weight(layer.v_w, kv_dim, d)) return false;
+        if (!validBf16Weight(layer.o_w, d, q_dim)) return false;
+        if (!validBf16Weight(layer.gate_w, ff, d) or !validBf16Weight(layer.up_w, ff, d) or !validBf16Weight(layer.down_w, d, ff)) return false;
+        glayers[i] = .{
+            .input_ln_w = f32BytesQ(layer.input_ln_w),
+            .q_w = layer.q_w.bytes,
+            .k_w = layer.k_w.bytes,
+            .v_w = layer.v_w.bytes,
+            .o_w = layer.o_w.bytes,
+            .q_norm_w = f32BytesQ(layer.q_norm_w),
+            .k_norm_w = f32BytesQ(layer.k_norm_w),
+            .post_ln_w = f32BytesQ(layer.post_ln_w),
+            .gate_w = layer.gate_w.bytes,
+            .up_w = layer.up_w.bytes,
+            .down_w = layer.down_w.bytes,
+        };
+    }
+    const head = self.lm_head orelse self.embed;
+    if (!validBf16Weight(head, logits.len, d)) return false;
+    return metal.qwenDecoderStepBf16(
+        alloc,
+        x,
+        glayers,
+        f32BytesQ(self.llm_final_w),
+        head.bytes,
+        stt.gpu orelse return false,
+        stt.self_k,
+        stt.self_v,
+        stt.max_pos,
+        stt.pos,
+        d,
+        q_heads,
+        kv_heads,
+        hd,
+        ff,
+        std.mem.sliceAsBytes(self.rope_cos),
+        std.mem.sliceAsBytes(self.rope_sin),
+        @floatCast(cfg.rms_eps),
+        logits,
+    );
+}
+
 pub fn llmStep(
     self: *const QwenModel,
     alloc: std.mem.Allocator,
@@ -501,6 +655,7 @@ pub fn llmStep(
     const eps: f32 = @floatCast(cfg.rms_eps);
     const pos = stt.pos;
     const x = try alloc.dupe(f32, x_in[0..d]);
+    const metal_decoder_done = tryMetalLlmStep(self, alloc, stt, x, out_logits);
     const h = try alloc.alloc(f32, d);
     const q = try alloc.alloc(f32, q_heads * hd);
     const kk = try alloc.alloc(f32, kv_heads * hd);
@@ -517,6 +672,7 @@ pub fn llmStep(
     const cs = cos_sin[0 .. hd / 2];
     const sn = cos_sin[hd / 2 ..][0 .. hd / 2];
     for (self.llm_layers, 0..) |*layer, li| {
+        if (metal_decoder_done) break;
         dispatch.rmsNorm(h, x, layer.input_ln_w, eps);
         if (self.cpu_block_gemm) {
             matVecBatchCpu(&.{
@@ -581,13 +737,69 @@ pub fn llmStep(
         dispatch.matVec(layer.down_w, act, null, tmp, threads);
         dispatch.addInPlace(x, tmp);
     }
-    dispatch.rmsNorm(h, x, self.llm_final_w, eps);
-    if (self.cpu_block_gemm) {
-        matVecParCpu(self.lm_head orelse self.embed, h, out_logits, threads);
-    } else {
-        dispatch.matVec(self.lm_head orelse self.embed, h, null, out_logits, threads);
+    if (!metal_decoder_done) {
+        dispatch.rmsNorm(h, x, self.llm_final_w, eps);
+        if (self.cpu_block_gemm) {
+            matVecParCpu(self.lm_head orelse self.embed, h, out_logits, threads);
+        } else {
+            dispatch.matVec(self.lm_head orelse self.embed, h, null, out_logits, threads);
+        }
     }
     stt.pos = pos + 1;
+}
+
+fn tryMetalLlmPrefill(self: *const QwenModel, alloc: std.mem.Allocator, stt: *LlmState, x: []f32) bool {
+    if (!metal.supported or self.llm_layers.len == 0) return false;
+    const cfg = self.cfg;
+    const d: usize = cfg.hidden_size;
+    const q_heads: usize = cfg.text_heads;
+    const kv_heads: usize = cfg.text_kv_heads;
+    const hd: usize = if (cfg.head_dim != 0) cfg.head_dim else d / q_heads;
+    if (x.len % d != 0 or q_heads == 0 or kv_heads == 0 or q_heads % kv_heads != 0) return false;
+    const seq_len = x.len / d;
+    const q_dim = q_heads * hd;
+    const kv_dim = kv_heads * hd;
+    const ff = self.llm_layers[0].gate_w.dim(0);
+    const glayers = alloc.alloc(metal.QwenDecoderGraphLayer, self.llm_layers.len) catch return false;
+    for (self.llm_layers, 0..) |*layer, i| {
+        if (layer.gate_w.dim(0) != ff) return false;
+        if (!validBf16Weight(layer.q_w, q_dim, d) or !validBf16Weight(layer.k_w, kv_dim, d) or !validBf16Weight(layer.v_w, kv_dim, d)) return false;
+        if (!validBf16Weight(layer.o_w, d, q_dim)) return false;
+        if (!validBf16Weight(layer.gate_w, ff, d) or !validBf16Weight(layer.up_w, ff, d) or !validBf16Weight(layer.down_w, d, ff)) return false;
+        glayers[i] = .{
+            .input_ln_w = f32BytesQ(layer.input_ln_w),
+            .q_w = layer.q_w.bytes,
+            .k_w = layer.k_w.bytes,
+            .v_w = layer.v_w.bytes,
+            .o_w = layer.o_w.bytes,
+            .q_norm_w = f32BytesQ(layer.q_norm_w),
+            .k_norm_w = f32BytesQ(layer.k_norm_w),
+            .post_ln_w = f32BytesQ(layer.post_ln_w),
+            .gate_w = layer.gate_w.bytes,
+            .up_w = layer.up_w.bytes,
+            .down_w = layer.down_w.bytes,
+        };
+    }
+    if (!metal.qwenPrefillBf16(
+        alloc,
+        x,
+        glayers,
+        stt.gpu orelse return false,
+        stt.self_k,
+        stt.self_v,
+        stt.max_pos,
+        seq_len,
+        d,
+        q_heads,
+        kv_heads,
+        hd,
+        ff,
+        std.mem.sliceAsBytes(self.rope_cos),
+        std.mem.sliceAsBytes(self.rope_sin),
+        @floatCast(cfg.rms_eps),
+    )) return false;
+    stt.gpu_prefill_synced = true;
+    return true;
 }
 
 pub fn llmPrefill(
@@ -606,6 +818,10 @@ pub fn llmPrefill(
     if (d == 0 or x.len % d != 0) return error.DimensionMismatch;
     const seq_len = x.len / d;
     if (seq_len == 0 or stt.pos != 0 or seq_len > stt.max_pos) return error.DimensionMismatch;
+    if (tryMetalLlmPrefill(self, alloc, stt, x)) {
+        stt.pos = seq_len;
+        return;
+    }
     const kv_dim = kv_heads * hd;
     const q_dim = q_heads * hd;
     const scores = try alloc.alloc(f32, seq_len);
@@ -820,11 +1036,33 @@ fn attentionGQA(out: []f32, q: []const f32, kk: []const f32, vv: []const f32, tq
 pub fn newState(alloc: std.mem.Allocator, cfg: Cfg, max_pos: usize) LoadError!LlmState {
     const kv_heads = @max(cfg.text_kv_heads, 1);
     const hd = if (cfg.head_dim != 0) cfg.head_dim else 128;
-    return .{
+    var stt = LlmState{
         .self_k = try alloc.alloc(f32, @as(usize, cfg.text_layers) * max_pos * kv_heads * hd),
         .self_v = try alloc.alloc(f32, @as(usize, cfg.text_layers) * max_pos * kv_heads * hd),
         .max_pos = max_pos,
     };
+    stt.gpu = metal.createKvBuffers(alloc, stt.self_k.len * 4);
+    return stt;
+}
+
+pub fn releaseState(stt: *LlmState) void {
+    if (stt.gpu) |bufs| metal.releaseKvBuffers(bufs);
+    stt.gpu = null;
+}
+
+pub fn syncGpuCacheAfterPrefill(stt: *LlmState, cfg: Cfg) void {
+    if (stt.gpu_prefill_synced) return;
+    const bufs = stt.gpu orelse return;
+    const kv_heads = @max(cfg.text_kv_heads, 1);
+    const hd = if (cfg.head_dim != 0) cfg.head_dim else 128;
+    const kv_dim = kv_heads * hd;
+    const used = stt.pos * kv_dim;
+    for (0..cfg.text_layers) |li| {
+        const elem_off = li * stt.max_pos * kv_dim;
+        const byte_off = elem_off * 4;
+        _ = metal.writeBufferRegion(bufs.self_k, byte_off, std.mem.sliceAsBytes(stt.self_k[elem_off..][0..used]));
+        _ = metal.writeBufferRegion(bufs.self_v, byte_off, std.mem.sliceAsBytes(stt.self_v[elem_off..][0..used]));
+    }
 }
 
 test "attentionGQA128 parallel rows match serial" {
