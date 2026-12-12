@@ -301,6 +301,9 @@ const Gpu = struct {
     pipeline_attn_prefill_gqa: *MTLComputePipelineState,
     pipeline_attn_full_gqa: *MTLComputePipelineState,
     pipeline_attn_rel_chunk: *MTLComputePipelineState,
+    pipeline_frame_cmvn: *MTLComputePipelineState,
+    pipeline_conv1d_im2col: *MTLComputePipelineState,
+    pipeline_attn_window: *MTLComputePipelineState,
     cache_dyn: std.AutoHashMap(usize, MetalBuf),
     cache_session: std.AutoHashMap(usize, MetalBuf),
     graph_scratch: ?MetalBuf = null,
@@ -601,6 +604,9 @@ const shader_source: [:0]const u8 =
     \\struct QkvGemvParams { uint qn; uint kn; uint vn; uint k; };
     \\struct QkRopeParams { uint q_heads; uint kv_heads; uint dh; uint pos; float eps; };
     \\struct RelAttnParams { uint seq; uint d; uint heads; uint dh; uint chunk; uint left_chunks; float scale; };
+    \\struct CmvnParams { uint frames; uint fl; float kscale; };
+    \\struct Conv1dIm2colParams { uint t_in; uint cin; uint k; uint stride; uint pad; uint t_out; };
+    \\struct WindowAttnParams { uint seq; uint d; uint heads; uint dh; uint left; uint right; float scale; };
     \\
     \\inline float gelu_msl(float v) {
     \\    float z = v * 0.7071067811865476f;
@@ -1666,7 +1672,111 @@ const shader_source: [:0]const u8 =
     \\    }
     \\}
     \\
-    \\kernel void conv2d_s2p1(
+    
+    \\kernel void frame_cmvn_comp(
+    \\    device float* x [[buffer(0)]],
+    \\    constant CmvnParams& pc [[buffer(1)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    if (gid >= pc.frames) return;
+    \\    device float* f = x + gid * pc.fl;
+    \\    float mean = 0.0f;
+    \\    for (uint i = 0; i < pc.fl; i++) mean += f[i];
+    \\    mean /= float(pc.fl);
+    \\    float ss = 0.0f;
+    \\    for (uint i = 0; i < pc.fl; i++) { f[i] -= mean; ss += f[i] * f[i]; }
+    \\    float inv = 1.0f / sqrt(ss / float(pc.fl) + 1e-6f);
+    \\    for (uint i = 0; i < pc.fl; i++) f[i] = asinh(pc.kscale * (f[i] * inv));
+    \\}
+    \\
+    \\kernel void conv1d_im2col(
+    \\    device const float* in [[buffer(0)]],
+    \\    device float* col [[buffer(1)]],
+    \\    constant Conv1dIm2colParams& pc [[buffer(2)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint total = pc.t_out * pc.cin * pc.k;
+    \\    if (gid >= total) return;
+    \\    uint ck = pc.cin * pc.k;
+    \\    uint t = gid / ck;
+    \\    uint rem = gid % ck;
+    \\    uint ic = rem / pc.k;
+    \\    uint ki = rem % pc.k;
+    \\    int src = int(t * pc.stride) - int(pc.pad) + int(ki);
+    \\    float v = 0.0f;
+    \\    if (src >= 0 && src < int(pc.t_in)) v = in[ic * pc.t_in + uint(src)];
+    \\    col[gid] = v;
+    \\}
+    \\
+    \\kernel void attn_window(
+    \\    device const float* q [[buffer(0)]],
+    \\    device const float* k [[buffer(1)]],
+    \\    device const float* v [[buffer(2)]],
+    \\    constant WindowAttnParams& pc [[buffer(3)]],
+    \\    device float* scores [[buffer(4)]],
+    \\    device float* out [[buffer(5)]],
+    \\    uint2 tgid [[threadgroup_position_in_grid]],
+    \\    uint lid [[thread_index_in_threadgroup]]
+    \\) {
+    \\    threadgroup float red[256];
+    \\    uint t = tgid.x;
+    \\    uint h = tgid.y;
+    \\    uint seq = pc.seq;
+    \\    uint klo = (t + 1u > pc.left) ? (t + 1u - pc.left) : 0u;
+    \\    uint khi = (pc.right == 0u) ? t : min(t + pc.right - 1u, seq - 1u);
+    \\    uint nk = khi - klo + 1u;
+    \\    device float* sr = scores + (h * seq + t) * seq;
+    \\    device const float* qr = q + t * pc.d + h * pc.dh;
+    \\    float local_max = -INFINITY;
+    \\    for (uint ki = lid; ki < nk; ki += 256) {
+    \\        uint key = klo + ki;
+    \\        device const float* kr = k + key * pc.d + h * pc.dh;
+    \\        float acc = 0.0f;
+    \\        for (uint j = 0; j < pc.dh; j++) acc += qr[j] * kr[j];
+    \\        float sc = acc * pc.scale;
+    \\        sr[ki] = sc;
+    \\        local_max = max(local_max, sc);
+    \\    }
+    \\    red[lid] = local_max;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint stride = 128; stride > 0; stride >>= 1) {
+    \\        if (lid < stride) red[lid] = max(red[lid], red[lid + stride]);
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    float mx = red[0];
+    \\    float local_sum = 0.0f;
+    \\    for (uint ki = lid; ki < nk; ki += 256) {
+    \\        float e = exp(sr[ki] - mx);
+    \\        sr[ki] = e;
+    \\        local_sum += e;
+    \\    }
+    \\    red[lid] = local_sum;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint stride = 128; stride > 0; stride >>= 1) {
+    \\        if (lid < stride) red[lid] += red[lid + stride];
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    float inv_sum = 1.0f / red[0];
+    \\    uint parts_per_dim = max(1u, 256u / pc.dh);
+    \\    uint di = lid / parts_per_dim;
+    \\    uint part = lid % parts_per_dim;
+    \\    float acc = 0.0f;
+    \\    if (di < pc.dh) {
+    \\        for (uint ki = part; ki < nk; ki += parts_per_dim) {
+    \\            uint key = klo + ki;
+    \\            acc += sr[ki] * inv_sum * v[key * pc.d + h * pc.dh + di];
+    \\        }
+    \\    }
+    \\    red[lid] = acc;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (di < pc.dh && part == 0) {
+    \\        float total = 0.0f;
+    \\        for (uint j = 0; j < parts_per_dim; j++) total += red[di * parts_per_dim + j];
+    \\        out[t * pc.d + h * pc.dh + di] = total;
+    \\    }
+    \\}
+    \\
+\\kernel void conv2d_s2p1(
     \\    device const float* inp [[buffer(0)]],
     \\    device const float* weight [[buffer(1)]],
     \\    device float* out [[buffer(2)]],
@@ -1857,6 +1967,9 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
     const pipeline_attn_prefill_gqa = makePipeline(device, library, "attn_prefill_gqa") orelse return null;
     const pipeline_attn_full_gqa = makePipeline(device, library, "attn_full_gqa") orelse return null;
     const pipeline_attn_rel_chunk = makePipeline(device, library, "attn_rel_chunk") orelse return null;
+    const pipeline_frame_cmvn = makePipeline(device, library, "frame_cmvn_comp") orelse return null;
+    const pipeline_conv1d_im2col = makePipeline(device, library, "conv1d_im2col") orelse return null;
+    const pipeline_attn_window = makePipeline(device, library, "attn_window") orelse return null;
     return .{
         .device = device,
         .queue = queue,
@@ -1911,6 +2024,9 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
         .pipeline_attn_prefill_gqa = pipeline_attn_prefill_gqa,
         .pipeline_attn_full_gqa = pipeline_attn_full_gqa,
         .pipeline_attn_rel_chunk = pipeline_attn_rel_chunk,
+        .pipeline_frame_cmvn = pipeline_frame_cmvn,
+        .pipeline_conv1d_im2col = pipeline_conv1d_im2col,
+        .pipeline_attn_window = pipeline_attn_window,
         .cache_a = std.AutoHashMap(usize, MetalBuf).init(alloc),
         .cache_b = std.AutoHashMap(usize, MetalBuf).init(alloc),
         .cache_c = std.AutoHashMap(usize, MetalBuf).init(alloc),
@@ -2290,6 +2406,31 @@ const RelAttnParams = extern struct {
     dh: u32,
     chunk: u32,
     left_chunks: u32,
+    scale: f32,
+};
+
+const CmvnParams = extern struct {
+    frames: u32,
+    fl: u32,
+    kscale: f32,
+};
+
+const Conv1dIm2colParams = extern struct {
+    t_in: u32,
+    cin: u32,
+    k: u32,
+    stride: u32,
+    pad: u32,
+    t_out: u32,
+};
+
+const WindowAttnParams = extern struct {
+    seq: u32,
+    d: u32,
+    heads: u32,
+    dh: u32,
+    left: u32,
+    right: u32,
     scale: f32,
 };
 
@@ -2902,6 +3043,192 @@ fn makeHandle(g: *Gpu, size: usize) ?BufferHandle {
 fn releaseHandle(h: BufferHandle) void {
     releaseObj(h.obj);
 }
+
+
+fn graphFrameCmvn(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xoff: usize, frames: usize, fl: usize, kscale: f32) void {
+    var pc = CmvnParams{ .frames = @intCast(frames), .fl = @intCast(fl), .kscale = kscale };
+    enc.setComputePipelineState(g.pipeline_frame_cmvn);
+    enc.setBuffer(scratch.buffer, xoff, 0);
+    enc.setBytes(&pc, @sizeOf(CmvnParams), 1);
+    enc.dispatchThreadgroups(MTLSize.init((frames + 63) / 64, 1, 1), MTLSize.init(64, 1, 1));
+    barrier(enc);
+}
+
+fn graphConv1dCausal(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, inoff: usize, weight: MetalBuf, bias: MetalBuf, outoff: usize, coloff: usize, tmpoff: usize, cin: usize, cout: usize, t_in: usize, kernel: usize, stride: usize, pad: usize, t_out: usize) void {
+    var pc = Conv1dIm2colParams{ .t_in = @intCast(t_in), .cin = @intCast(cin), .k = @intCast(kernel), .stride = @intCast(stride), .pad = @intCast(pad), .t_out = @intCast(t_out) };
+    const total = t_out * cin * kernel;
+    enc.setComputePipelineState(g.pipeline_conv1d_im2col);
+    enc.setBuffer(scratch.buffer, inoff, 0);
+    enc.setBuffer(scratch.buffer, coloff, 1);
+    enc.setBytes(&pc, @sizeOf(Conv1dIm2colParams), 2);
+    enc.dispatchThreadgroups(MTLSize.init((total + 255) / 256, 1, 1), MTLSize.init(256, 1, 1));
+    barrier(enc);
+    graphGemm(enc, g, scratch, coloff, weight, tmpoff, t_out, cin * kernel, cout);
+    graphBias(enc, g, scratch, tmpoff, bias, t_out, cout);
+    graphTransposeTc(enc, g, scratch, tmpoff, outoff, t_out, cout);
+}
+
+fn graphAttnWindow(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, qoff: usize, koff: usize, voff: usize, scoreoff: usize, outoff: usize, seq: usize, d: usize, heads: usize, dh: usize, left: usize, right: usize) void {
+    var pc = WindowAttnParams{ .seq = @intCast(seq), .d = @intCast(d), .heads = @intCast(heads), .dh = @intCast(dh), .left = @intCast(left), .right = @intCast(right), .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dh))) };
+    enc.setComputePipelineState(g.pipeline_attn_window);
+    enc.setBuffer(scratch.buffer, qoff, 0);
+    enc.setBuffer(scratch.buffer, koff, 1);
+    enc.setBuffer(scratch.buffer, voff, 2);
+    enc.setBytes(&pc, @sizeOf(WindowAttnParams), 3);
+    enc.setBuffer(scratch.buffer, scoreoff, 4);
+    enc.setBuffer(scratch.buffer, outoff, 5);
+    enc.dispatchThreadgroups(MTLSize.init(seq, heads, 1), MTLSize.init(256, 1, 1));
+    barrier(enc);
+}
+
+/// Run the Moonshine streaming encoder as one Metal command graph: waveform
+/// frames -> CMVN + asinh compression -> linear -> causal convs -> transformer
+/// layers with sliding-window attention -> final norm -> + pos_emb. Mirrors
+/// the CPU encodeStreaming path.
+pub fn moonshineStreamingEncoderGraph(
+    alloc: std.mem.Allocator,
+    samples: []const f32,
+    layers: []const MoonshineEncoderGraphLayer,
+    final_ln_w: []const u8,
+    lin_w: []const u8,
+    conv1_w: []const u8,
+    conv1_b: []const u8,
+    conv2_w: []const u8,
+    conv2_b: []const u8,
+    pos_emb: []const u8,
+    comp_k: f32,
+    frames: usize,
+    fl: usize,
+    d: usize,
+    heads: usize,
+    ff: usize,
+    eps: f32,
+    lefts: []const u32,
+    rights: []const u32,
+    wkind: u32,
+    out: []f32,
+) bool {
+    const gemmFn: *const fn (*MTLComputeCommandEncoder, *Gpu, MetalBuf, usize, MetalBuf, usize, usize, usize, usize) void = switch (wkind) {
+        0 => graphGemm,
+        1 => graphGemmBf16,
+        else => graphGemmF16,
+    };
+    if (!supported or layers.len == 0 or frames == 0 or fl == 0 or heads == 0 or d % heads != 0) return false;
+    if (lefts.len != layers.len or rights.len != layers.len) return false;
+    const dh = d / heads;
+    if (dh == 0 or dh > 256) return false;
+    const t1 = (frames - 1) / 2 + 1;
+    const t2 = (t1 - 1) / 2 + 1;
+    if (out.len != t2 * d or samples.len > frames * fl) return false;
+    if (lin_w.len != d * fl * 4 or conv1_w.len != 2 * d * d * 5 * 4 or conv2_w.len != d * 2 * d * 5 * 4) return false;
+    if (pos_emb.len < t2 * d * 4) return false;
+    for (layers, 0..) |_, li| {
+        if (lefts[li] == 0 and rights[li] == 0) return false;
+    }
+    const g = getGpu(alloc) orelse return false;
+    lockGpu();
+    defer unlockGpu();
+    const elems = [17]usize{
+        frames * fl,
+        frames * d,
+        d * frames,
+        2 * d * t1,
+        t1 * 5 * d,
+        d * t2,
+        t2 * d,
+        t2 * d,
+        t2 * 3 * d,
+        t2 * d,
+        t2 * d,
+        t2 * ff,
+        t2 * d,
+        2 * t2 * d,
+        heads * t2 * t2,
+        t2 * d,
+        2 * d * t1,
+    };
+    var off: [17]usize = undefined;
+    var cursor: usize = 0;
+    for (0..17) |i| {
+        off[i] = cursor;
+        cursor += align256(elems[i] * 4);
+    }
+    const fxoff = off[0];
+    const hoff = off[1];
+    const ctoff = off[2];
+    const c1off = off[3];
+    const coloff = off[4];
+    const c2off = off[5];
+    const xoff = off[6];
+    const hnoff = off[7];
+    const qkvoff = off[8];
+    const attoff = off[9];
+    const tmpoff = off[10];
+    const ffoff = off[11];
+    const qoff2 = off[12];
+    const kvoff = off[13];
+    const scoreoff = off[14];
+    const peoff = off[15];
+    const convtmpoff = off[16];
+    const scratch = getGraphScratch(g, cursor) orelse return false;
+    @memcpy(scratch.mapped[fxoff..][0..samples.len * 4], std.mem.sliceAsBytes(samples));
+    if (frames * fl > samples.len) @memset(scratch.mapped[fxoff + samples.len * 4 ..][0..(frames * fl - samples.len) * 4], 0);
+    @memcpy(scratch.mapped[peoff..][0..t2 * d * 4], pos_emb[0..t2 * d * 4]);
+
+    const zero_d = getBiasBuffer(g, &.{}, d) orelse return false;
+    const linb = getWeightBuffer(g, lin_w) orelse return false;
+    const c1w = getWeightBuffer(g, conv1_w) orelse return false;
+    const c1b = getBiasBuffer(g, conv1_b, 2 * d) orelse return false;
+    const c2w = getWeightBuffer(g, conv2_w) orelse return false;
+    const c2b = getBiasBuffer(g, conv2_b, d) orelse return false;
+
+    const token = poolPush();
+    defer poolPop(token);
+    const cb = g.queue.commandBuffer() orelse return false;
+    const enc = cb.computeCommandEncoder() orelse return false;
+    graphFrameCmvn(enc, g, scratch, fxoff, frames, fl, comp_k);
+    graphGemm(enc, g, scratch, fxoff, linb, hoff, frames, fl, d);
+    graphSilu(enc, g, scratch, hoff, frames * d);
+    graphTransposeTc(enc, g, scratch, hoff, ctoff, frames, d);
+    graphConv1dCausal(enc, g, scratch, ctoff, c1w, c1b, c1off, coloff, convtmpoff, d, 2 * d, frames, 5, 2, 4, t1);
+    graphSilu(enc, g, scratch, c1off, 2 * d * t1);
+    graphConv1dCausal(enc, g, scratch, c1off, c2w, c2b, c2off, coloff, convtmpoff, 2 * d, d, t1, 5, 2, 4, t2);
+    graphTransposeCt(enc, g, scratch, c2off, xoff, t2, d);
+    var npc = GraphParams{ .rows = @intCast(t2), .cols = @intCast(d), .heads = 0, .dh = 0, .scale = 0, .eps = eps };
+    for (layers, 0..) |layer, li| {
+        const lw1 = getWeightBuffer(g, layer.ln1_w) orelse return false;
+        const qkvw = getWeightBuffer(g, layer.qkv_w) orelse return false;
+        const ow = getWeightBuffer(g, layer.o_w) orelse return false;
+        const lw2 = getWeightBuffer(g, layer.ln2_w) orelse return false;
+        const fc1 = getWeightBuffer(g, layer.fc1_w) orelse return false;
+        const b1 = getBiasBuffer(g, layer.fc1_b, ff) orelse return false;
+        const fc2 = getWeightBuffer(g, layer.fc2_w) orelse return false;
+        const b2 = getBiasBuffer(g, layer.fc2_b, d) orelse return false;
+        graphLn(enc, g, scratch, xoff, hnoff, lw1, zero_d, &npc);
+        gemmFn(enc, g, scratch, hnoff, qkvw, qkvoff, t2, d, 3 * d);
+        graphQkvSplit(enc, g, scratch, qkvoff, qoff2, kvoff, t2, d);
+        graphAttnWindow(enc, g, scratch, qoff2, kvoff, kvoff + t2 * d * 4, scoreoff, attoff, t2, d, heads, dh, lefts[li], rights[li]);
+        gemmFn(enc, g, scratch, attoff, ow, tmpoff, t2, d, d);
+        graphElement(enc, g.pipeline_add, scratch, xoff, tmpoff, t2, d, t2 * d);
+        graphLn(enc, g, scratch, xoff, hnoff, lw2, zero_d, &npc);
+        gemmFn(enc, g, scratch, hnoff, fc1, ffoff, t2, d, ff);
+        graphBias(enc, g, scratch, ffoff, b1, t2, ff);
+        graphElement(enc, g.pipeline_gelu, scratch, ffoff, ffoff, t2, ff, t2 * ff);
+        gemmFn(enc, g, scratch, ffoff, fc2, tmpoff, t2, ff, d);
+        graphBias(enc, g, scratch, tmpoff, b2, t2, d);
+        graphElement(enc, g.pipeline_add, scratch, xoff, tmpoff, t2, d, t2 * d);
+    }
+    const flw = getWeightBuffer(g, final_ln_w) orelse return false;
+    graphLn(enc, g, scratch, xoff, hnoff, flw, zero_d, &npc);
+    graphElement(enc, g.pipeline_add, scratch, hnoff, peoff, t2, d, t2 * d);
+    enc.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    if (cb.status() != MTLCommandBufferStatusCompleted) return false;
+    @memcpy(std.mem.sliceAsBytes(out), scratch.mapped[hnoff..][0..out.len * 4]);
+    return true;
+}
+
 
 pub fn createDecoderBuffers(alloc: std.mem.Allocator, cross_len: usize, self_len: usize) ?DecoderBuffers {
     const g = getGpu(alloc) orelse return null;

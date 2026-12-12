@@ -70,6 +70,7 @@ pub const MoonshineModel = struct {
     /// learned encoder pos_emb added to the encoder output before
     /// cross-attention. Empty/unused for the original Moonshine layout.
     s_lin_w: dt.TensorView = undefined,
+    s_lin_f32: []const f32 = &.{},
     s_log_k: f32 = 0,
     s_conv1_w: []const f32 = &.{},
     s_conv1_b: []const f32 = &.{},
@@ -275,6 +276,7 @@ fn loadStreaming(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) Load
         .dec_cos = dec_rope.cos,
         .dec_sin = dec_rope.sin,
         .s_lin_w = try common.loadView(table, "model.encoder.embedder.linear.weight"),
+        .s_lin_f32 = try common.loadF32(table, alloc, "model.encoder.embedder.linear.weight"),
         .s_log_k = log_k[0],
         .s_conv1_w = try common.loadF32(table, alloc, "model.encoder.embedder.conv1.weight"),
         .s_conv1_b = try common.loadF32(table, alloc, "model.encoder.embedder.conv1.bias"),
@@ -480,6 +482,58 @@ fn tryMetalEncoder(self: *const MoonshineModel, alloc: std.mem.Allocator, x: []f
     return ok_enc;
 }
 
+fn tryMetalStreamingEncoder(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []const f32, frames: usize, fl: usize, t2: usize, out: []f32) bool {
+    if (!metal.supported or self.enc_layers.len == 0) { metal.logFallback("moonshine.streaming-encoder", "unsupported"); return false; }
+    const d: usize = self.cfg.d_model;
+    const ff: usize = self.cfg.intermediate;
+    if (self.s_lin_f32.len != d * self.cfg.frame_len) { metal.logFallback("moonshine.streaming-encoder", "embedder-shape"); return false; }
+    if (self.pos_emb.len < t2 * d) { metal.logFallback("moonshine.streaming-encoder", "pos-emb"); return false; }
+    const wk = graphWeightKind(self.enc_layers[0].self_attn.qkv_w) orelse {
+        metal.logFallback("moonshine.streaming-encoder", "weight-dtype");
+        return false;
+    };
+    const glayers = alloc.alloc(metal.MoonshineEncoderGraphLayer, self.enc_layers.len) catch return false;
+    for (self.enc_layers, 0..) |*layer, i| {
+        if (!validGraphWeight(layer.self_attn.qkv_w, 3 * d, d, wk.want) or !validGraphWeight(layer.self_attn.o_w, d, d, wk.want)) { metal.logFallback("moonshine.streaming-encoder", "attn-weight"); return false; }
+        if (!validGraphWeight(layer.fc1_w, ff, d, wk.want) or !validGraphWeight(layer.fc2_w, d, ff, wk.want)) { metal.logFallback("moonshine.streaming-encoder", "ffn-weight"); return false; }
+        glayers[i] = .{
+            .ln1_w = f32Bytes(layer.ln1_w),
+            .qkv_w = layer.self_attn.qkv_w.bytes,
+            .o_w = layer.self_attn.o_w.bytes,
+            .ln2_w = f32Bytes(layer.ln2_w),
+            .fc1_w = layer.fc1_w.bytes,
+            .fc1_b = f32Bytes(layer.fc1_b),
+            .fc2_w = layer.fc2_w.bytes,
+            .fc2_b = f32Bytes(layer.fc2_b),
+        };
+    }
+    const ok = metal.moonshineStreamingEncoderGraph(
+        alloc,
+        samples,
+        glayers,
+        f32Bytes(self.enc_ln_w),
+        f32Bytes(self.s_lin_f32),
+        f32Bytes(self.s_conv1_w),
+        f32Bytes(self.s_conv1_b),
+        f32Bytes(self.s_conv2_w),
+        f32Bytes(self.s_conv2_b),
+        f32Bytes(self.pos_emb),
+        @exp(self.s_log_k),
+        frames,
+        fl,
+        d,
+        self.cfg.encoder_heads,
+        ff,
+        @floatCast(self.cfg.enc_eps),
+        self.cfg.enc_window_left[0..self.enc_layers.len],
+        self.cfg.enc_window_right[0..self.enc_layers.len],
+        wk.kind,
+        out,
+    );
+    if (!ok) metal.logFallback("moonshine.streaming-encoder", "graph-failed");
+    return ok;
+}
+
 /// Streaming encoder: raw waveform -> 80-sample frames -> per-frame CMVN
 /// -> asinh(exp(log_k) * x) -> linear -> silu -> causal conv1 (s2) -> silu
 /// -> causal conv2 (s2) -> transformer layers with per-layer sliding
@@ -487,7 +541,6 @@ fn tryMetalEncoder(self: *const MoonshineModel, alloc: std.mem.Allocator, x: []f
 /// Mirrors transformers MoonshineStreamingEncoderEmbedder/Encoder and the
 /// pos_emb addition in MoonshineStreamingDecoder.forward.
 fn encodeStreaming(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []const f32, threads: u32) LoadError!EncOut {
-    metal.logFallback("moonshine.streaming-encoder", "cpu-only");
     const cfg = self.cfg;
     const d: usize = cfg.d_model;
     const H: usize = cfg.encoder_heads;
@@ -499,6 +552,14 @@ fn encodeStreaming(self: *const MoonshineModel, alloc: std.mem.Allocator, sample
     if (self.s_conv1_w.len != 2 * d * d * 5 or self.s_conv2_w.len != d * 2 * d * 5) return error.DimensionMismatch;
     const frames = (samples.len + fl - 1) / fl;
     if (frames == 0) return error.DimensionMismatch;
+    const t1 = (frames - 1) / 2 + 1;
+    const t2 = (t1 - 1) / 2 + 1;
+    {
+        const metal_out = alloc.alloc(f32, t2 * d) catch return error.OutOfMemory;
+        if (tryMetalStreamingEncoder(self, alloc, samples, frames, fl, t2, metal_out)) {
+            return .{ .data = metal_out, .len = t2 };
+        }
+    }
     // Frame CMVN + asinh compression, in place over a zero-padded copy.
     const fx = alloc.alloc(f32, frames * fl) catch return error.OutOfMemory;
     @memcpy(fx[0..samples.len], samples);
@@ -526,11 +587,9 @@ fn encodeStreaming(self: *const MoonshineModel, alloc: std.mem.Allocator, sample
     for (0..frames) |t| {
         for (0..d) |c| ct[c * frames + t] = hbuf[t * d + c];
     }
-    const t1 = (frames - 1) / 2 + 1;
     const c1 = alloc.alloc(f32, 2 * d * t1) catch return error.OutOfMemory;
     try dispatch.conv1dGEMM(alloc, c1, ct, self.s_conv1_w, d, 2 * d, frames, 5, 2, 4, self.s_conv1_b, t1, th);
     dispatch.siluInPlace(c1);
-    const t2 = (t1 - 1) / 2 + 1;
     const c2 = alloc.alloc(f32, d * t2) catch return error.OutOfMemory;
     try dispatch.conv1dGEMM(alloc, c2, c1, self.s_conv2_w, 2 * d, d, t1, 5, 2, 4, self.s_conv2_b, t2, th);
     const x = alloc.alloc(f32, t2 * d) catch return error.OutOfMemory;
