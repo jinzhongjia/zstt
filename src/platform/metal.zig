@@ -2614,7 +2614,7 @@ fn graphRope(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xoff: u
 
 /// Run the Moonshine encoder transformer stack as one Metal command graph.
 /// Input/output `x` is row-major [frames,d]. Weights are raw f32 row-major.
-pub fn moonshineEncoderF32(
+pub fn moonshineEncoderGraph(
     alloc: std.mem.Allocator,
     x: []f32,
     layers: []const MoonshineEncoderGraphLayer,
@@ -2626,8 +2626,13 @@ pub fn moonshineEncoderF32(
     rot_dim: usize,
     cos_bytes: []const u8,
     sin_bytes: []const u8,
-    eps: f32,
+    eps: f32,    wkind: u32,
 ) bool {
+    const gemmFn: *const fn (*MTLComputeCommandEncoder, *Gpu, MetalBuf, usize, MetalBuf, usize, usize, usize, usize) void = switch (wkind) {
+        0 => graphGemm,
+        1 => graphGemmBf16,
+        else => graphGemmF16,
+    };
     if (!supported or layers.len == 0 or x.len != frames * d or d % heads != 0 or rot_dim == 0 or rot_dim % 2 != 0) return false;
     const half_rot = rot_dim / 2;
     if (cos_bytes.len < frames * half_rot * 4 or sin_bytes.len < frames * half_rot * 4) return false;
@@ -2683,7 +2688,7 @@ pub fn moonshineEncoderF32(
 
         var lnpc = GraphParams{ .rows = @intCast(frames), .cols = @intCast(d), .heads = 0, .dh = 0, .scale = 0, .eps = eps };
         graphLn(enc, g, scratch, xoff, lnoff, lw1, zero_d, &lnpc);
-        graphGemm(enc, g, scratch, lnoff, qkvw, qkvoff, frames, d, 3 * d);
+        gemmFn(enc, g, scratch, lnoff, qkvw, qkvoff, frames, d, 3 * d);
 
         var upc = GraphParams{ .rows = @intCast(frames), .cols = @intCast(d), .heads = 0, .dh = 0, .scale = 0, .eps = 0 };
         enc.setComputePipelineState(g.pipeline_unpack_qkv);
@@ -2714,13 +2719,13 @@ pub fn moonshineEncoderF32(
         enc.dispatchThreadgroups(MTLSize.init((frames * d + 255) / 256, 1, 1), MTLSize.init(256, 1, 1));
         barrier(enc);
 
-        graphGemm(enc, g, scratch, attoff, ow, projoff, frames, d, d);
+        gemmFn(enc, g, scratch, attoff, ow, projoff, frames, d, d);
         graphElement(enc, g.pipeline_add, scratch, xoff, projoff, frames, d, frames * d);
         graphLn(enc, g, scratch, xoff, lnoff, lw2, zero_d, &lnpc);
-        graphGemm(enc, g, scratch, lnoff, fc1, ffoff, frames, d, ff);
+        gemmFn(enc, g, scratch, lnoff, fc1, ffoff, frames, d, ff);
         graphBias(enc, g, scratch, ffoff, b1, frames, ff);
         graphElement(enc, g.pipeline_gelu, scratch, ffoff, ffoff, frames, ff, frames * ff);
-        graphGemm(enc, g, scratch, ffoff, fc2, projoff, frames, ff, d);
+        gemmFn(enc, g, scratch, ffoff, fc2, projoff, frames, ff, d);
         graphBias(enc, g, scratch, projoff, b2, frames, d);
         graphElement(enc, g.pipeline_add, scratch, xoff, projoff, frames, d, frames * d);
     }
@@ -4230,7 +4235,7 @@ pub const MoonshineDecoderGraphLayer = struct {
 /// Run one Moonshine decoder token step as a single Metal command graph.
 /// GPU self-KV is [layer][pos][head*dh], independent of the CPU mirror's
 /// head-packed layout. GPU cross-KV must use the same row-major layout.
-pub fn moonshineDecoderStepF32(
+pub fn moonshineDecoderStepGraph(
     alloc: std.mem.Allocator,
     x_input: []const f32,
     layers: []const MoonshineDecoderGraphLayer,
@@ -4250,12 +4255,13 @@ pub fn moonshineDecoderStepF32(
     sin_bytes: []const u8,
     eps: f32,
     logits: []f32,
+    wkind: u32,
 ) bool {
     if (!supported or layers.len == 0 or x_input.len != d or pos >= max_pos or d % heads != 0 or rot_dim == 0 or rot_dim % 2 != 0) return false;
     const dh = d / heads;
     if (dh == 0 or dh > 256) return false;
     const vocab = logits.len;
-    if (vocab == 0 or head_w.len != vocab * d * 4) return false;
+    if (vocab == 0 or head_w.len != vocab * d * (if (wkind == 0) @as(usize, 4) else 2)) return false;
     const cross_bytes_len = layers.len * enc_len * d * 4;
     if (gpu_buffers.cross_k.size != cross_bytes_len or gpu_buffers.cross_v.size != cross_bytes_len) return false;
     if (self_k_host.len != layers.len * max_pos * d or self_v_host.len != self_k_host.len) return false;
@@ -4327,27 +4333,27 @@ pub fn moonshineDecoderStepF32(
         const cur_selfk = layer_selfk + pos * d * 4;
         const cur_selfv = layer_selfv + pos * d * 4;
         graphLn(enc, g, scratch, xoff, hoff, lw1, zero_d, &lnpc);
-        graphGemvFused(enc, g, scratch, hoff, qkvw, qkvoff, zero_3d, qkvoff, 3 * d, d, 0, 0);
+        graphGemvFused(enc, g, scratch, hoff, qkvw, qkvoff, zero_3d, qkvoff, 3 * d, d, 0, wkind);
         graphRope(enc, g, scratch, qkvoff, cosb, sinb, 1, 3 * d, heads, dh, rot_dim, pos);
         graphRope(enc, g, scratch, qkvoff + d * 4, cosb, sinb, 1, 3 * d, heads, dh, rot_dim, pos);
         graphCopyToBuffer(enc, g, scratch, qkvoff + d * 4, selfkb, cur_selfk, d);
         graphCopyToBuffer(enc, g, scratch, qkvoff + 2 * d * 4, selfvb, cur_selfv, d);
         graphAttn1Fused(enc, g, scratch, qkvoff, selfkb, layer_selfk, selfvb, layer_selfv, scoreoff, attoff, pos + 1, d, heads, dh);
-        graphGemvFused(enc, g, scratch, attoff, ow, xoff, zero_d, xoff, d, d, 2, 0);
+        graphGemvFused(enc, g, scratch, attoff, ow, xoff, zero_d, xoff, d, d, 2, wkind);
 
         graphLn(enc, g, scratch, xoff, hoff, lw2, zero_d, &lnpc);
-        graphGemvFused(enc, g, scratch, hoff, cqw, qkvoff, zero_d, qkvoff, d, d, 0, 0);
+        graphGemvFused(enc, g, scratch, hoff, cqw, qkvoff, zero_d, qkvoff, d, d, 0, wkind);
         const cross_off = li * enc_len * d * 4;
         graphAttn1Fused(enc, g, scratch, qkvoff, cross_kb, cross_off, cross_vb, cross_off, scoreoff, attoff, enc_len, d, heads, dh);
-        graphGemvFused(enc, g, scratch, attoff, cow, xoff, zero_d, xoff, d, d, 2, 0);
+        graphGemvFused(enc, g, scratch, attoff, cow, xoff, zero_d, xoff, d, d, 2, wkind);
 
         graphLn(enc, g, scratch, xoff, hoff, lw3, zero_d, &lnpc);
-        graphGemvFused(enc, g, scratch, hoff, fc1, ffoff, b1, ffoff, 2 * ff, d, 0, 0);
+        graphGemvFused(enc, g, scratch, hoff, fc1, ffoff, b1, ffoff, 2 * ff, d, 0, wkind);
         graphElement(enc, g.pipeline_silu_gate, scratch, ffoff, ffoff, 1, ff, ff);
-        graphGemvFused(enc, g, scratch, ffoff, fc2, xoff, b2, xoff, d, ff, 2, 0);
+        graphGemvFused(enc, g, scratch, ffoff, fc2, xoff, b2, xoff, d, ff, 2, wkind);
     }
     graphLn(enc, g, scratch, xoff, hoff, finalw, zero_d, &lnpc);
-    graphGemvFused(enc, g, scratch, hoff, headb, logitoff, zero_vocab, logitoff, vocab, d, 0, 0);
+    graphGemvFused(enc, g, scratch, hoff, headb, logitoff, zero_vocab, logitoff, vocab, d, 0, wkind);
     enc.endEncoding();
     cb.commit();
     cb.waitUntilCompleted();

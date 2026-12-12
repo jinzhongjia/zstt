@@ -96,6 +96,38 @@ fn packStack(alloc: std.mem.Allocator, table: st.TensorTable, names: []const []c
         rows += v.dim(0);
     }
     if (rows == 0 or cols == 0) return error.DimensionMismatch;
+    // Fast path: all inputs share one plain-float dtype -> pack raw bytes so
+    // the Metal graphs can consume bf16/f16 weights in their native dtype.
+    {
+        const first = table.get(names[0]).?;
+        const esz: usize = switch (first.dtype) {
+            .f32 => 4,
+            .f16, .bf16 => 2,
+            else => 0,
+        };
+        if (esz != 0) {
+            var total: usize = 0;
+            var uniform = true;
+            for (names) |nm| {
+                const v = table.get(nm).?;
+                if (v.dtype != first.dtype or v.bytes.len != v.dim(0) * cols * esz) {
+                    uniform = false;
+                    break;
+                }
+                total += v.bytes.len;
+            }
+            if (uniform) {
+                const raw = alloc.alloc(u8, total) catch return error.OutOfMemory;
+                var offb: usize = 0;
+                for (names) |nm| {
+                    const v = table.get(nm).?;
+                    @memcpy(raw[offb..][0..v.bytes.len], v.bytes);
+                    offb += v.bytes.len;
+                }
+                return .{ .bytes = raw, .dtype = first.dtype, .shape = .{ rows, cols, 0, 0 }, .ndim = 2 };
+            }
+        }
+    }
     const buf = alloc.alloc(f32, rows * cols) catch return error.OutOfMemory;
     var off: usize = 0;
     for (names) |nm| {
@@ -387,14 +419,37 @@ fn validF32Weight(w: dt.TensorView, rows: usize, cols: usize) bool {
     return w.dtype == .f32 and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * 4;
 }
 
+fn validGraphWeight(w: dt.TensorView, rows: usize, cols: usize, want: dt.DType) bool {
+    const esz: usize = switch (want) {
+        .f32 => 4,
+        .f16, .bf16 => 2,
+        else => return false,
+    };
+    return w.dtype == want and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * esz;
+}
+
+/// Graph weight kind: 0 = f32, 1 = bf16, 2 = f16.
+fn graphWeightKind(w: dt.TensorView) ?struct { kind: u32, want: dt.DType } {
+    return switch (w.dtype) {
+        .f32 => .{ .kind = 0, .want = .f32 },
+        .bf16 => .{ .kind = 1, .want = .bf16 },
+        .f16 => .{ .kind = 2, .want = .f16 },
+        else => null,
+    };
+}
+
 fn tryMetalEncoder(self: *const MoonshineModel, alloc: std.mem.Allocator, x: []f32, frames: usize, d: usize, ff: usize) bool {
     if (!metal.supported or self.enc_layers.len == 0) { metal.logFallback("moonshine.encoder", "unsupported"); return false; }
     const heads: usize = self.cfg.encoder_heads;
     if (heads == 0 or d % heads != 0) { metal.logFallback("moonshine.encoder", "shape"); return false; }
+    const wk = graphWeightKind(self.enc_layers[0].fc1_w) orelse {
+        metal.logFallback("moonshine.encoder", "weight-dtype");
+        return false;
+    };
     const glayers = alloc.alloc(metal.MoonshineEncoderGraphLayer, self.enc_layers.len) catch return false;
     for (self.enc_layers, 0..) |*layer, i| {
-        if (!validF32Weight(layer.self_attn.qkv_w, 3 * d, d) or !validF32Weight(layer.self_attn.o_w, d, d)) { metal.logFallback("moonshine.encoder", "attn-weight"); return false; }
-        if (!validF32Weight(layer.fc1_w, ff, d) or !validF32Weight(layer.fc2_w, d, ff)) { metal.logFallback("moonshine.encoder", "ffn-weight"); return false; }
+        if (!validGraphWeight(layer.self_attn.qkv_w, 3 * d, d, wk.want) or !validGraphWeight(layer.self_attn.o_w, d, d, wk.want)) { metal.logFallback("moonshine.encoder", "attn-weight"); return false; }
+        if (!validGraphWeight(layer.fc1_w, ff, d, wk.want) or !validGraphWeight(layer.fc2_w, d, ff, wk.want)) { metal.logFallback("moonshine.encoder", "ffn-weight"); return false; }
         glayers[i] = .{
             .ln1_w = f32Bytes(layer.ln1_w),
             .qkv_w = layer.self_attn.qkv_w.bytes,
@@ -406,7 +461,7 @@ fn tryMetalEncoder(self: *const MoonshineModel, alloc: std.mem.Allocator, x: []f
             .fc2_b = f32Bytes(layer.fc2_b),
         };
     }
-    const ok_enc = metal.moonshineEncoderF32(
+    const ok_enc = metal.moonshineEncoderGraph(
         alloc,
         x,
         glayers,
@@ -419,6 +474,7 @@ fn tryMetalEncoder(self: *const MoonshineModel, alloc: std.mem.Allocator, x: []f
         std.mem.sliceAsBytes(self.enc_cos),
         std.mem.sliceAsBytes(self.enc_sin),
         @floatCast(self.cfg.enc_eps),
+        wk.kind,
     );
     if (!ok_enc) metal.logFallback("moonshine.encoder", "graph-failed");
     return ok_enc;
@@ -1028,11 +1084,15 @@ fn tryMetalDecoderStep(self: *const MoonshineModel, alloc: std.mem.Allocator, st
     const heads: usize = self.cfg.decoder_heads;
     const max_pos: usize = self.cfg.max_position_embeddings;
     if (heads == 0 or d % heads != 0 or x.len != d) { metal.logFallback("moonshine.decoder", "shape"); return false; }
+    const wk = graphWeightKind(self.dec_layers[0].fc1_w) orelse {
+        metal.logFallback("moonshine.decoder", "weight-dtype");
+        return false;
+    };
     const glayers = alloc.alloc(metal.MoonshineDecoderGraphLayer, self.dec_layers.len) catch return false;
     for (self.dec_layers, 0..) |*layer, i| {
-        if (!validF32Weight(layer.self_attn.qkv_w, 3 * d, d) or !validF32Weight(layer.self_attn.o_w, d, d)) { metal.logFallback("moonshine.decoder", "attn-weight"); return false; }
-        if (!validF32Weight(layer.cross_attn.q_w, d, d) or !validF32Weight(layer.cross_attn.o_w, d, d)) { metal.logFallback("moonshine.decoder", "cross-weight"); return false; }
-        if (!validF32Weight(layer.fc1_w, 2 * ff, d) or !validF32Weight(layer.fc2_w, d, ff)) { metal.logFallback("moonshine.decoder", "ffn-weight"); return false; }
+        if (!validGraphWeight(layer.self_attn.qkv_w, 3 * d, d, wk.want) or !validGraphWeight(layer.self_attn.o_w, d, d, wk.want)) { metal.logFallback("moonshine.decoder", "attn-weight"); return false; }
+        if (!validGraphWeight(layer.cross_attn.q_w, d, d, wk.want) or !validGraphWeight(layer.cross_attn.o_w, d, d, wk.want)) { metal.logFallback("moonshine.decoder", "cross-weight"); return false; }
+        if (!validGraphWeight(layer.fc1_w, 2 * ff, d, wk.want) or !validGraphWeight(layer.fc2_w, d, ff, wk.want)) { metal.logFallback("moonshine.decoder", "ffn-weight"); return false; }
         glayers[i] = .{
             .ln1_w = f32Bytes(layer.ln1_w),
             .qkv_w = layer.self_attn.qkv_w.bytes,
@@ -1047,8 +1107,8 @@ fn tryMetalDecoderStep(self: *const MoonshineModel, alloc: std.mem.Allocator, st
             .fc2_b = f32Bytes(layer.fc2_b),
         };
     }
-    if (!validF32Weight(self.embed, logits.len, d)) { metal.logFallback("moonshine.decoder", "head-weight"); return false; }
-    const ok_dec = metal.moonshineDecoderStepF32(
+    if (!validGraphWeight(self.embed, logits.len, d, wk.want)) { metal.logFallback("moonshine.decoder", "head-weight"); return false; }
+    const ok_dec = metal.moonshineDecoderStepGraph(
         alloc,
         x,
         glayers,
@@ -1068,6 +1128,7 @@ fn tryMetalDecoderStep(self: *const MoonshineModel, alloc: std.mem.Allocator, st
         std.mem.sliceAsBytes(self.dec_sin),
         @floatCast(self.cfg.dec_eps),
         logits,
+        wk.kind,
     );
     if (!ok_dec) metal.logFallback("moonshine.decoder", "graph-failed");
     return ok_dec;
