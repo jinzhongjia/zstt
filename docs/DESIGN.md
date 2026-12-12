@@ -109,17 +109,21 @@ failure. `--no-gpu` disables both GPU backends. Outside the graph paths below,
 both backends use synchronous operation-level offload, so small operations can
 still be dominated by host copies and command completion latency.
 
-Whisper f32 encoder transformers and decoder token steps have graph-level
-Metal paths. Moonshine f32 encoder transformers and decoder token steps use
+Whisper encoder transformers and decoder token steps have graph-level
+Metal paths. Moonshine encoder transformers and decoder token steps use
 the same model: fused QKV/RoPE/attention/FFN/residual/logits kernels,
 GPU-resident self-KV and explicit per-transcription KV buffers. (The
-streaming Moonshine variant's sliding-window encoder stays on CPU; its
-decoder token steps use the same Metal graph.) Qwen3-ASR and
-Fun-ASR's Qwen decoder additionally have BF16 graph paths for the audio
+streaming Moonshine variant's whole encoder — embedder frontend and
+sliding-window attention — also runs as one graph.) Qwen3-ASR and
+Fun-ASR's Qwen decoder additionally have graph paths for the audio
 transformer encoder/projection, causal LLM prefill and each decoder token
 step. Those graphs cover RMSNorm, Q/K RMSNorm, NeoX RoPE, GQA, SwiGLU, KV-cache
 writes and logits; the expensive stride-2 Conv2D frontend stages also have a
-native Metal primitive. SenseVoice/Fun-ASR audio encoding has a SAN-M graph
+native Metal primitive. All graph paths accept f32, BF16 and F16 weights
+(selected by a per-call weight kind); quantized weights (Q8_0/Q4_0) instead
+use dequantize-on-the-fly GEMM/GEMV kernels at op level. With `--debug`,
+graph wrappers report CPU fallbacks (`[gpu] <tag>: CPU fallback (<reason>)`)
+so missing acceleration is visible instead of silent. SenseVoice/Fun-ASR audio encoding has a SAN-M graph
 covering fused QKV projection, full attention, FSMN depthwise convolution,
 ReLU FFNs, residuals, intermediate norms and final encoder norms. Cohere's
 BF16 encoder transformer and decoder token steps have graph paths covering
