@@ -346,14 +346,18 @@ fn tryMetalAudioEncode(self: *const QwenModel, alloc: std.mem.Allocator, x: []co
     const d: usize = self.cfg.audio_d_model;
     const heads: usize = if (self.cfg.audio_heads != 0) self.cfg.audio_heads else 1;
     if (d == 0 or heads == 0 or d % heads != 0) return false;
+    const wk = graphWeightKind(self.enc_layers[0].fc1_w) orelse {
+        metal.logFallback("qwen.audio-encoder", "weight-dtype");
+        return false;
+    };
     const ff = self.enc_layers[0].fc1_w.dim(0);
     const pdim = self.proj1_w.dim(0);
     const out_d = self.cfg.hidden_size;
     const glayers = alloc.alloc(metal.QwenAudioEncoderGraphLayer, self.enc_layers.len) catch return false;
     for (self.enc_layers, 0..) |*layer, i| {
         if (layer.fc1_w.dim(0) != ff) return false;
-        if (!validBf16Weight(layer.q_w, d, d) or !validBf16Weight(layer.k_w, d, d) or !validBf16Weight(layer.v_w, d, d) or !validBf16Weight(layer.o_w, d, d)) { metal.logFallback("qwen.audio-encoder", "attn-weight"); return false; }
-        if (!validBf16Weight(layer.fc1_w, ff, d) or !validBf16Weight(layer.fc2_w, d, ff)) { metal.logFallback("qwen.audio-encoder", "ffn-weight"); return false; }
+        if (!validGraphWeight(layer.q_w, d, d, wk.want) or !validGraphWeight(layer.k_w, d, d, wk.want) or !validGraphWeight(layer.v_w, d, d, wk.want) or !validGraphWeight(layer.o_w, d, d, wk.want)) { metal.logFallback("qwen.audio-encoder", "attn-weight"); return false; }
+        if (!validGraphWeight(layer.fc1_w, ff, d, wk.want) or !validGraphWeight(layer.fc2_w, d, ff, wk.want)) { metal.logFallback("qwen.audio-encoder", "ffn-weight"); return false; }
         glayers[i] = .{
             .ln1_w = f32BytesQ(layer.ln1_w),
             .ln1_b = f32BytesQ(layer.ln1_b),
@@ -373,8 +377,8 @@ fn tryMetalAudioEncode(self: *const QwenModel, alloc: std.mem.Allocator, x: []co
             .fc2_b = optF32BytesQ(layer.fc2_b),
         };
     }
-    if (!validBf16Weight(self.proj1_w, pdim, d) or !validBf16Weight(self.proj2_w, out_d, pdim)) { metal.logFallback("qwen.audio-encoder", "proj-weight"); return false; }
-    const ok_ae = metal.qwenAudioEncoderBf16(
+    if (!validGraphWeight(self.proj1_w, pdim, d, wk.want) or !validGraphWeight(self.proj2_w, out_d, pdim, wk.want)) { metal.logFallback("qwen.audio-encoder", "proj-weight"); return false; }
+    const ok_ae = metal.qwenAudioEncoderGraph(
         alloc,
         x,
         glayers,
@@ -392,6 +396,7 @@ fn tryMetalAudioEncode(self: *const QwenModel, alloc: std.mem.Allocator, x: []co
         out_d,
         self.cfg.window_tokens,
         out,
+        wk.kind,
     );
     if (!ok_ae) metal.logFallback("qwen.audio-encoder", "graph-failed");
     return ok_ae;
@@ -581,6 +586,25 @@ fn validBf16Weight(w: dt.TensorView, rows: usize, cols: usize) bool {
     return w.dtype == .bf16 and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * 2;
 }
 
+fn validGraphWeight(w: dt.TensorView, rows: usize, cols: usize, want: dt.DType) bool {
+    const esz: usize = switch (want) {
+        .f32 => 4,
+        .f16, .bf16 => 2,
+        else => return false,
+    };
+    return w.dtype == want and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * esz;
+}
+
+/// Graph weight kind: 0 = f32, 1 = bf16, 2 = f16.
+fn graphWeightKind(w: dt.TensorView) ?struct { kind: u32, want: dt.DType } {
+    return switch (w.dtype) {
+        .f32 => .{ .kind = 0, .want = .f32 },
+        .bf16 => .{ .kind = 1, .want = .bf16 },
+        .f16 => .{ .kind = 2, .want = .f16 },
+        else => null,
+    };
+}
+
 fn f32BytesQ(x: []const f32) []const u8 {
     return std.mem.sliceAsBytes(x);
 }
@@ -593,15 +617,19 @@ fn tryMetalLlmStep(self: *const QwenModel, alloc: std.mem.Allocator, stt: *LlmSt
     const kv_heads: usize = cfg.text_kv_heads;
     const hd: usize = if (cfg.head_dim != 0) cfg.head_dim else d / q_heads;
     if (x.len != d or q_heads == 0 or kv_heads == 0 or q_heads % kv_heads != 0) { metal.logFallback("qwen.llm-step", "shape"); return false; }
+    const wk = graphWeightKind(self.llm_layers[0].gate_w) orelse {
+        metal.logFallback("qwen.llm-step", "weight-dtype");
+        return false;
+    };
     const q_dim = q_heads * hd;
     const kv_dim = kv_heads * hd;
     const ff = self.llm_layers[0].gate_w.dim(0);
     const glayers = alloc.alloc(metal.QwenDecoderGraphLayer, self.llm_layers.len) catch return false;
     for (self.llm_layers, 0..) |*layer, i| {
         if (layer.gate_w.dim(0) != ff) return false;
-        if (!validBf16Weight(layer.q_w, q_dim, d) or !validBf16Weight(layer.k_w, kv_dim, d) or !validBf16Weight(layer.v_w, kv_dim, d)) { metal.logFallback("qwen.llm", "attn-weight"); return false; }
-        if (!validBf16Weight(layer.o_w, d, q_dim)) { metal.logFallback("qwen.llm", "o-weight"); return false; }
-        if (!validBf16Weight(layer.gate_w, ff, d) or !validBf16Weight(layer.up_w, ff, d) or !validBf16Weight(layer.down_w, d, ff)) { metal.logFallback("qwen.llm", "ffn-weight"); return false; }
+        if (!validGraphWeight(layer.q_w, q_dim, d, wk.want) or !validGraphWeight(layer.k_w, kv_dim, d, wk.want) or !validGraphWeight(layer.v_w, kv_dim, d, wk.want)) { metal.logFallback("qwen.llm", "attn-weight"); return false; }
+        if (!validGraphWeight(layer.o_w, d, q_dim, wk.want)) { metal.logFallback("qwen.llm", "o-weight"); return false; }
+        if (!validGraphWeight(layer.gate_w, ff, d, wk.want) or !validGraphWeight(layer.up_w, ff, d, wk.want) or !validGraphWeight(layer.down_w, d, ff, wk.want)) { metal.logFallback("qwen.llm", "ffn-weight"); return false; }
         glayers[i] = .{
             .input_ln_w = f32BytesQ(layer.input_ln_w),
             .q_w = layer.q_w.bytes,
@@ -617,8 +645,8 @@ fn tryMetalLlmStep(self: *const QwenModel, alloc: std.mem.Allocator, stt: *LlmSt
         };
     }
     const head = self.lm_head orelse self.embed;
-    if (!validBf16Weight(head, logits.len, d)) { metal.logFallback("qwen.llm-step", "head-weight"); return false; }
-    const ok_step = metal.qwenDecoderStepBf16(
+    if (!validGraphWeight(head, logits.len, d, wk.want)) { metal.logFallback("qwen.llm-step", "head-weight"); return false; }
+    const ok_step = metal.qwenDecoderStepGraph(
         alloc,
         x,
         glayers,
@@ -638,6 +666,7 @@ fn tryMetalLlmStep(self: *const QwenModel, alloc: std.mem.Allocator, stt: *LlmSt
         std.mem.sliceAsBytes(self.rope_sin),
         @floatCast(cfg.rms_eps),
         logits,
+        wk.kind,
     );
     if (!ok_step) metal.logFallback("qwen.llm-step", "graph-failed");
     return ok_step;
@@ -760,6 +789,10 @@ fn tryMetalLlmPrefill(self: *const QwenModel, alloc: std.mem.Allocator, stt: *Ll
     const kv_heads: usize = cfg.text_kv_heads;
     const hd: usize = if (cfg.head_dim != 0) cfg.head_dim else d / q_heads;
     if (x.len % d != 0 or q_heads == 0 or kv_heads == 0 or q_heads % kv_heads != 0) { metal.logFallback("qwen.llm-prefill", "shape"); return false; }
+    const wk = graphWeightKind(self.llm_layers[0].gate_w) orelse {
+        metal.logFallback("qwen.llm-prefill", "weight-dtype");
+        return false;
+    };
     const seq_len = x.len / d;
     const q_dim = q_heads * hd;
     const kv_dim = kv_heads * hd;
@@ -767,9 +800,9 @@ fn tryMetalLlmPrefill(self: *const QwenModel, alloc: std.mem.Allocator, stt: *Ll
     const glayers = alloc.alloc(metal.QwenDecoderGraphLayer, self.llm_layers.len) catch return false;
     for (self.llm_layers, 0..) |*layer, i| {
         if (layer.gate_w.dim(0) != ff) return false;
-        if (!validBf16Weight(layer.q_w, q_dim, d) or !validBf16Weight(layer.k_w, kv_dim, d) or !validBf16Weight(layer.v_w, kv_dim, d)) { metal.logFallback("qwen.llm", "attn-weight"); return false; }
-        if (!validBf16Weight(layer.o_w, d, q_dim)) { metal.logFallback("qwen.llm", "o-weight"); return false; }
-        if (!validBf16Weight(layer.gate_w, ff, d) or !validBf16Weight(layer.up_w, ff, d) or !validBf16Weight(layer.down_w, d, ff)) { metal.logFallback("qwen.llm", "ffn-weight"); return false; }
+        if (!validGraphWeight(layer.q_w, q_dim, d, wk.want) or !validGraphWeight(layer.k_w, kv_dim, d, wk.want) or !validGraphWeight(layer.v_w, kv_dim, d, wk.want)) { metal.logFallback("qwen.llm", "attn-weight"); return false; }
+        if (!validGraphWeight(layer.o_w, d, q_dim, wk.want)) { metal.logFallback("qwen.llm", "o-weight"); return false; }
+        if (!validGraphWeight(layer.gate_w, ff, d, wk.want) or !validGraphWeight(layer.up_w, ff, d, wk.want) or !validGraphWeight(layer.down_w, d, ff, wk.want)) { metal.logFallback("qwen.llm", "ffn-weight"); return false; }
         glayers[i] = .{
             .input_ln_w = f32BytesQ(layer.input_ln_w),
             .q_w = layer.q_w.bytes,
@@ -784,7 +817,7 @@ fn tryMetalLlmPrefill(self: *const QwenModel, alloc: std.mem.Allocator, stt: *Ll
             .down_w = layer.down_w.bytes,
         };
     }
-    if (!metal.qwenPrefillBf16(
+    if (!metal.qwenPrefillGraph(
         alloc,
         x,
         glayers,
@@ -801,6 +834,7 @@ fn tryMetalLlmPrefill(self: *const QwenModel, alloc: std.mem.Allocator, stt: *Ll
         std.mem.sliceAsBytes(self.rope_cos),
         std.mem.sliceAsBytes(self.rope_sin),
         @floatCast(cfg.rms_eps),
+        wk.kind,
     )) { metal.logFallback("qwen.llm-prefill", "graph-failed"); return false; }
     stt.gpu_prefill_synced = true;
     return true;

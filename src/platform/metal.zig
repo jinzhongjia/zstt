@@ -291,7 +291,11 @@ const Gpu = struct {
     pipeline_gemv_bf16_fused_gelu: *MTLComputePipelineState,
     pipeline_gemv_f16_fused: *MTLComputePipelineState,
     pipeline_gemv_qkv_bf16: *MTLComputePipelineState,
+    pipeline_gemv_qkv_f32: *MTLComputePipelineState,
+    pipeline_gemv_qkv_f16: *MTLComputePipelineState,
     pipeline_gemv2_bf16: *MTLComputePipelineState,
+    pipeline_gemv2_f32: *MTLComputePipelineState,
+    pipeline_gemv2_f16: *MTLComputePipelineState,
     pipeline_qk_rms_rope: *MTLComputePipelineState,
     pipeline_attn1_gqa: *MTLComputePipelineState,
     pipeline_attn_prefill_gqa: *MTLComputePipelineState,
@@ -1255,6 +1259,76 @@ const shader_source: [:0]const u8 =
     \\    if (lane == 0 && row < n) out[row] = acc;
     \\}
     \\
+    \\kernel void gemv_qkv_f16(
+    \\    device const float* x [[buffer(0)]],
+    \\    device const ushort* wq [[buffer(1)]],
+    \\    device const ushort* wk [[buffer(2)]],
+    \\    device const ushort* wv [[buffer(3)]],
+    \\    device float* qout [[buffer(4)]],
+    \\    device float* kout [[buffer(5)]],
+    \\    device float* vout [[buffer(6)]],
+    \\    constant QkvGemvParams& pc [[buffer(7)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lid [[thread_index_in_threadgroup]]
+    \\) {
+    \\    uint lane = lid % 32;
+    \\    uint warp = lid / 32;
+    \\    uint gq = (pc.qn + 7u) / 8u;
+    \\    uint gk = (pc.kn + 7u) / 8u;
+    \\    device const ushort* w = wq;
+    \\    device float* out = qout;
+    \\    uint n = pc.qn;
+    \\    uint local_group = tgid;
+    \\    if (tgid >= gq + gk) {
+    \\        w = wv; out = vout; n = pc.vn; local_group = tgid - gq - gk;
+    \\    } else if (tgid >= gq) {
+    \\        w = wk; out = kout; n = pc.kn; local_group = tgid - gq;
+    \\    }
+    \\    uint row = local_group * 8 + warp;
+    \\    float acc = 0.0f;
+    \\    if (row < n) {
+    \\        device const ushort* wr = w + row * pc.k;
+    \\        for (uint kk = lane; kk < pc.k; kk += 32) acc += x[kk] * f16At(wr, kk);
+    \\    }
+    \\    for (uint stride = 16; stride > 0; stride >>= 1) acc += simd_shuffle_down(acc, stride);
+    \\    if (lane == 0 && row < n) out[row] = acc;
+    \\}
+    \\
+    \\kernel void gemv_qkv_f32(
+    \\    device const float* x [[buffer(0)]],
+    \\    device const float* wq [[buffer(1)]],
+    \\    device const float* wk [[buffer(2)]],
+    \\    device const float* wv [[buffer(3)]],
+    \\    device float* qout [[buffer(4)]],
+    \\    device float* kout [[buffer(5)]],
+    \\    device float* vout [[buffer(6)]],
+    \\    constant QkvGemvParams& pc [[buffer(7)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lid [[thread_index_in_threadgroup]]
+    \\) {
+    \\    uint lane = lid % 32;
+    \\    uint warp = lid / 32;
+    \\    uint gq = (pc.qn + 7u) / 8u;
+    \\    uint gk = (pc.kn + 7u) / 8u;
+    \\    device const float* w = wq;
+    \\    device float* out = qout;
+    \\    uint n = pc.qn;
+    \\    uint local_group = tgid;
+    \\    if (tgid >= gq + gk) {
+    \\        w = wv; out = vout; n = pc.vn; local_group = tgid - gq - gk;
+    \\    } else if (tgid >= gq) {
+    \\        w = wk; out = kout; n = pc.kn; local_group = tgid - gq;
+    \\    }
+    \\    uint row = local_group * 8 + warp;
+    \\    float acc = 0.0f;
+    \\    if (row < n) {
+    \\        device const float* wr = w + row * pc.k;
+    \\        for (uint kk = lane; kk < pc.k; kk += 32) acc += x[kk] * wr[kk];
+    \\    }
+    \\    for (uint stride = 16; stride > 0; stride >>= 1) acc += simd_shuffle_down(acc, stride);
+    \\    if (lane == 0 && row < n) out[row] = acc;
+    \\}
+    \\
     \\kernel void gemv2_bf16(
     \\    device const float* x [[buffer(0)]],
     \\    device const ushort* wa [[buffer(1)]],
@@ -1286,6 +1360,60 @@ const shader_source: [:0]const u8 =
     \\        } else {
     \\            for (uint kk = lane; kk < pc.k; kk += 32) acc += x[kk] * bf16At(wr, kk);
     \\        }
+    \\    }
+    \\    for (uint stride = 16; stride > 0; stride >>= 1) acc += simd_shuffle_down(acc, stride);
+    \\    if (lane == 0 && row < pc.n) out[row] = acc;
+    \\}
+    \\
+    \\kernel void gemv2_f16(
+    \\    device const float* x [[buffer(0)]],
+    \\    device const ushort* wa [[buffer(1)]],
+    \\    device const ushort* wb [[buffer(2)]],
+    \\    device float* outa [[buffer(3)]],
+    \\    device float* outb [[buffer(4)]],
+    \\    constant GemvParams& pc [[buffer(5)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lid [[thread_index_in_threadgroup]]
+    \\) {
+    \\    uint lane = lid % 32;
+    \\    uint warp = lid / 32;
+    \\    uint groups = (pc.n + 7u) / 8u;
+    \\    uint part = tgid / groups;
+    \\    uint local_group = tgid - part * groups;
+    \\    device const ushort* w = part == 0 ? wa : wb;
+    \\    device float* out = part == 0 ? outa : outb;
+    \\    uint row = local_group * 8 + warp;
+    \\    float acc = 0.0f;
+    \\    if (row < pc.n) {
+    \\        device const ushort* wr = w + row * pc.k;
+    \\        for (uint kk = lane; kk < pc.k; kk += 32) acc += x[kk] * f16At(wr, kk);
+    \\    }
+    \\    for (uint stride = 16; stride > 0; stride >>= 1) acc += simd_shuffle_down(acc, stride);
+    \\    if (lane == 0 && row < pc.n) out[row] = acc;
+    \\}
+    \\
+    \\kernel void gemv2_f32(
+    \\    device const float* x [[buffer(0)]],
+    \\    device const float* wa [[buffer(1)]],
+    \\    device const float* wb [[buffer(2)]],
+    \\    device float* outa [[buffer(3)]],
+    \\    device float* outb [[buffer(4)]],
+    \\    constant GemvParams& pc [[buffer(5)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lid [[thread_index_in_threadgroup]]
+    \\) {
+    \\    uint lane = lid % 32;
+    \\    uint warp = lid / 32;
+    \\    uint groups = (pc.n + 7u) / 8u;
+    \\    uint part = tgid / groups;
+    \\    uint local_group = tgid - part * groups;
+    \\    device const float* w = part == 0 ? wa : wb;
+    \\    device float* out = part == 0 ? outa : outb;
+    \\    uint row = local_group * 8 + warp;
+    \\    float acc = 0.0f;
+    \\    if (row < pc.n) {
+    \\        device const float* wr = w + row * pc.k;
+    \\        for (uint kk = lane; kk < pc.k; kk += 32) acc += x[kk] * wr[kk];
     \\    }
     \\    for (uint stride = 16; stride > 0; stride >>= 1) acc += simd_shuffle_down(acc, stride);
     \\    if (lane == 0 && row < pc.n) out[row] = acc;
@@ -1719,7 +1847,11 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
     const pipeline_gemv_bf16_fused_gelu = makePipeline(device, library, "gemv_bf16_fused_gelu") orelse return null;
     const pipeline_gemv_f16_fused = makePipeline(device, library, "gemv_f16_fused") orelse return null;
     const pipeline_gemv_qkv_bf16 = makePipeline(device, library, "gemv_qkv_bf16") orelse return null;
+    const pipeline_gemv_qkv_f32 = makePipeline(device, library, "gemv_qkv_f32") orelse return null;
+    const pipeline_gemv_qkv_f16 = makePipeline(device, library, "gemv_qkv_f16") orelse return null;
     const pipeline_gemv2_bf16 = makePipeline(device, library, "gemv2_bf16") orelse return null;
+    const pipeline_gemv2_f32 = makePipeline(device, library, "gemv2_f32") orelse return null;
+    const pipeline_gemv2_f16 = makePipeline(device, library, "gemv2_f16") orelse return null;
     const pipeline_qk_rms_rope = makePipeline(device, library, "qk_rms_rope_neox") orelse return null;
     const pipeline_attn1_gqa = makePipeline(device, library, "attn1_gqa_fused") orelse return null;
     const pipeline_attn_prefill_gqa = makePipeline(device, library, "attn_prefill_gqa") orelse return null;
@@ -1769,7 +1901,11 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
         .pipeline_gemv_bf16_fused_gelu = pipeline_gemv_bf16_fused_gelu,
         .pipeline_gemv_f16_fused = pipeline_gemv_f16_fused,
         .pipeline_gemv_qkv_bf16 = pipeline_gemv_qkv_bf16,
+        .pipeline_gemv_qkv_f32 = pipeline_gemv_qkv_f32,
+        .pipeline_gemv_qkv_f16 = pipeline_gemv_qkv_f16,
         .pipeline_gemv2_bf16 = pipeline_gemv2_bf16,
+        .pipeline_gemv2_f32 = pipeline_gemv2_f32,
+        .pipeline_gemv2_f16 = pipeline_gemv2_f16,
         .pipeline_qk_rms_rope = pipeline_qk_rms_rope,
         .pipeline_attn1_gqa = pipeline_attn1_gqa,
         .pipeline_attn_prefill_gqa = pipeline_attn_prefill_gqa,
@@ -2551,9 +2687,14 @@ fn graphRopeNeoX(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xof
     barrier(enc);
 }
 
-fn graphGemvBf16Fused(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xoff: usize, weight: MetalBuf, outoff: usize, bias: MetalBuf, residual_off: usize, rows: usize, cols: usize, flags: u32) void {
+fn graphGemvBf16Fused(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xoff: usize, weight: MetalBuf, outoff: usize, bias: MetalBuf, residual_off: usize, rows: usize, cols: usize, flags: u32, kind: u32) void {
     var pc = GemvFusedParams{ .n = @intCast(rows), .k = @intCast(cols), .flags = flags };
-    enc.setComputePipelineState(g.pipeline_gemv_bf16_fused);
+    const pipe = switch (kind) {
+        0 => g.pipeline_gemv_fused,
+        1 => g.pipeline_gemv_bf16_fused,
+        else => g.pipeline_gemv_f16_fused,
+    };
+    enc.setComputePipelineState(pipe);
     enc.setBuffer(scratch.buffer, xoff, 0);
     enc.setBuffer(weight.buffer, 0, 1);
     enc.setBuffer(scratch.buffer, outoff, 2);
@@ -2830,9 +2971,14 @@ pub fn writeBufferRegion(h: BufferHandle, dst_offset: usize, bytes: []const u8) 
     return true;
 }
 
-fn graphGemvQkvBf16(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xoff: usize, wq: MetalBuf, wk: MetalBuf, wv: MetalBuf, qoutoff: usize, kbuf: MetalBuf, koutoff: usize, vbuf: MetalBuf, voutoff: usize, qn: usize, kn: usize, vn: usize, cols: usize) void {
+fn graphGemvQkvBf16(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xoff: usize, wq: MetalBuf, wk: MetalBuf, wv: MetalBuf, qoutoff: usize, kbuf: MetalBuf, koutoff: usize, vbuf: MetalBuf, voutoff: usize, qn: usize, kn: usize, vn: usize, cols: usize, kind: u32) void {
     var pc = QkvGemvParams{ .qn = @intCast(qn), .kn = @intCast(kn), .vn = @intCast(vn), .k = @intCast(cols) };
-    enc.setComputePipelineState(g.pipeline_gemv_qkv_bf16);
+    const pipe = switch (kind) {
+        0 => g.pipeline_gemv_qkv_f32,
+        1 => g.pipeline_gemv_qkv_bf16,
+        else => g.pipeline_gemv_qkv_f16,
+    };
+    enc.setComputePipelineState(pipe);
     enc.setBuffer(scratch.buffer, xoff, 0);
     enc.setBuffer(wq.buffer, 0, 1);
     enc.setBuffer(wk.buffer, 0, 2);
@@ -2846,9 +2992,14 @@ fn graphGemvQkvBf16(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, 
     barrier(enc);
 }
 
-fn graphGemv2Bf16(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xoff: usize, wa: MetalBuf, wb: MetalBuf, outaoff: usize, outboff: usize, rows: usize, cols: usize) void {
+fn graphGemv2Bf16(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xoff: usize, wa: MetalBuf, wb: MetalBuf, outaoff: usize, outboff: usize, rows: usize, cols: usize, kind: u32) void {
     var pc = GemvParams{ .n = @intCast(rows), .k = @intCast(cols) };
-    enc.setComputePipelineState(g.pipeline_gemv2_bf16);
+    const pipe = switch (kind) {
+        0 => g.pipeline_gemv2_f32,
+        1 => g.pipeline_gemv2_bf16,
+        else => g.pipeline_gemv2_f16,
+    };
+    enc.setComputePipelineState(pipe);
     enc.setBuffer(scratch.buffer, xoff, 0);
     enc.setBuffer(wa.buffer, 0, 1);
     enc.setBuffer(wb.buffer, 0, 2);
@@ -3197,7 +3348,7 @@ pub const QwenDecoderGraphLayer = struct {
 /// Run the Qwen audio transformer encoder and output projection as one Metal graph.
 /// Convolutional frontend/token projection remains on the CPU; `x` is the
 /// projected transformer input and `out` receives hidden-size audio embeddings.
-pub fn qwenAudioEncoderBf16(
+pub fn qwenAudioEncoderGraph(
     alloc: std.mem.Allocator,
     x: []const f32,
     layers: []const QwenAudioEncoderGraphLayer,
@@ -3214,8 +3365,13 @@ pub fn qwenAudioEncoderBf16(
     pdim: usize,
     out_d: usize,
     window_tokens: usize,
-    out: []f32,
+    out: []f32,    wkind: u32,
 ) bool {
+    const gemmFn: *const fn (*MTLComputeCommandEncoder, *Gpu, MetalBuf, usize, MetalBuf, usize, usize, usize, usize) void = switch (wkind) {
+        0 => graphGemm,
+        1 => graphGemmBf16,
+        else => graphGemmF16,
+    };
     if (!supported or layers.len == 0 or ntok == 0 or x.len != ntok * d or out.len != ntok * out_d or heads == 0 or d % heads != 0) return false;
     const dh = d / heads;
     if (dh == 0 or dh > 256) return false;
@@ -3297,11 +3453,11 @@ pub fn qwenAudioEncoderBf16(
         const fc2b = biasBuf(g, layer.fc2_b, d, zero) orelse return false;
 
         graphLn(enc, g, scratch, xoff, hoff, ln1w, ln1b, &npc);
-        graphGemmBf16(enc, g, scratch, hoff, qw, qoff, ntok, d, d);
+        gemmFn(enc, g, scratch, hoff, qw, qoff, ntok, d, d);
         graphBias(enc, g, scratch, qoff, qb, ntok, d);
-        graphGemmBf16(enc, g, scratch, hoff, kw, koff, ntok, d, d);
+        gemmFn(enc, g, scratch, hoff, kw, koff, ntok, d, d);
         graphBias(enc, g, scratch, koff, kb, ntok, d);
-        graphGemmBf16(enc, g, scratch, hoff, vw, voff, ntok, d, d);
+        gemmFn(enc, g, scratch, hoff, vw, voff, ntok, d, d);
         graphBias(enc, g, scratch, voff, vb, ntok, d);
         var ws: usize = 0;
         while (ws < ntok) {
@@ -3310,23 +3466,23 @@ pub fn qwenAudioEncoderBf16(
             graphAttnFullGqa(enc, g, scratch, qoff + rowoff, koff + rowoff, voff + rowoff, scoreoff, attoff + rowoff, wlen, d, heads, dh);
             ws += wlen;
         }
-        graphGemmBf16(enc, g, scratch, attoff, ow, tmpoff, ntok, d, d);
+        gemmFn(enc, g, scratch, attoff, ow, tmpoff, ntok, d, d);
         graphBias(enc, g, scratch, tmpoff, ob, ntok, d);
         graphElement(enc, g.pipeline_add, scratch, xoff, tmpoff, ntok, d, ntok * d);
 
         graphLn(enc, g, scratch, xoff, hoff, ln2w, ln2b, &npc);
-        graphGemmBf16(enc, g, scratch, hoff, fc1w, foff, ntok, d, ff);
+        gemmFn(enc, g, scratch, hoff, fc1w, foff, ntok, d, ff);
         graphBias(enc, g, scratch, foff, fc1b, ntok, ff);
         graphElement(enc, g.pipeline_gelu, scratch, foff, foff, ntok, ff, ntok * ff);
-        graphGemmBf16(enc, g, scratch, foff, fc2w, tmpoff, ntok, ff, d);
+        gemmFn(enc, g, scratch, foff, fc2w, tmpoff, ntok, ff, d);
         graphBias(enc, g, scratch, tmpoff, fc2b, ntok, d);
         graphElement(enc, g.pipeline_add, scratch, xoff, tmpoff, ntok, d, ntok * d);
     }
     graphLn(enc, g, scratch, xoff, hoff, lpw, lpb, &npc);
-    graphGemmBf16(enc, g, scratch, hoff, p1w, midoff, ntok, d, pdim);
+    gemmFn(enc, g, scratch, hoff, p1w, midoff, ntok, d, pdim);
     graphBias(enc, g, scratch, midoff, p1b, ntok, pdim);
     graphElement(enc, g.pipeline_gelu, scratch, midoff, midoff, ntok, pdim, ntok * pdim);
-    graphGemmBf16(enc, g, scratch, midoff, p2w, outoff, ntok, pdim, out_d);
+    gemmFn(enc, g, scratch, midoff, p2w, outoff, ntok, pdim, out_d);
     graphBias(enc, g, scratch, outoff, p2b, ntok, out_d);
     enc.endEncoding();
     cb.commit();
@@ -3338,7 +3494,7 @@ pub fn qwenAudioEncoderBf16(
 
 /// Run a Qwen-style causal transformer prefill as one Metal command graph.
 /// `x` is updated in place and the GPU/CPU KV cache prefix is populated.
-pub fn qwenPrefillBf16(
+pub fn qwenPrefillGraph(
     alloc: std.mem.Allocator,
     x: []f32,
     layers: []const QwenDecoderGraphLayer,
@@ -3354,8 +3510,13 @@ pub fn qwenPrefillBf16(
     ff: usize,
     cos_bytes: []const u8,
     sin_bytes: []const u8,
-    eps: f32,
+    eps: f32,    wkind: u32,
 ) bool {
+    const gemmFn: *const fn (*MTLComputeCommandEncoder, *Gpu, MetalBuf, usize, MetalBuf, usize, usize, usize, usize) void = switch (wkind) {
+        0 => graphGemm,
+        1 => graphGemmBf16,
+        else => graphGemmF16,
+    };
     if (!supported or layers.len == 0 or seq == 0 or seq > max_pos or x.len != seq * d or q_heads == 0 or kv_heads == 0 or q_heads % kv_heads != 0) return false;
     if (hd == 0 or hd > 256 or hd % 2 != 0) return false;
     const q_dim = q_heads * hd;
@@ -3421,9 +3582,9 @@ pub fn qwenPrefillBf16(
         const cache_v = li * max_pos * kv_dim * 4;
 
         graphRmsNorm(enc, g, scratch, xoff, hoff, lin, &npc);
-        graphGemmBf16(enc, g, scratch, hoff, qw, qoff, seq, d, q_dim);
-        graphGemmBf16(enc, g, scratch, hoff, kw, koff, seq, d, kv_dim);
-        graphGemmBf16(enc, g, scratch, hoff, vw, voff, seq, d, kv_dim);
+        gemmFn(enc, g, scratch, hoff, qw, qoff, seq, d, q_dim);
+        gemmFn(enc, g, scratch, hoff, kw, koff, seq, d, kv_dim);
+        gemmFn(enc, g, scratch, hoff, vw, voff, seq, d, kv_dim);
         graphRmsNorm(enc, g, scratch, qoff, qoff, qnw, &qnpc);
         graphRmsNorm(enc, g, scratch, koff, koff, knw, &knpc);
         graphRopeNeoX(enc, g, scratch, qoff, cosb, sinb, seq, q_dim, q_heads, hd, hd, 0);
@@ -3431,14 +3592,14 @@ pub fn qwenPrefillBf16(
         graphCopyToBuffer(enc, g, scratch, koff, selfkb, cache_k, seq * kv_dim);
         graphCopyToBuffer(enc, g, scratch, voff, selfvb, cache_v, seq * kv_dim);
         graphAttnPrefillGqa(enc, g, scratch, qoff, koff, voff, scoreoff, attoff, seq, kv_dim, q_heads, hd);
-        graphGemmBf16(enc, g, scratch, attoff, ow, tmpoff, seq, q_dim, d);
+        gemmFn(enc, g, scratch, attoff, ow, tmpoff, seq, q_dim, d);
         graphElement(enc, g.pipeline_add, scratch, xoff, tmpoff, seq, d, seq * d);
 
         graphRmsNorm(enc, g, scratch, xoff, hoff, lpw, &npc);
-        graphGemmBf16(enc, g, scratch, hoff, gatew, gateoff, seq, d, ff);
-        graphGemmBf16(enc, g, scratch, hoff, upw, upoff, seq, d, ff);
+        gemmFn(enc, g, scratch, hoff, gatew, gateoff, seq, d, ff);
+        gemmFn(enc, g, scratch, hoff, upw, upoff, seq, d, ff);
         graphSwiglu(enc, g, scratch, gateoff, upoff, gateoff, seq * ff);
-        graphGemmBf16(enc, g, scratch, gateoff, downw, tmpoff, seq, ff, d);
+        gemmFn(enc, g, scratch, gateoff, downw, tmpoff, seq, ff, d);
         graphElement(enc, g.pipeline_add, scratch, xoff, tmpoff, seq, d, seq * d);
     }
     enc.endEncoding();
@@ -3458,7 +3619,7 @@ pub fn qwenPrefillBf16(
 
 /// Run one Qwen-style decoder token step as a single Metal command graph.
 /// Weights are BF16 row-major [out,in]; activations and KV cache are f32.
-pub fn qwenDecoderStepBf16(
+pub fn qwenDecoderStepGraph(
     alloc: std.mem.Allocator,
     x_input: []const f32,
     layers: []const QwenDecoderGraphLayer,
@@ -3477,14 +3638,14 @@ pub fn qwenDecoderStepBf16(
     cos_bytes: []const u8,
     sin_bytes: []const u8,
     eps: f32,
-    logits: []f32,
+    logits: []f32,    wkind: u32,
 ) bool {
     if (!supported or layers.len == 0 or x_input.len != d or pos >= max_pos or q_heads == 0 or kv_heads == 0 or q_heads % kv_heads != 0) return false;
     if (hd == 0 or hd > 256 or hd % 2 != 0 or q_heads * hd == 0) return false;
     const q_dim = q_heads * hd;
     const kv_dim = kv_heads * hd;
     const vocab = logits.len;
-    if (vocab == 0 or head_w.len != vocab * d * 2) return false;
+    if (vocab == 0 or head_w.len != vocab * d * (if (wkind == 0) @as(usize, 4) else 2)) return false;
     if (self_k_host.len != layers.len * max_pos * kv_dim or self_v_host.len != self_k_host.len) return false;
     if (gpu_buffers.self_k.size != self_k_host.len * 4 or gpu_buffers.self_v.size != self_k_host.len * 4) return false;
     const half = hd / 2;
@@ -3560,18 +3721,18 @@ pub fn qwenDecoderStepBf16(
         const cur_selfk = layer_selfk + pos * kv_dim * 4;
         const cur_selfv = layer_selfv + pos * kv_dim * 4;
         graphRmsNorm(enc, g, scratch, xoff, hoff, lin, &npc);
-        graphGemvQkvBf16(enc, g, scratch, hoff, qw, kw, vw, qoff, selfkb, cur_selfk, selfvb, cur_selfv, q_dim, kv_dim, kv_dim, d);
+        graphGemvQkvBf16(enc, g, scratch, hoff, qw, kw, vw, qoff, selfkb, cur_selfk, selfvb, cur_selfv, q_dim, kv_dim, kv_dim, d, wkind);
         graphQkRmsRope(enc, g, scratch, qoff, selfkb, cur_selfk, qnw, knw, cosb, sinb, q_heads, kv_heads, hd, pos, eps);
         graphAttn1Gqa(enc, g, scratch, qoff, selfkb, layer_selfk, selfvb, layer_selfv, scoreoff, attoff, pos + 1, kv_dim, q_heads, hd);
-        graphGemvBf16Fused(enc, g, scratch, attoff, ow, xoff, zero, xoff, d, q_dim, 2);
+        graphGemvBf16Fused(enc, g, scratch, attoff, ow, xoff, zero, xoff, d, q_dim, 2, wkind);
 
         graphRmsNorm(enc, g, scratch, xoff, hoff, lpw, &npc);
-        graphGemv2Bf16(enc, g, scratch, hoff, gatew, upw, gateoff, upoff, ff, d);
+        graphGemv2Bf16(enc, g, scratch, hoff, gatew, upw, gateoff, upoff, ff, d, wkind);
         graphSwiglu(enc, g, scratch, gateoff, upoff, actoff, ff);
-        graphGemvBf16Fused(enc, g, scratch, actoff, downw, xoff, zero, xoff, d, ff, 2);
+        graphGemvBf16Fused(enc, g, scratch, actoff, downw, xoff, zero, xoff, d, ff, 2, wkind);
     }
     graphRmsNorm(enc, g, scratch, xoff, hoff, finalw, &npc);
-    graphGemvBf16Fused(enc, g, scratch, hoff, headb, logitoff, zero, logitoff, vocab, d, 0);
+    graphGemvBf16Fused(enc, g, scratch, hoff, headb, logitoff, zero, logitoff, vocab, d, 0, wkind);
     enc.endEncoding();
     cb.commit();
     cb.waitUntilCompleted();
@@ -4186,24 +4347,24 @@ pub fn cohereDecoderStepBf16(
         const layer_crossv = li * cross_len * q_dim * 4;
 
         graphRmsNorm(enc, g, scratch, xoff, hoff, snw, &npc);
-        graphGemvQkvBf16(enc, g, scratch, hoff, qw, kw, vw, qoff, selfkb, cur_selfk, selfvb, cur_selfv, q_dim, kv_dim, kv_dim, d);
+        graphGemvQkvBf16(enc, g, scratch, hoff, qw, kw, vw, qoff, selfkb, cur_selfk, selfvb, cur_selfv, q_dim, kv_dim, kv_dim, d, 1);
         graphQkRmsRope(enc, g, scratch, qoff, selfkb, cur_selfk, qnw, knw, cosb, sinb, q_heads, kv_heads, hd, pos, eps);
         graphAttn1Gqa(enc, g, scratch, qoff, selfkb, layer_selfk, selfvb, layer_selfv, scoreoff, attoff, pos + 1, kv_dim, q_heads, hd);
-        graphGemvBf16Fused(enc, g, scratch, attoff, ow, xoff, zero, xoff, d, q_dim, 2);
+        graphGemvBf16Fused(enc, g, scratch, attoff, ow, xoff, zero, xoff, d, q_dim, 2, 1);
 
         graphRmsNorm(enc, g, scratch, xoff, hoff, cnw, &npc);
-        graphGemvBf16Fused(enc, g, scratch, hoff, cqw, qoff, zero, qoff, q_dim, d, 0);
+        graphGemvBf16Fused(enc, g, scratch, hoff, cqw, qoff, zero, qoff, q_dim, d, 0, 1);
         graphRmsNorm(enc, g, scratch, qoff, qoff, cqnw, &head_pc);
         graphAttn1Gqa(enc, g, scratch, qoff, crosskb, layer_crossk, crossvb, layer_crossv, scoreoff, attoff, cross_len, q_dim, q_heads, hd);
-        graphGemvBf16Fused(enc, g, scratch, attoff, cow, xoff, zero, xoff, d, q_dim, 2);
+        graphGemvBf16Fused(enc, g, scratch, attoff, cow, xoff, zero, xoff, d, q_dim, 2, 1);
 
         graphRmsNorm(enc, g, scratch, xoff, hoff, fnw, &npc);
-        graphGemv2Bf16(enc, g, scratch, hoff, gatew, upw, gateoff, upoff, ff, d);
+        graphGemv2Bf16(enc, g, scratch, hoff, gatew, upw, gateoff, upoff, ff, d, 1);
         graphSwiglu(enc, g, scratch, gateoff, upoff, actoff, ff);
-        graphGemvBf16Fused(enc, g, scratch, actoff, downw, xoff, zero, xoff, d, ff, 2);
+        graphGemvBf16Fused(enc, g, scratch, actoff, downw, xoff, zero, xoff, d, ff, 2, 1);
     }
     graphRmsNorm(enc, g, scratch, xoff, hoff, finalw, &npc);
-    graphGemvBf16Fused(enc, g, scratch, hoff, headb, logitoff, zero, logitoff, vocab, d, 0);
+    graphGemvBf16Fused(enc, g, scratch, hoff, headb, logitoff, zero, logitoff, vocab, d, 0, 1);
     enc.endEncoding();
     cb.commit();
     cb.waitUntilCompleted();
