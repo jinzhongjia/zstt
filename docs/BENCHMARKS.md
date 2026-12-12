@@ -53,6 +53,8 @@ Cohere Transcribe 2.0 nano graph validation (BF16 HF weights, `asr_en.wav`, exac
 
 Nemotron 3.5 ASR streaming-0.6b encoder-graph validation (`asr_en.wav` and `asr_zh.wav`, exact transcript match in both): three repeated transcriptions in one persistent `serve` process measured 2.89 s total with Metal versus 4.03 s with `--no-gpu` on the stock f32 HF weights, and 2.35 s versus 6.16 s on a BF16 zpack conversion of the same weights.
 
+Graph dtype coverage (all exact Metal/CPU transcript matches, `--debug` shows no graph fallbacks): Whisper large-v3-turbo now runs its graphs on its stock F16 weights (cold CLI 2.66 s wall vs 6.67 s when the graphs were bypassed at the dtype check), and every graph family also accepts f32 and F16/BF16 zpack conversions of the same weights. Moonshine streaming's encoder (embedder frontend + sliding-window attention) runs as a graph too; its cold CLI time on `asr_en.wav` is ~0.47 s. Quantized weights use dequantize-on-the-fly Metal GEMM/GEMV kernels at op level: Whisper Q8_0 GGUF measured 3.19 s wall vs 4.17 s CPU on `asr_en.wav` with an identical transcript. Use `tools/gpu_parity.py` to re-check parity and graph engagement per model.
+
 ## Cohere / Qwen timings (en sample, 4 threads, wall time)
 
 | Model | CPU (`--no-gpu`) | GPU auto |
