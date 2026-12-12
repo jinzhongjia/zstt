@@ -898,11 +898,11 @@ const shader_source: [:0]const u8 =
     \\    uint hd = pc.n;
     \\    float i_gate = 1.0f / (1.0f + exp(-gates[gid]));
     \\    float f_gate = 1.0f / (1.0f + exp(-gates[hd + gid]));
-    \\    float g_gate = tanh(gates[2u * hd + gid]);
+    \\    float g_gate = tanh(clamp(gates[2u * hd + gid], -20.0f, 20.0f));
     \\    float o_gate = 1.0f / (1.0f + exp(-gates[3u * hd + gid]));
     \\    float c_new = f_gate * cstate[gid] + i_gate * g_gate;
     \\    cstate[gid] = c_new;
-    \\    hstate[gid] = o_gate * tanh(c_new);
+    \\    hstate[gid] = o_gate * tanh(clamp(c_new, -20.0f, 20.0f));
     \\}
     \\
     \\kernel void add_relu(
@@ -1156,7 +1156,7 @@ const shader_source: [:0]const u8 =
     \\    uint j = gid % pc.hd;
     \\    float a = y[i * 3u * pc.hd + j];
     \\    float b = y[i * 3u * pc.hd + pc.hd + j];
-    \\    z[gid] = b * tanh(a);
+    \\    z[gid] = b * tanh(clamp(a, -20.0f, 20.0f));
     \\    g[gid] = y[i * 3u * pc.hd + 2u * pc.hd + j];
     \\}
     \\
@@ -6848,6 +6848,97 @@ test "metal bf16 gemv and batch match cpu reference" {
                 for (0..k) |j| acc += x[j] * bf16Dec(raws[i][r * k + j]);
                 try std.testing.expectApproxEqAbs(acc, jobs[i].out[r], 1e-3 + 1e-3 * @abs(acc));
             }
+        }
+    }
+}
+
+
+test "metal f16 gemm small-n matches cpu reference" {
+    const alloc = std.testing.allocator;
+    if (!gpuReady(alloc)) return;
+    const dt = struct {
+        fn f32ToF16(f: f32) u16 {
+            const bits: u32 = @bitCast(f);
+            const sign: u16 = @as(u16, @intCast((bits >> 16) & 0x8000));
+            const exp = @as(i32, @intCast((bits >> 23) & 0xFF)) - 112;
+            const frac = bits & 0x7FFFFF;
+            if (exp >= 31) return sign | 0x7C00;
+            if (exp <= 0) {
+                if (exp < -10) return sign;
+                var m = frac | 0x800000;
+                const shift: u5 = @intCast(14 - exp);
+                const lsb = (m >> shift) & 1;
+                const rem = m & ((@as(u32, 1) << shift) - 1);
+                const half: u32 = @as(u32, 1) << (shift - 1);
+                m >>= shift;
+                if (rem > half or (rem == half and lsb != 0)) m += 1;
+                return sign | @as(u16, @intCast(m));
+            }
+            var m = frac >> 13;
+            const rem = frac & 0x1FFF;
+            if (rem > 0x1000 or (rem == 0x1000 and (m & 1) != 0)) m += 1;
+            if (m >= 0x400) {
+                if (exp + 1 >= 31) return sign | 0x7C00;
+                return sign | @as(u16, @intCast(@as(u16, @intCast(exp + 1)) << 10));
+            }
+            return sign | (@as(u16, @intCast(exp)) << 10) | @as(u16, @intCast(m));
+        }
+        fn f16ToF32(h: u16) f32 {
+            const sign: u32 = @as(u32, h & 0x8000) << 16;
+            const exp = (h >> 10) & 0x1F;
+            const frac: u32 = h & 0x03FF;
+            var bits: u32 = undefined;
+            if (exp == 0) {
+                if (frac == 0) {
+                    bits = sign;
+                } else {
+                    var e: i32 = 1;
+                    var f: u32 = frac;
+                    while ((f & 0x0400) == 0) {
+                        f <<= 1;
+                        e -= 1;
+                    }
+                    f &= 0x03FF;
+                    bits = sign | @as(u32, @intCast(127 - 15 + e)) << 23 | (f << 13);
+                }
+            } else if (exp == 31) {
+                bits = sign | 0x7F800000 | (frac << 13);
+            } else {
+                bits = sign | (@as(u32, @intCast(@as(i32, exp) - 15 + 127))) << 23 | (frac << 13);
+            }
+            return @bitCast(bits);
+        }
+    };
+    const m: usize = 749;
+    const k: usize = 144;
+    const n: usize = 192;
+    const a = try alloc.alloc(f32, m * k);
+    defer alloc.free(a);
+    for (a, 0..) |*v, idx| v.* = @sin(@as(f32, @floatFromInt(idx % 977)) * 0.37) * 0.7;
+    const wf = try alloc.alloc(f32, n * k);
+    defer alloc.free(wf);
+    for (wf, 0..) |*v, idx| v.* = @cos(@as(f32, @floatFromInt(idx % 613)) * 0.19) * 0.3;
+    const wb = try alloc.alloc(u16, n * k);
+    defer alloc.free(wb);
+    for (wf, 0..) |*v, idx| wb[idx] = dt.f32ToF16(v.*);
+    const got = try alloc.alloc(f32, m * n);
+    defer alloc.free(got);
+    @memset(got, 0);
+    const g = getGpu(alloc) orelse return error.SkipZigTest;
+    lockGpu();
+    defer unlockGpu();
+    const bw = getWeightBuffer(g, std.mem.sliceAsBytes(wb)) orelse return error.SkipZigTest;
+    const ba = getBuffer(g, &g.cache_a, a.len * 4) orelse return error.SkipZigTest;
+    const bc = getBuffer(g, &g.cache_c, got.len * 4) orelse return error.SkipZigTest;
+    @memcpy(ba.mapped[0 .. a.len * 4], std.mem.sliceAsBytes(a));
+    var pc = GemmParams{ .m = @intCast(m), .n = @intCast(n), .k = @intCast(k) };
+    try std.testing.expect(runCompute(g, g.pipeline_f16, ba, bw, bc, std.mem.asBytes(&pc), (n + 63) / 64, (m + 63) / 64, 16, 16));
+    @memcpy(std.mem.sliceAsBytes(got), bc.mapped[0 .. got.len * 4]);
+    for (0..m) |i| {
+        for (0..n) |j| {
+            var acc: f32 = 0;
+            for (0..k) |kk| acc += a[i * k + kk] * dt.f16ToF32(wb[j * k + kk]);
+            try std.testing.expectApproxEqAbs(acc, got[i * n + j], 1e-3 + 1e-3 * @abs(acc));
         }
     }
 }
