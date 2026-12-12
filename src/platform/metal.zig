@@ -313,6 +313,19 @@ const Gpu = struct {
     pipeline_attn_window: *MTLComputePipelineState,
     pipeline_lstm_gates: *MTLComputePipelineState,
     pipeline_add_relu: *MTLComputePipelineState,
+    pipeline_glu_transpose_pad: *MTLComputePipelineState,
+    pipeline_dwconv_fused_zip: *MTLComputePipelineState,
+    pipeline_unpack_qk_pos: *MTLComputePipelineState,
+    pipeline_attn_pos_add: *MTLComputePipelineState,
+    pipeline_attn_mask_softmax: *MTLComputePipelineState,
+    pipeline_unpack_heads: *MTLComputePipelineState,
+    pipeline_unpack_heads_t: *MTLComputePipelineState,
+    pipeline_pack_heads: *MTLComputePipelineState,
+    pipeline_pack_heads_mul: *MTLComputePipelineState,
+    pipeline_nonlin_split: *MTLComputePipelineState,
+    pipeline_bypass_blend: *MTLComputePipelineState,
+    pipeline_bias_norm: *MTLComputePipelineState,
+    pipeline_swoosh: *MTLComputePipelineState,
     cache_dyn: std.AutoHashMap(usize, MetalBuf),
     cache_session: std.AutoHashMap(usize, MetalBuf),
     graph_scratch: ?MetalBuf = null,
@@ -901,6 +914,303 @@ const shader_source: [:0]const u8 =
     \\) {
     \\    if (gid >= pc.n) return;
     \\    out[gid] = max(a[gid] + b[gid], 0.0f);
+    \\}
+    \\
+
+    \\struct ZipDwParams { uint c; uint t; uint len; uint left_pad; uint chunk; uint ksz; uint causal_k; };
+    \\struct ZipAttnParams { uint t; uint heads; uint q; uint p; uint phd; uint in_dim; uint pos_len; };
+    \\struct ZipMaskParams { uint t; uint chunk; uint left_chunks; };
+    \\struct ZipHeadsParams { uint t; uint cols; uint heads; uint hd; };
+    \\struct ZipBiasNormParams { uint rows; uint dim; float log_scale; };
+    \\struct ZipSwooshParams { uint n; float shift; float sub; };
+    \\struct ZipConvPadParams { uint t; uint c; uint len; uint left_pad; };
+    \\
+    \\kernel void glu_transpose_pad(
+    \\    device const float* inp [[buffer(0)]],
+    \\    device float* out [[buffer(1)]],
+    \\    constant ZipConvPadParams& pc [[buffer(2)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint total = pc.c * pc.len;
+    \\    if (gid >= total) return;
+    \\    uint ch = gid / pc.len;
+    \\    uint pos = gid % pc.len;
+    \\    float v = 0.0f;
+    \\    if (pos >= pc.left_pad && pos < pc.left_pad + pc.t) {
+    \\        uint t = pos - pc.left_pad;
+    \\        float a = inp[t * 2u * pc.c + ch];
+    \\        float g = inp[t * 2u * pc.c + pc.c + ch];
+    \\        v = a / (1.0f + exp(-g));
+    \\    }
+    \\    out[gid] = v;
+    \\}
+    \\
+    \\kernel void dwconv_fused_zip(
+    \\    device const float* xc [[buffer(0)]],
+    \\    device const float* causal_w [[buffer(1)]],
+    \\    device const float* causal_b [[buffer(2)]],
+    \\    device const float* chunk_w [[buffer(3)]],
+    \\    device const float* chunk_b [[buffer(4)]],
+    \\    device const float* chunk_scale [[buffer(5)]],
+    \\    device float* out [[buffer(6)]],
+    \\    constant ZipDwParams& pc [[buffer(7)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint total = pc.c * pc.t;
+    \\    if (gid >= total) return;
+    \\    uint ch = gid / pc.t;
+    \\    uint i = gid % pc.t;
+    \\    device const float* xrow = xc + ch * pc.len;
+    \\    float acc_c = causal_b[ch];
+    \\    device const float* cw = causal_w + ch * pc.causal_k;
+    \\    for (uint ki = 0; ki < pc.causal_k; ki++) acc_c += cw[ki] * xrow[i + ki];
+    \\    uint base = (i / pc.chunk) * pc.chunk;
+    \\    uint i_rel = i - base;
+    \\    uint ki_lo = (pc.left_pad > i_rel) ? (pc.left_pad - i_rel) : 0u;
+    \\    int vv = int(pc.left_pad) + int(pc.chunk) - int(i_rel);
+    \\    uint ki_hi = min(pc.ksz, uint(max(vv, 0)));
+    \\    float acc_k = chunk_b[ch];
+    \\    device const float* kw = chunk_w + ch * pc.ksz;
+    \\    uint xbase = pc.left_pad + base;
+    \\    for (uint ki = ki_lo; ki < ki_hi; ki++) {
+    \\        acc_k += kw[ki] * xrow[xbase + (i_rel + ki - pc.left_pad)];
+    \\    }
+    \\    float sc = 1.0f;
+    \\    if (pc.chunk < pc.ksz) {
+    \\        sc += chunk_scale[ch * pc.ksz + i_rel];
+    \\        sc += chunk_scale[(pc.c + ch) * pc.ksz + (pc.ksz - pc.chunk + i_rel)];
+    \\    } else {
+    \\        if (i_rel < pc.ksz) sc += chunk_scale[ch * pc.ksz + i_rel];
+    \\        if (i_rel >= pc.chunk - pc.ksz) sc += chunk_scale[(pc.c + ch) * pc.ksz + (i_rel - (pc.chunk - pc.ksz))];
+    \\    }
+    \\    out[gid] = acc_c + acc_k * sc;
+    \\}
+    \\
+    \\kernel void unpack_qk_pos(
+    \\    device const float* proj [[buffer(0)]],
+    \\    device float* qpack [[buffer(1)]],
+    \\    device float* kpack [[buffer(2)]],
+    \\    device float* qpos [[buffer(3)]],
+    \\    constant ZipAttnParams& pc [[buffer(4)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint total = pc.t * pc.in_dim;
+    \\    if (gid >= total) return;
+    \\    uint t = gid / pc.in_dim;
+    \\    uint col = gid % pc.in_dim;
+    \\    float v = proj[gid];
+    \\    if (col < pc.q) {
+    \\        uint h = col / (pc.q / pc.heads);
+    \\        qpack[h * pc.t * (pc.q / pc.heads) + t * (pc.q / pc.heads) + (col % (pc.q / pc.heads))] = v;
+    \\    } else if (col < 2u * pc.q) {
+    \\        uint c2 = col - pc.q;
+    \\        uint h = c2 / (pc.q / pc.heads);
+    \\        kpack[h * pc.t * (pc.q / pc.heads) + t * (pc.q / pc.heads) + (c2 % (pc.q / pc.heads))] = v;
+    \\    } else {
+    \\        qpos[t * pc.p + (col - 2u * pc.q)] = v;
+    \\    }
+    \\}
+    \\
+    \\kernel void attn_pos_add(
+    \\    device const float* qpos [[buffer(0)]],
+    \\    device const float* pe_proj [[buffer(1)]],
+    \\    device float* scores [[buffer(2)]],
+    \\    constant ZipAttnParams& pc [[buffer(3)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint total = pc.heads * pc.t * pc.t;
+    \\    if (gid >= total) return;
+    \\    uint kk = gid % pc.t;
+    \\    uint tmp = gid / pc.t;
+    \\    uint ti = tmp % pc.t;
+    \\    uint h = tmp / pc.t;
+    \\    uint base = (pc.t - 1u) - ti;
+    \\    float acc = 0.0f;
+    \\    for (uint pd = 0; pd < pc.phd; pd++) {
+    \\        float scale = qpos[ti * pc.p + h * pc.phd + pd];
+    \\        acc += scale * pe_proj[(base + kk) * pc.p + h * pc.phd + pd];
+    \\    }
+    \\    scores[gid] += acc;
+    \\}
+    \\
+    \\kernel void attn_mask_softmax(
+    \\    device float* scores [[buffer(0)]],
+    \\    constant ZipMaskParams& pc [[buffer(1)]],
+    \\    uint2 tgid [[threadgroup_position_in_grid]],
+    \\    uint lid [[thread_index_in_threadgroup]]
+    \\) {
+    \\    threadgroup float red[256];
+    \\    uint ti = tgid.x;
+    \\    uint h = tgid.y;
+    \\    uint t = pc.t;
+    \\    uint cq = ti / pc.chunk;
+    \\    uint lo = (cq > pc.left_chunks) ? (cq - pc.left_chunks) * pc.chunk : 0u;
+    \\    uint hi = min(t, (cq + 1u) * pc.chunk);
+    \\    device float* row = scores + (h * t + ti) * t;
+    \\    float local_max = -INFINITY;
+    \\    for (uint key = lid; key < t; key += 256) {
+    \\        float v = (key >= lo && key < hi) ? row[key] : -1000.0f;
+    \\        row[key] = v;
+    \\        local_max = max(local_max, v);
+    \\    }
+    \\    red[lid] = local_max;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint stride = 128; stride > 0; stride >>= 1) {
+    \\        if (lid < stride) red[lid] = max(red[lid], red[lid + stride]);
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    float mx = red[0];
+    \\    float local_sum = 0.0f;
+    \\    for (uint key = lid; key < t; key += 256) {
+    \\        float e = exp(row[key] - mx);
+    \\        row[key] = e;
+    \\        local_sum += e;
+    \\    }
+    \\    red[lid] = local_sum;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint stride = 128; stride > 0; stride >>= 1) {
+    \\        if (lid < stride) red[lid] += red[lid + stride];
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    float inv_sum = 1.0f / red[0];
+    \\    for (uint key = lid; key < t; key += 256) row[key] *= inv_sum;
+    \\}
+    \\
+    \\kernel void unpack_heads(
+    \\    device const float* inp [[buffer(0)]],
+    \\    device float* out [[buffer(1)]],
+    \\    constant ZipHeadsParams& pc [[buffer(2)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint total = pc.heads * pc.t * pc.hd;
+    \\    if (gid >= total) return;
+    \\    uint hd = pc.hd;
+    \\    uint h = gid / (pc.t * hd);
+    \\    uint rem = gid % (pc.t * hd);
+    \\    uint tt = rem / hd;
+    \\    uint dd = rem % hd;
+    \\    out[gid] = inp[tt * pc.cols + h * hd + dd];
+    \\}
+    \\
+    
+    \\kernel void unpack_heads_t(
+    \\    device const float* inp [[buffer(0)]],
+    \\    device float* out [[buffer(1)]],
+    \\    constant ZipHeadsParams& pc [[buffer(2)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint total = pc.heads * pc.t * pc.hd;
+    \\    if (gid >= total) return;
+    \\    uint hd = pc.hd;
+    \\    uint h = gid / (hd * pc.t);
+    \\    uint rem = gid % (hd * pc.t);
+    \\    uint dd = rem / pc.t;
+    \\    uint tt = rem % pc.t;
+    \\    out[gid] = inp[tt * pc.cols + h * hd + dd];
+    \\}
+    \\
+\\kernel void pack_heads(
+    \\    device const float* inp [[buffer(0)]],
+    \\    device float* out [[buffer(1)]],
+    \\    constant ZipHeadsParams& pc [[buffer(2)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint total = pc.heads * pc.t * pc.hd;
+    \\    if (gid >= total) return;
+    \\    uint hd = pc.hd;
+    \\    uint h = gid / (pc.t * hd);
+    \\    uint rem = gid % (pc.t * hd);
+    \\    uint tt = rem / hd;
+    \\    uint dd = rem % hd;
+    \\    out[tt * pc.cols + h * hd + dd] = inp[gid];
+    \\}
+    \\
+    \\kernel void pack_heads_mul(
+    \\    device const float* inp [[buffer(0)]],
+    \\    device const float* gate [[buffer(1)]],
+    \\    device float* out [[buffer(2)]],
+    \\    constant ZipHeadsParams& pc [[buffer(3)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint total = pc.heads * pc.t * pc.hd;
+    \\    if (gid >= total) return;
+    \\    uint hd = pc.hd;
+    \\    uint h = gid / (pc.t * hd);
+    \\    uint rem = gid % (pc.t * hd);
+    \\    uint tt = rem / hd;
+    \\    uint dd = rem % hd;
+    \\    uint oidx = tt * pc.cols + h * hd + dd;
+    \\    out[oidx] = inp[gid] * gate[oidx];
+    \\}
+    \\
+    \\kernel void nonlin_split(
+    \\    device const float* y [[buffer(0)]],
+    \\    device float* z [[buffer(1)]],
+    \\    device float* g [[buffer(2)]],
+    \\    constant ZipHeadsParams& pc [[buffer(3)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint total = pc.t * pc.hd;
+    \\    if (gid >= total) return;
+    \\    uint i = gid / pc.hd;
+    \\    uint j = gid % pc.hd;
+    \\    float a = y[i * 3u * pc.hd + j];
+    \\    float b = y[i * 3u * pc.hd + pc.hd + j];
+    \\    z[gid] = b * tanh(a);
+    \\    g[gid] = y[i * 3u * pc.hd + 2u * pc.hd + j];
+    \\}
+    \\
+    \\kernel void bypass_blend(
+    \\    device float* dst [[buffer(0)]],
+    \\    device const float* orig [[buffer(1)]],
+    \\    device const float* scale [[buffer(2)]],
+    \\    constant ZipHeadsParams& pc [[buffer(3)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint total = pc.t * pc.cols;
+    \\    if (gid >= total) return;
+    \\    uint j = gid % pc.cols;
+    \\    float o = orig[gid];
+    \\    dst[gid] = o + (dst[gid] - o) * scale[j];
+    \\}
+    \\
+    \\kernel void bias_norm(
+    \\    device float* x [[buffer(0)]],
+    \\    device const float* bias [[buffer(1)]],
+    \\    constant ZipBiasNormParams& pc [[buffer(2)]],
+    \\    uint gid [[threadgroup_position_in_grid]],
+    \\    uint lid [[thread_index_in_threadgroup]]
+    \\) {
+    \\    threadgroup float red[256];
+    \\    uint dim = pc.dim;
+    \\    device float* row = x + gid * dim;
+    \\    float local = 0.0f;
+    \\    for (uint j = lid; j < dim; j += 256) {
+    \\        float dv = row[j] - bias[j];
+    \\        local += dv * dv;
+    \\    }
+    \\    red[lid] = local;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint stride = 128; stride > 0; stride >>= 1) {
+    \\        if (lid < stride) red[lid] += red[lid + stride];
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    float mean = red[0] / float(dim);
+    \\    float scale = exp(pc.log_scale) / sqrt(mean + 1e-20f);
+    \\    for (uint j = lid; j < dim; j += 256) row[j] *= scale;
+    \\}
+    \\
+
+    \\kernel void swoosh(
+    \\    device float* x [[buffer(0)]],
+    \\    constant ZipSwooshParams& pc [[buffer(1)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    if (gid >= pc.n) return;
+    \\    float v = x[gid];
+    \\    float y = v - pc.shift;
+    \\    float m = max(0.0f, y);
+    \\    x[gid] = m + log(1.0f + exp(-abs(y))) - 0.08f * v - pc.sub;
     \\}
     \\
 \\struct GraphParams { uint rows; uint cols; uint heads; uint dh; float scale; float eps; };
@@ -2350,6 +2660,19 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
     const pipeline_attn_window = makePipeline(device, library, "attn_window") orelse return null;
     const pipeline_lstm_gates = makePipeline(device, library, "lstm_gates") orelse return null;
     const pipeline_add_relu = makePipeline(device, library, "add_relu") orelse return null;
+    const pipeline_glu_transpose_pad = makePipeline(device, library, "glu_transpose_pad") orelse return null;
+    const pipeline_dwconv_fused_zip = makePipeline(device, library, "dwconv_fused_zip") orelse return null;
+    const pipeline_unpack_qk_pos = makePipeline(device, library, "unpack_qk_pos") orelse return null;
+    const pipeline_attn_pos_add = makePipeline(device, library, "attn_pos_add") orelse return null;
+    const pipeline_attn_mask_softmax = makePipeline(device, library, "attn_mask_softmax") orelse return null;
+    const pipeline_unpack_heads = makePipeline(device, library, "unpack_heads") orelse return null;
+    const pipeline_unpack_heads_t = makePipeline(device, library, "unpack_heads_t") orelse return null;
+    const pipeline_pack_heads = makePipeline(device, library, "pack_heads") orelse return null;
+    const pipeline_pack_heads_mul = makePipeline(device, library, "pack_heads_mul") orelse return null;
+    const pipeline_nonlin_split = makePipeline(device, library, "nonlin_split") orelse return null;
+    const pipeline_bypass_blend = makePipeline(device, library, "bypass_blend") orelse return null;
+    const pipeline_bias_norm = makePipeline(device, library, "bias_norm") orelse return null;
+    const pipeline_swoosh = makePipeline(device, library, "swoosh") orelse return null;
     return .{
         .device = device,
         .queue = queue,
@@ -2416,6 +2739,19 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
         .pipeline_attn_window = pipeline_attn_window,
         .pipeline_lstm_gates = pipeline_lstm_gates,
         .pipeline_add_relu = pipeline_add_relu,
+        .pipeline_glu_transpose_pad = pipeline_glu_transpose_pad,
+        .pipeline_dwconv_fused_zip = pipeline_dwconv_fused_zip,
+        .pipeline_unpack_qk_pos = pipeline_unpack_qk_pos,
+        .pipeline_attn_pos_add = pipeline_attn_pos_add,
+        .pipeline_attn_mask_softmax = pipeline_attn_mask_softmax,
+        .pipeline_unpack_heads = pipeline_unpack_heads,
+        .pipeline_unpack_heads_t = pipeline_unpack_heads_t,
+        .pipeline_pack_heads = pipeline_pack_heads,
+        .pipeline_pack_heads_mul = pipeline_pack_heads_mul,
+        .pipeline_nonlin_split = pipeline_nonlin_split,
+        .pipeline_bypass_blend = pipeline_bypass_blend,
+        .pipeline_bias_norm = pipeline_bias_norm,
+        .pipeline_swoosh = pipeline_swoosh,
         .cache_a = std.AutoHashMap(usize, MetalBuf).init(alloc),
         .cache_b = std.AutoHashMap(usize, MetalBuf).init(alloc),
         .cache_c = std.AutoHashMap(usize, MetalBuf).init(alloc),
@@ -2913,6 +3249,58 @@ const TiledAttnParams = extern struct {
     dh: u32,
     scale: f32,
     block: u32,
+};
+
+const ZipDwParams = extern struct {
+    c: u32,
+    t: u32,
+    len: u32,
+    left_pad: u32,
+    chunk: u32,
+    ksz: u32,
+    causal_k: u32,
+};
+
+const ZipAttnParams = extern struct {
+    t: u32,
+    heads: u32,
+    q: u32,
+    p: u32,
+    phd: u32,
+    in_dim: u32,
+    pos_len: u32,
+};
+
+const ZipMaskParams = extern struct {
+    t: u32,
+    chunk: u32,
+    left_chunks: u32,
+};
+
+const ZipHeadsParams = extern struct {
+    t: u32,
+    cols: u32,
+    heads: u32,
+    hd: u32,
+};
+
+const ZipConvPadParams = extern struct {
+    t: u32,
+    c: u32,
+    len: u32,
+    left_pad: u32,
+};
+
+const ZipBiasNormParams = extern struct {
+    rows: u32,
+    dim: u32,
+    log_scale: f32,
+};
+
+const ZipSwooshParams = extern struct {
+    n: u32,
+    shift: f32,
+    sub: f32,
 };
 
 const CmvnParams = extern struct {
@@ -5232,6 +5620,444 @@ pub fn omniasrEncoderGraph(
     cb.waitUntilCompleted();
     if (cb.status() != MTLCommandBufferStatusCompleted) return false;
     @memcpy(std.mem.sliceAsBytes(out), scratch.mapped[hoff..][0..out.len * 4]);
+    return true;
+}
+
+fn graphGemmSS(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, aoff: usize, boff: usize, coff: usize, m: usize, k: usize, n: usize) void {
+    var pc = GemmParams{ .m = @intCast(m), .n = @intCast(n), .k = @intCast(k) };
+    enc.setComputePipelineState(g.pipeline_f32);
+    enc.setBuffer(scratch.buffer, aoff, 0);
+    enc.setBuffer(scratch.buffer, boff, 1);
+    enc.setBuffer(scratch.buffer, coff, 2);
+    enc.setBytes(&pc, @sizeOf(GemmParams), 3);
+    enc.dispatchThreadgroups(MTLSize.init((n + 63) / 64, (m + 63) / 64, 1), MTLSize.init(16, 16, 1));
+    barrier(enc);
+}
+
+fn graph1dZip(enc: *MTLComputeCommandEncoder, pipeline: *MTLComputePipelineState, scratch: MetalBuf, bufs: []const usize, pc: *const anyopaque, pcsize: usize, total: usize) void {
+    enc.setComputePipelineState(pipeline);
+    for (bufs, 0..) |off, i| enc.setBuffer(scratch.buffer, off, @intCast(i));
+    enc.setBytes(pc, pcsize, @intCast(bufs.len));
+    enc.dispatchThreadgroups(MTLSize.init((total + 255) / 256, 1, 1), MTLSize.init(256, 1, 1));
+    barrier(enc);
+}
+
+fn graphGluTransposePad(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, inoff: usize, outoff: usize, t: usize, c: usize, len: usize, left_pad: usize) void {
+    var pc = ZipConvPadParams{ .t = @intCast(t), .c = @intCast(c), .len = @intCast(len), .left_pad = @intCast(left_pad) };
+    graph1dZip(enc, g.pipeline_glu_transpose_pad, scratch, &.{ inoff, outoff }, &pc, @sizeOf(ZipConvPadParams), c * len);
+}
+
+fn graphDwConvFusedZip(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xcoff: usize, causal_w: MetalBuf, causal_b: MetalBuf, chunk_w: MetalBuf, chunk_b: MetalBuf, chunk_scale: MetalBuf, outoff: usize, c: usize, t: usize, len: usize, left_pad: usize, chunk: usize, kernel: usize, causal_k: usize) void {
+    var pc = ZipDwParams{ .c = @intCast(c), .t = @intCast(t), .len = @intCast(len), .left_pad = @intCast(left_pad), .chunk = @intCast(chunk), .ksz = @intCast(kernel), .causal_k = @intCast(causal_k) };
+    enc.setComputePipelineState(g.pipeline_dwconv_fused_zip);
+    enc.setBuffer(scratch.buffer, xcoff, 0);
+    enc.setBuffer(causal_w.buffer, 0, 1);
+    enc.setBuffer(causal_b.buffer, 0, 2);
+    enc.setBuffer(chunk_w.buffer, 0, 3);
+    enc.setBuffer(chunk_b.buffer, 0, 4);
+    enc.setBuffer(chunk_scale.buffer, 0, 5);
+    enc.setBuffer(scratch.buffer, outoff, 6);
+    enc.setBytes(&pc, @sizeOf(ZipDwParams), 7);
+    enc.dispatchThreadgroups(MTLSize.init((c * t + 255) / 256, 1, 1), MTLSize.init(256, 1, 1));
+    barrier(enc);
+}
+
+fn graphUnpackQkPos(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, projoff: usize, qoff: usize, koff: usize, qposoff: usize, t: usize, heads: usize, q: usize, p: usize, in_dim: usize) void {
+    var pc = ZipAttnParams{ .t = @intCast(t), .heads = @intCast(heads), .q = @intCast(q), .p = @intCast(p), .phd = @intCast(p / heads), .in_dim = @intCast(in_dim), .pos_len = 0 };
+    graph1dZip(enc, g.pipeline_unpack_qk_pos, scratch, &.{ projoff, qoff, koff, qposoff }, &pc, @sizeOf(ZipAttnParams), t * in_dim);
+}
+
+fn graphAttnPosAdd(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, qposoff: usize, peprojoff: usize, scoreoff: usize, t: usize, heads: usize, p: usize, phd: usize) void {
+    var pc = ZipAttnParams{ .t = @intCast(t), .heads = @intCast(heads), .q = 0, .p = @intCast(p), .phd = @intCast(phd), .in_dim = 0, .pos_len = 0 };
+    graph1dZip(enc, g.pipeline_attn_pos_add, scratch, &.{ qposoff, peprojoff, scoreoff }, &pc, @sizeOf(ZipAttnParams), heads * t * t);
+}
+
+fn graphAttnMaskSoftmax(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, scoreoff: usize, t: usize, heads: usize, chunk: usize, left_chunks: usize) void {
+    var pc = ZipMaskParams{ .t = @intCast(t), .chunk = @intCast(chunk), .left_chunks = @intCast(left_chunks) };
+    enc.setComputePipelineState(g.pipeline_attn_mask_softmax);
+    enc.setBuffer(scratch.buffer, scoreoff, 0);
+    enc.setBytes(&pc, @sizeOf(ZipMaskParams), 1);
+    enc.dispatchThreadgroups(MTLSize.init(t, heads, 1), MTLSize.init(256, 1, 1));
+    barrier(enc);
+}
+
+fn graphUnpackHeads(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, inoff: usize, outoff: usize, t: usize, cols: usize, heads: usize, hd: usize) void {
+    var pc = ZipHeadsParams{ .t = @intCast(t), .cols = @intCast(cols), .heads = @intCast(heads), .hd = @intCast(hd) };
+    graph1dZip(enc, g.pipeline_unpack_heads, scratch, &.{ inoff, outoff }, &pc, @sizeOf(ZipHeadsParams), heads * t * hd);
+}
+
+fn graphUnpackHeadsT(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, inoff: usize, outoff: usize, t: usize, cols: usize, heads: usize, hd: usize) void {
+    var pc = ZipHeadsParams{ .t = @intCast(t), .cols = @intCast(cols), .heads = @intCast(heads), .hd = @intCast(hd) };
+    graph1dZip(enc, g.pipeline_unpack_heads_t, scratch, &.{ inoff, outoff }, &pc, @sizeOf(ZipHeadsParams), heads * t * hd);
+}
+
+fn graphPackHeads(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, inoff: usize, outoff: usize, t: usize, cols: usize, heads: usize, hd: usize) void {
+    var pc = ZipHeadsParams{ .t = @intCast(t), .cols = @intCast(cols), .heads = @intCast(heads), .hd = @intCast(hd) };
+    graph1dZip(enc, g.pipeline_pack_heads, scratch, &.{ inoff, outoff }, &pc, @sizeOf(ZipHeadsParams), heads * t * hd);
+}
+
+fn graphPackHeadsMul(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, inoff: usize, gateoff: usize, outoff: usize, t: usize, cols: usize, heads: usize, hd: usize) void {
+    var pc = ZipHeadsParams{ .t = @intCast(t), .cols = @intCast(cols), .heads = @intCast(heads), .hd = @intCast(hd) };
+    graph1dZip(enc, g.pipeline_pack_heads_mul, scratch, &.{ inoff, gateoff, outoff }, &pc, @sizeOf(ZipHeadsParams), heads * t * hd);
+}
+
+fn graphNonlinSplit(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, yoff: usize, zoff: usize, goff: usize, t: usize, hidden: usize) void {
+    var pc = ZipHeadsParams{ .t = @intCast(t), .cols = @intCast(hidden), .heads = 0, .hd = @intCast(hidden) };
+    graph1dZip(enc, g.pipeline_nonlin_split, scratch, &.{ yoff, zoff, goff }, &pc, @sizeOf(ZipHeadsParams), t * hidden);
+}
+
+fn graphBypassBlend(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, dstoff: usize, origoff: usize, scale: MetalBuf, t: usize, dim: usize) void {
+    var pc = ZipHeadsParams{ .t = @intCast(t), .cols = @intCast(dim), .heads = 0, .hd = 0 };
+    enc.setComputePipelineState(g.pipeline_bypass_blend);
+    enc.setBuffer(scratch.buffer, dstoff, 0);
+    enc.setBuffer(scratch.buffer, origoff, 1);
+    enc.setBuffer(scale.buffer, 0, 2);
+    enc.setBytes(&pc, @sizeOf(ZipHeadsParams), 3);
+    enc.dispatchThreadgroups(MTLSize.init((t * dim + 255) / 256, 1, 1), MTLSize.init(256, 1, 1));
+    barrier(enc);
+}
+
+fn graphBiasNorm(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xoff: usize, bias: MetalBuf, rows: usize, dim: usize, log_scale: f32) void {
+    var pc = ZipBiasNormParams{ .rows = @intCast(rows), .dim = @intCast(dim), .log_scale = log_scale };
+    enc.setComputePipelineState(g.pipeline_bias_norm);
+    enc.setBuffer(scratch.buffer, xoff, 0);
+    enc.setBuffer(bias.buffer, 0, 1);
+    enc.setBytes(&pc, @sizeOf(ZipBiasNormParams), 2);
+    enc.dispatchThreadgroups(MTLSize.init(rows, 1, 1), MTLSize.init(256, 1, 1));
+    barrier(enc);
+}
+
+fn graphSwoosh(enc: *MTLComputeCommandEncoder, g: *Gpu, scratch: MetalBuf, xoff: usize, n: usize, shift: f32, sub: f32) void {
+    var pc = ZipSwooshParams{ .n = @intCast(n), .shift = shift, .sub = sub };
+    graph1dZip(enc, g.pipeline_swoosh, scratch, &.{xoff}, &pc, @sizeOf(ZipSwooshParams), n);
+}
+
+pub const ZipformerGraphLayer = struct {
+    aw_in_w: []const u8,
+    aw_in_b: []const u8,
+    linpos_w: []const u8,
+    sa1_in_w: []const u8,
+    sa1_in_b: []const u8,
+    sa1_out_w: []const u8,
+    sa1_out_b: []const u8,
+    sa2_in_w: []const u8,
+    sa2_in_b: []const u8,
+    sa2_out_w: []const u8,
+    sa2_out_b: []const u8,
+    nonlin_in_w: []const u8,
+    nonlin_in_b: []const u8,
+    nonlin_out_w: []const u8,
+    nonlin_out_b: []const u8,
+    ff1_in_w: []const u8,
+    ff1_in_b: []const u8,
+    ff1_out_w: []const u8,
+    ff1_out_b: []const u8,
+    ff2_in_w: []const u8,
+    ff2_in_b: []const u8,
+    ff2_out_w: []const u8,
+    ff2_out_b: []const u8,
+    ff3_in_w: []const u8,
+    ff3_in_b: []const u8,
+    ff3_out_w: []const u8,
+    ff3_out_b: []const u8,
+    conv1_in_w: []const u8,
+    conv1_in_b: []const u8,
+    conv1_out_w: []const u8,
+    conv1_out_b: []const u8,
+    conv1_causal_w: []const u8,
+    conv1_causal_b: []const u8,
+    conv1_chunk_w: []const u8,
+    conv1_chunk_b: []const u8,
+    conv1_chunk_scale: []const u8,
+    conv2_in_w: []const u8,
+    conv2_in_b: []const u8,
+    conv2_out_w: []const u8,
+    conv2_out_b: []const u8,
+    conv2_causal_w: []const u8,
+    conv2_causal_b: []const u8,
+    conv2_chunk_w: []const u8,
+    conv2_chunk_b: []const u8,
+    conv2_chunk_scale: []const u8,
+    norm_bias: []const u8,
+    norm_log_scale: f32,
+    bypass_scale: []const u8,
+    bypass_mid_scale: []const u8,
+};
+
+/// One Zipformer2 encoder stack as a Metal graph. `x` is the stack input
+/// after channel conversion and downsampling [t][dim]; `pe` is the compact
+/// sinusoidal positional table [(2t-1)][pos_dim] for this stack's t.
+pub fn zipformerStackGraph(
+    alloc: std.mem.Allocator,
+    x: []const f32,
+    pe: []const f32,
+    layers: []const ZipformerGraphLayer,
+    t: usize,
+    dim: usize,
+    heads: usize,
+    qhd: usize,
+    phd: usize,
+    vhd: usize,
+    ff: usize,
+    chunk: usize,
+    left: usize,
+    pos_dim: usize,
+    wkind: u32,
+    out: []f32,
+) bool {
+    const gemmFn: *const fn (*MTLComputeCommandEncoder, *Gpu, MetalBuf, usize, MetalBuf, usize, usize, usize, usize) void = switch (wkind) {
+        0 => graphGemm,
+        1 => graphGemmBf16,
+        else => graphGemmF16,
+    };
+    if (!supported or layers.len == 0 or t == 0 or x.len != t * dim or out.len != t * dim) return false;
+    if (dim == 0 or heads == 0 or chunk == 0) return false;
+    const Q = heads * qhd;
+    const P = heads * phd;
+    const V = heads * vhd;
+    const in_dim = 2 * Q + P;
+    const hidden = 3 * dim / 4;
+    if (hidden == 0 or hidden % heads != 0) return false;
+    const hd_nl = hidden / heads;
+    const kernel: usize = layers[0].conv1_chunk_w.len / (4 * dim);
+    if (kernel == 0 or kernel % 2 == 0) return false;
+    const left_pad = kernel / 2;
+    const causal_k = left_pad + 1;
+    const right_pad = (chunk - (t % chunk)) % chunk;
+    const len = left_pad + t + right_pad;
+    const pos_len = 2 * t - 1;
+    if (pe.len != pos_len * pos_dim) return false;
+    if (t > 4096) return false;
+    const g = getGpu(alloc) orelse return false;
+    lockGpu();
+    defer unlockGpu();
+    const pack_elems = @max(t * V, t * hidden);
+    const elems = [21]usize{
+        t * dim, // x
+        t * dim, // orig
+        t * in_dim, // proj
+        pos_len * pos_dim, // pe input copy
+        pos_len * P, // pe_proj
+        Q * t, // qpack
+        Q * t, // kpack
+        t * P, // qpos
+        heads * t * t, // aw scores
+        t * 3 * hidden, // nonlin y
+        t * hidden, // nonlin z
+        t * hidden, // nonlin gate
+        pack_elems, // packed heads (v or z)
+        pack_elems, // packed attn out
+        t * @max(V, hidden), // res
+        t * dim, // tmp
+        t * ff, // ffmid
+        t * 2 * dim, // conv proj
+        dim * len, // conv xc padded
+        dim * t, // conv dw out
+        t * dim, // conv comb
+    };
+    var off: [21]usize = undefined;
+    var cursor: usize = 0;
+    for (0..21) |i| {
+        off[i] = cursor;
+        cursor += align256(elems[i] * 4);
+    }
+    const xoff = off[0];
+    const origoff = off[1];
+    const projoff = off[2];
+    const peoff = off[3];
+    const peprojoff = off[4];
+    const qpackoff = off[5];
+    const kpackoff = off[6];
+    const qposoff = off[7];
+    const awoff = off[8];
+    const yoff = off[9];
+    const zoff = off[10];
+    const goff = off[11];
+    const packoff = off[12];
+    const respackoff = off[13];
+    const resoff = off[14];
+    const tmpoff = off[15];
+    const ffmidoff = off[16];
+    const convprojoff = off[17];
+    const xcoff = off[18];
+    const dwoutoff = off[19];
+    const comboff = off[20];
+    const scratch = getGraphScratch(g, cursor) orelse return false;
+    @memcpy(scratch.mapped[xoff..][0..x.len * 4], std.mem.sliceAsBytes(x));
+    @memcpy(scratch.mapped[peoff..][0..pe.len * 4], std.mem.sliceAsBytes(pe));
+
+    const token = poolPush();
+    defer poolPop(token);
+    const cb = g.queue.commandBuffer() orelse return false;
+    const enc = cb.computeCommandEncoder() orelse return false;
+    for (layers) |layer| {
+        graphCopy(enc, g, scratch, xoff, origoff, t * dim);
+        // --- attention weights (shared by nonlin + both self-attentions) ---
+        {
+            const awiw = getWeightBuffer(g, layer.aw_in_w) orelse return false;
+            const awib = getBiasBuffer(g, layer.aw_in_b, in_dim) orelse return false;
+            const linposw = getWeightBuffer(g, layer.linpos_w) orelse return false;
+            gemmFn(enc, g, scratch, xoff, awiw, projoff, t, dim, in_dim);
+            graphBias(enc, g, scratch, projoff, awib, t, in_dim);
+            gemmFn(enc, g, scratch, peoff, linposw, peprojoff, pos_len, pos_dim, P);
+            graphUnpackQkPos(enc, g, scratch, projoff, qpackoff, kpackoff, qposoff, t, heads, Q, P, in_dim);
+            for (0..heads) |h| {
+                graphGemmSS(enc, g, scratch, qpackoff + h * t * qhd * 4, kpackoff + h * t * qhd * 4, awoff + h * t * t * 4, t, qhd, t);
+            }
+            graphAttnPosAdd(enc, g, scratch, qposoff, peprojoff, awoff, t, heads, P, phd);
+            graphAttnMaskSoftmax(enc, g, scratch, awoff, t, heads, chunk, left / chunk);
+        }
+        // --- ff1 ---
+        {
+            const w1 = getWeightBuffer(g, layer.ff1_in_w) orelse return false;
+            const b1 = getBiasBuffer(g, layer.ff1_in_b, ff) orelse return false;
+            const w2 = getWeightBuffer(g, layer.ff1_out_w) orelse return false;
+            const b2 = getBiasBuffer(g, layer.ff1_out_b, dim) orelse return false;
+            gemmFn(enc, g, scratch, xoff, w1, ffmidoff, t, dim, ff);
+            graphBias(enc, g, scratch, ffmidoff, b1, t, ff);
+            graphSwoosh(enc, g, scratch, ffmidoff, t * ff, 4.0, 0.035);
+            gemmFn(enc, g, scratch, ffmidoff, w2, tmpoff, t, ff, dim);
+            graphBias(enc, g, scratch, tmpoff, b2, t, dim);
+            graphAddScaled(enc, g, scratch, xoff, tmpoff, t * dim, 1.0);
+        }
+        // --- nonlinear attention ---
+        {
+            const wi = getWeightBuffer(g, layer.nonlin_in_w) orelse return false;
+            const bi = getBiasBuffer(g, layer.nonlin_in_b, 3 * hidden) orelse return false;
+            const wo = getWeightBuffer(g, layer.nonlin_out_w) orelse return false;
+            const bo = getBiasBuffer(g, layer.nonlin_out_b, dim) orelse return false;
+            gemmFn(enc, g, scratch, xoff, wi, yoff, t, dim, 3 * hidden);
+            graphBias(enc, g, scratch, yoff, bi, t, 3 * hidden);
+            graphNonlinSplit(enc, g, scratch, yoff, zoff, goff, t, hidden);
+            graphUnpackHeadsT(enc, g, scratch, zoff, packoff, t, hidden, heads, hd_nl);
+            for (0..heads) |h| {
+                graphGemmSS(enc, g, scratch, awoff, packoff + h * t * hd_nl * 4, respackoff + h * t * hd_nl * 4, t, t, hd_nl);
+            }
+            graphPackHeadsMul(enc, g, scratch, respackoff, goff, resoff, t, hidden, heads, hd_nl);
+            gemmFn(enc, g, scratch, resoff, wo, tmpoff, t, hidden, dim);
+            graphBias(enc, g, scratch, tmpoff, bo, t, dim);
+            graphAddScaled(enc, g, scratch, xoff, tmpoff, t * dim, 1.0);
+        }
+        // --- self-attention 1 ---
+        {
+            const wi = getWeightBuffer(g, layer.sa1_in_w) orelse return false;
+            const bi = getBiasBuffer(g, layer.sa1_in_b, V) orelse return false;
+            const wo = getWeightBuffer(g, layer.sa1_out_w) orelse return false;
+            const bo = getBiasBuffer(g, layer.sa1_out_b, dim) orelse return false;
+            gemmFn(enc, g, scratch, xoff, wi, resoff, t, dim, V);
+            graphBias(enc, g, scratch, resoff, bi, t, V);
+            graphUnpackHeadsT(enc, g, scratch, resoff, packoff, t, V, heads, vhd);
+            for (0..heads) |h| {
+                graphGemmSS(enc, g, scratch, awoff + h * t * t * 4, packoff + h * t * vhd * 4, respackoff + h * t * vhd * 4, t, t, vhd);
+            }
+            graphPackHeads(enc, g, scratch, respackoff, resoff, t, V, heads, vhd);
+            gemmFn(enc, g, scratch, resoff, wo, tmpoff, t, V, dim);
+            graphBias(enc, g, scratch, tmpoff, bo, t, dim);
+            graphAddScaled(enc, g, scratch, xoff, tmpoff, t * dim, 1.0);
+        }
+        // --- conv module 1 ---
+        {
+            const wi = getWeightBuffer(g, layer.conv1_in_w) orelse return false;
+            const bi = getBiasBuffer(g, layer.conv1_in_b, 2 * dim) orelse return false;
+            const wo = getWeightBuffer(g, layer.conv1_out_w) orelse return false;
+            const bo = getBiasBuffer(g, layer.conv1_out_b, dim) orelse return false;
+            const cww = getWeightBuffer(g, layer.conv1_causal_w) orelse return false;
+            const cbb = getBiasBuffer(g, layer.conv1_causal_b, dim) orelse return false;
+            const kww = getWeightBuffer(g, layer.conv1_chunk_w) orelse return false;
+            const kbb = getBiasBuffer(g, layer.conv1_chunk_b, dim) orelse return false;
+            const ksb = getWeightBuffer(g, layer.conv1_chunk_scale) orelse return false;
+            gemmFn(enc, g, scratch, xoff, wi, convprojoff, t, dim, 2 * dim);
+            graphBias(enc, g, scratch, convprojoff, bi, t, 2 * dim);
+            graphGluTransposePad(enc, g, scratch, convprojoff, xcoff, t, dim, len, left_pad);
+            graphDwConvFusedZip(enc, g, scratch, xcoff, cww, cbb, kww, kbb, ksb, dwoutoff, dim, t, len, left_pad, chunk, kernel, causal_k);
+            graphSwoosh(enc, g, scratch, dwoutoff, dim * t, 1.0, 0.313261687);
+            graphTransposeCt(enc, g, scratch, dwoutoff, comboff, t, dim);
+            gemmFn(enc, g, scratch, comboff, wo, tmpoff, t, dim, dim);
+            graphBias(enc, g, scratch, tmpoff, bo, t, dim);
+            graphAddScaled(enc, g, scratch, xoff, tmpoff, t * dim, 1.0);
+        }
+        // --- ff2 ---
+        {
+            const w1 = getWeightBuffer(g, layer.ff2_in_w) orelse return false;
+            const b1 = getBiasBuffer(g, layer.ff2_in_b, ff) orelse return false;
+            const w2 = getWeightBuffer(g, layer.ff2_out_w) orelse return false;
+            const b2 = getBiasBuffer(g, layer.ff2_out_b, dim) orelse return false;
+            gemmFn(enc, g, scratch, xoff, w1, ffmidoff, t, dim, ff);
+            graphBias(enc, g, scratch, ffmidoff, b1, t, ff);
+            graphSwoosh(enc, g, scratch, ffmidoff, t * ff, 4.0, 0.035);
+            gemmFn(enc, g, scratch, ffmidoff, w2, tmpoff, t, ff, dim);
+            graphBias(enc, g, scratch, tmpoff, b2, t, dim);
+            graphAddScaled(enc, g, scratch, xoff, tmpoff, t * dim, 1.0);
+        }
+        // --- bypass_mid ---
+        {
+            const smid = getWeightBuffer(g, layer.bypass_mid_scale) orelse return false;
+            graphBypassBlend(enc, g, scratch, xoff, origoff, smid, t, dim);
+        }
+        // --- self-attention 2 ---
+        {
+            const wi = getWeightBuffer(g, layer.sa2_in_w) orelse return false;
+            const bi = getBiasBuffer(g, layer.sa2_in_b, V) orelse return false;
+            const wo = getWeightBuffer(g, layer.sa2_out_w) orelse return false;
+            const bo = getBiasBuffer(g, layer.sa2_out_b, dim) orelse return false;
+            gemmFn(enc, g, scratch, xoff, wi, resoff, t, dim, V);
+            graphBias(enc, g, scratch, resoff, bi, t, V);
+            graphUnpackHeadsT(enc, g, scratch, resoff, packoff, t, V, heads, vhd);
+            for (0..heads) |h| {
+                graphGemmSS(enc, g, scratch, awoff + h * t * t * 4, packoff + h * t * vhd * 4, respackoff + h * t * vhd * 4, t, t, vhd);
+            }
+            graphPackHeads(enc, g, scratch, respackoff, resoff, t, V, heads, vhd);
+            gemmFn(enc, g, scratch, resoff, wo, tmpoff, t, V, dim);
+            graphBias(enc, g, scratch, tmpoff, bo, t, dim);
+            graphAddScaled(enc, g, scratch, xoff, tmpoff, t * dim, 1.0);
+        }
+        // --- conv module 2 ---
+        {
+            const wi = getWeightBuffer(g, layer.conv2_in_w) orelse return false;
+            const bi = getBiasBuffer(g, layer.conv2_in_b, 2 * dim) orelse return false;
+            const wo = getWeightBuffer(g, layer.conv2_out_w) orelse return false;
+            const bo = getBiasBuffer(g, layer.conv2_out_b, dim) orelse return false;
+            const cww = getWeightBuffer(g, layer.conv2_causal_w) orelse return false;
+            const cbb = getBiasBuffer(g, layer.conv2_causal_b, dim) orelse return false;
+            const kww = getWeightBuffer(g, layer.conv2_chunk_w) orelse return false;
+            const kbb = getBiasBuffer(g, layer.conv2_chunk_b, dim) orelse return false;
+            const ksb = getWeightBuffer(g, layer.conv2_chunk_scale) orelse return false;
+            gemmFn(enc, g, scratch, xoff, wi, convprojoff, t, dim, 2 * dim);
+            graphBias(enc, g, scratch, convprojoff, bi, t, 2 * dim);
+            graphGluTransposePad(enc, g, scratch, convprojoff, xcoff, t, dim, len, left_pad);
+            graphDwConvFusedZip(enc, g, scratch, xcoff, cww, cbb, kww, kbb, ksb, dwoutoff, dim, t, len, left_pad, chunk, kernel, causal_k);
+            graphSwoosh(enc, g, scratch, dwoutoff, dim * t, 1.0, 0.313261687);
+            graphTransposeCt(enc, g, scratch, dwoutoff, comboff, t, dim);
+            gemmFn(enc, g, scratch, comboff, wo, tmpoff, t, dim, dim);
+            graphBias(enc, g, scratch, tmpoff, bo, t, dim);
+            graphAddScaled(enc, g, scratch, xoff, tmpoff, t * dim, 1.0);
+        }
+        // --- ff3 ---
+        {
+            const w1 = getWeightBuffer(g, layer.ff3_in_w) orelse return false;
+            const b1 = getBiasBuffer(g, layer.ff3_in_b, ff) orelse return false;
+            const w2 = getWeightBuffer(g, layer.ff3_out_w) orelse return false;
+            const b2 = getBiasBuffer(g, layer.ff3_out_b, dim) orelse return false;
+            gemmFn(enc, g, scratch, xoff, w1, ffmidoff, t, dim, ff);
+            graphBias(enc, g, scratch, ffmidoff, b1, t, ff);
+            graphSwoosh(enc, g, scratch, ffmidoff, t * ff, 4.0, 0.035);
+            gemmFn(enc, g, scratch, ffmidoff, w2, tmpoff, t, ff, dim);
+            graphBias(enc, g, scratch, tmpoff, b2, t, dim);
+            graphAddScaled(enc, g, scratch, xoff, tmpoff, t * dim, 1.0);
+        }
+        // --- bias norm + bypass ---
+        {
+            const nb = getWeightBuffer(g, layer.norm_bias) orelse return false;
+            graphBiasNorm(enc, g, scratch, xoff, nb, t, dim, layer.norm_log_scale);
+            const sb = getWeightBuffer(g, layer.bypass_scale) orelse return false;
+            graphBypassBlend(enc, g, scratch, xoff, origoff, sb, t, dim);
+        }
+    }
+    enc.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    if (cb.status() != MTLCommandBufferStatusCompleted) return false;
+    @memcpy(std.mem.sliceAsBytes(out), scratch.mapped[xoff..][0..out.len * 4]);
     return true;
 }
 
