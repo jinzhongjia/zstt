@@ -7,6 +7,7 @@ pub const kernels = @import("kernels/kernels.zig");
 pub const dispatch = @import("kernels/dispatch.zig");
 
 pub const engine = @import("models/engine.zig");
+pub const moonshine = @import("models/moonshine.zig");
 pub const moonshine_streaming = @import("models/moonshine_streaming.zig");
 pub const funasr_nano = @import("models/funasr_nano.zig");
 pub const safetensors = @import("loader/safetensors.zig");

@@ -3326,69 +3326,50 @@ fn allocCText(text: []const u8) ?[*:0]u8 {
     return @ptrCast(buf[c_text_header..].ptr);
 }
 
+/// Longest stretch of audio one stream segment holds, matching the offline
+/// 30 s Moonshine segmentation in `transcribeInternal`.
+const stream_seg_max: usize = 30 * 16000;
+
+/// Incremental C stream over the Moonshine Streaming encoder session.
+///
+/// Audio is split into segments of at most 30 s at the quietest point of the
+/// last 10 s, as offline transcription does. Each segment runs on its own
+/// encoder session, so decoder memory and redecode cost stay bounded by one
+/// segment however long the stream runs. When a segment is cut, its text is
+/// committed and later partial results no longer revise it.
 pub const CStream = struct {
     eng: *Engine,
+    model: *const moonshine_streaming.MoonshineStreamingModel,
+    /// Owns the CStream's long-lived buffers.
     arena_ptr: *std.heap.ArenaAllocator,
+    /// Owns the current segment's encoder session; reset at every cut.
+    seg_arena_ptr: *std.heap.ArenaAllocator,
     session: *moonshine_streaming.StreamSession,
+    max_new: u32,
     ids: []u32,
+    /// Raw samples of the current segment, for re-encoding at a cut.
+    seg_buf: []f32,
+    seg_len: usize = 0,
+    /// Text of finished segments; grows with the stream.
+    committed: std.ArrayList(u8) = .empty,
+    /// Decode cache: `ids[0..cached_n]` is the hypothesis for the session's
+    /// memory when it held `cached_mem` rows.
+    cached_n: ?usize = null,
+    cached_mem: usize = 0,
+    /// Set when feed or finalize failed partway; the session state may no
+    /// longer match the audio fed so far, so every later call is refused.
+    failed: bool = false,
 };
 
-pub fn cStreamCreate(eng: ?*CEngine, out_stream_opt: ?*?*CStream) i32 {
-    const e = eng orelse return 1;
-    const out_stream = out_stream_opt orelse return 1;
-    if (e.config.family != .moonshine and e.config.family != .moonshine_streaming) return 3;
-    const model = &(e.moonshine_streaming_model orelse return 3);
-    var arena_ptr = std.heap.page_allocator.create(std.heap.ArenaAllocator) catch return 6;
-    arena_ptr.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    const alloc = arena_ptr.allocator();
-    var max_new: u32 = e.config.max_new_tokens;
-    if (e.options.max_new_tokens > 0) max_new = @intCast(e.options.max_new_tokens);
-    const sess = moonshine_streaming.streamCreate(model, alloc, max_new, e.options.threads) catch |er| {
-        arena_ptr.deinit();
-        std.heap.page_allocator.destroy(arena_ptr);
-        return errCode(er);
-    };
-    const cs = std.heap.page_allocator.create(CStream) catch {
-        arena_ptr.deinit();
-        std.heap.page_allocator.destroy(arena_ptr);
-        return 6;
-    };
-    cs.* = .{
-        .eng = e,
-        .arena_ptr = arena_ptr,
-        .session = sess,
-        .ids = alloc.alloc(u32, max_new) catch {
-            arena_ptr.deinit();
-            std.heap.page_allocator.destroy(arena_ptr);
-            std.heap.page_allocator.destroy(cs);
-            return 6;
-        },
-    };
-    out_stream.* = cs;
-    return 0;
+fn cStreamNewSession(cs: *CStream) LoadError!void {
+    _ = cs.seg_arena_ptr.reset(.retain_capacity);
+    cs.cached_n = null;
+    cs.session = try moonshine_streaming.streamCreate(cs.model, cs.seg_arena_ptr.allocator(), cs.max_new, cs.eng.options.threads);
 }
 
-pub fn cStreamDestroy(stream: ?*CStream) void {
-    const cs = stream orelse return;
-    cs.arena_ptr.deinit();
-    std.heap.page_allocator.destroy(cs.arena_ptr);
-    std.heap.page_allocator.destroy(cs);
-}
-
-pub fn cStreamFeed(stream: ?*CStream, samples_opt: ?[*]const f32, sample_count: usize, sample_rate: u32) i32 {
-    const cs = stream orelse return 1;
-    if (sample_rate != 16000) return 3;
-    if (sample_count != 0 and samples_opt == null) return 1;
-    const samples = if (sample_count == 0) &[_]f32{} else samples_opt.?[0..sample_count];
-    moonshine_streaming.streamFeed(cs.session, samples) catch |e| return errCode(e);
-    return 0;
-}
-
-fn cStreamDecodeText(cs: *CStream, final: bool, out_text_opt: ?*?[*:0]u8) i32 {
-    const out_text = out_text_opt orelse return 1;
-    if (final) moonshine_streaming.streamFinalizeEncoder(cs.session) catch |e| return errCode(e);
+fn cStreamParams(cs: *const CStream) common.DecodeParams {
     const e = cs.eng;
-    const params = common.DecodeParams{
+    return .{
         .max_new_tokens = @intCast(cs.ids.len),
         .eos_ids = e.config.eos_ids,
         .suppress_ids = e.config.suppress_ids,
@@ -3399,15 +3380,171 @@ fn cStreamDecodeText(cs: *CStream, final: bool, out_text_opt: ?*?[*:0]u8) i32 {
         .debug_dump = false,
         .io = null,
     };
-    const n = moonshine_streaming.streamDecode(cs.session, cs.ids, params) catch |er| return errCode(er);
+}
+
+/// Greedy-decode the current segment, reusing the last hypothesis when no
+/// encoder rows were added since.
+fn cStreamDecodeIds(cs: *CStream) LoadError![]const u32 {
+    const mem = cs.session.memory_len;
+    if (cs.cached_n) |n| {
+        if (cs.cached_mem == mem) return cs.ids[0..n];
+    }
+    const n = try moonshine_streaming.streamDecode(cs.session, cs.ids, cStreamParams(cs));
+    cs.cached_n = n;
+    cs.cached_mem = mem;
+    return cs.ids[0..n];
+}
+
+fn cStreamAppendText(cs: *CStream, out: *std.ArrayList(u8), alloc: std.mem.Allocator, ids: []const u32) LoadError!void {
+    var tok = cs.eng.tokenizer;
+    tok.alloc = alloc;
+    const raw = try decodeSkippingSpecials(alloc, &tok, ids);
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (t.len == 0) return;
+    if (out.items.len > 0 and needsAsciiJoinSpace(out.items, t)) out.append(alloc, ' ') catch return error.OutOfMemory;
+    out.appendSlice(alloc, t) catch return error.OutOfMemory;
+}
+
+/// Offline cut point for a full segment buffer (`splitSegments` with
+/// start = 0): the quietest 100 ms window in the last third, latest on ties.
+fn cStreamCutPoint(buf: []const f32) usize {
+    const end = buf.len;
+    const search_start = @max(@as(usize, 1), end -| end / 3);
+    var best = end;
+    var best_rms: f32 = std.math.inf(f32);
+    var pos = search_start;
+    while (pos + 1600 <= end) : (pos += 1600) {
+        var ss: f32 = 0;
+        for (buf[pos .. pos + 1600]) |v| ss += v * v;
+        const rms = @sqrt(ss / 1600.0);
+        if (rms <= best_rms) {
+            best_rms = rms;
+            best = pos;
+        }
+    }
+    return @max(best, 1);
+}
+
+/// Commit the text of `seg_buf[0..cut]` and restart the encoder on the rest.
+fn cStreamCutSegment(cs: *CStream) LoadError!void {
+    const cut = cStreamCutPoint(cs.seg_buf[0..cs.seg_len]);
+    try cStreamNewSession(cs);
+    try moonshine_streaming.streamFeed(cs.session, cs.seg_buf[0..cut]);
+    try moonshine_streaming.streamFinalizeEncoder(cs.session);
+    const ids = try cStreamDecodeIds(cs);
+    try cStreamAppendText(cs, &cs.committed, cs.arena_ptr.allocator(), ids);
+    const rest = cs.seg_len - cut;
+    std.mem.copyForwards(f32, cs.seg_buf[0..rest], cs.seg_buf[cut..cs.seg_len]);
+    cs.seg_len = rest;
+    try cStreamNewSession(cs);
+    try moonshine_streaming.streamFeed(cs.session, cs.seg_buf[0..rest]);
+}
+
+pub fn cStreamCreate(eng: ?*CEngine, out_stream_opt: ?*?*CStream) i32 {
+    const e = eng orelse return 1;
+    const out_stream = out_stream_opt orelse return 1;
+    if (e.config.family != .moonshine and e.config.family != .moonshine_streaming) return 3;
+    const model = &(e.moonshine_streaming_model orelse return 3);
+    const arena_ptr = std.heap.page_allocator.create(std.heap.ArenaAllocator) catch return 6;
+    arena_ptr.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    const seg_arena_ptr = std.heap.page_allocator.create(std.heap.ArenaAllocator) catch {
+        arena_ptr.deinit();
+        std.heap.page_allocator.destroy(arena_ptr);
+        return 6;
+    };
+    seg_arena_ptr.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    const cs = std.heap.page_allocator.create(CStream) catch {
+        cStreamFreeArenas(arena_ptr, seg_arena_ptr);
+        return 6;
+    };
+    const alloc = arena_ptr.allocator();
+    var max_new: u32 = e.config.max_new_tokens;
+    if (e.options.max_new_tokens > 0) max_new = @intCast(e.options.max_new_tokens);
+    const ids = alloc.alloc(u32, max_new) catch {
+        cStreamFreeArenas(arena_ptr, seg_arena_ptr);
+        std.heap.page_allocator.destroy(cs);
+        return 6;
+    };
+    const seg_buf = alloc.alloc(f32, stream_seg_max) catch {
+        cStreamFreeArenas(arena_ptr, seg_arena_ptr);
+        std.heap.page_allocator.destroy(cs);
+        return 6;
+    };
+    cs.* = .{
+        .eng = e,
+        .model = model,
+        .arena_ptr = arena_ptr,
+        .seg_arena_ptr = seg_arena_ptr,
+        .session = undefined,
+        .max_new = max_new,
+        .ids = ids,
+        .seg_buf = seg_buf,
+    };
+    cStreamNewSession(cs) catch |er| {
+        cStreamFreeArenas(arena_ptr, seg_arena_ptr);
+        std.heap.page_allocator.destroy(cs);
+        return errCode(er);
+    };
+    out_stream.* = cs;
+    return 0;
+}
+
+fn cStreamFreeArenas(arena_ptr: *std.heap.ArenaAllocator, seg_arena_ptr: *std.heap.ArenaAllocator) void {
+    seg_arena_ptr.deinit();
+    std.heap.page_allocator.destroy(seg_arena_ptr);
+    arena_ptr.deinit();
+    std.heap.page_allocator.destroy(arena_ptr);
+}
+
+pub fn cStreamDestroy(stream: ?*CStream) void {
+    const cs = stream orelse return;
+    cStreamFreeArenas(cs.arena_ptr, cs.seg_arena_ptr);
+    std.heap.page_allocator.destroy(cs);
+}
+
+fn cStreamFeedSlice(cs: *CStream, samples: []const f32) LoadError!void {
+    var off: usize = 0;
+    while (off < samples.len) {
+        // Cut only once audio continues past a full segment, so a stream of
+        // exactly 30 s stays one segment, as offline.
+        if (cs.seg_len == cs.seg_buf.len) try cStreamCutSegment(cs);
+        const n = @min(cs.seg_buf.len - cs.seg_len, samples.len - off);
+        @memcpy(cs.seg_buf[cs.seg_len..][0..n], samples[off..][0..n]);
+        try moonshine_streaming.streamFeed(cs.session, samples[off..][0..n]);
+        cs.seg_len += n;
+        off += n;
+    }
+}
+
+pub fn cStreamFeed(stream: ?*CStream, samples_opt: ?[*]const f32, sample_count: usize, sample_rate: u32) i32 {
+    const cs = stream orelse return 1;
+    if (cs.failed) return 1;
+    if (sample_rate != 16000) return 3;
+    if (sample_count != 0 and samples_opt == null) return 1;
+    if (cs.session.finalized) return 1;
+    const samples = if (sample_count == 0) &[_]f32{} else samples_opt.?[0..sample_count];
+    cStreamFeedSlice(cs, samples) catch |e| {
+        cs.failed = true;
+        return errCode(e);
+    };
+    return 0;
+}
+
+fn cStreamDecodeText(cs: *CStream, final: bool, out_text_opt: ?*?[*:0]u8) i32 {
+    const out_text = out_text_opt orelse return 1;
+    if (cs.failed) return 1;
+    if (final) moonshine_streaming.streamFinalizeEncoder(cs.session) catch |e| {
+        cs.failed = true;
+        return errCode(e);
+    };
+    const ids = cStreamDecodeIds(cs) catch |er| return errCode(er);
     var decode_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer decode_arena.deinit();
     const alloc = decode_arena.allocator();
-    var tok = e.tokenizer;
-    tok.alloc = alloc;
-    const raw = decodeSkippingSpecials(alloc, &tok, cs.ids[0..n]) catch |er| return errCode(er);
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    out_text.* = allocCText(trimmed) orelse return 6;
+    var text: std.ArrayList(u8) = .empty;
+    text.appendSlice(alloc, cs.committed.items) catch return 6;
+    cStreamAppendText(cs, &text, alloc, ids) catch |er| return errCode(er);
+    out_text.* = allocCText(text.items) orelse return 6;
     return 0;
 }
 

@@ -210,7 +210,8 @@ builds are CPU-only, since Zig's built-in ELF loader cannot resolve
   interleaved RoPE (GPT-J pair layout), then a KV-cached decoder with
   causal self-attention, cross-attention and a gated SiLU MLP
   (`fc1` 2× wide, first half up / second half gate). Greedy decoding from
-  `<s>` to `</s>`; the LM head is tied to the token embedding. The streaming
+  `<s>` to `</s>`; the LM head is `proj_out` when the checkpoint has one
+  (moonshine-streaming-tiny does), otherwise the tied token embedding. The streaming
   variant (`moonshine_streaming`, e.g. moonshine-streaming-tiny) uses a
   different frontend — 5 ms waveform frames with per-frame CMVN, asinh
   compression, a linear layer and two stride-2 causal convs — plus gamma+1
@@ -223,9 +224,14 @@ builds are CPU-only, since Zig's built-in ELF loader cannot resolve
   configured attention windows, and absolute-position adapter/cross-K/V rows
   appended once. Frames become decodable only after their cumulative right
   context arrives; finalize flushes the tail. `zstt_stream_partial`
-  intentionally redecodes from BOS because new cross-attention memory can
-  revise a prior hypothesis. Offline transcription and GGUF/zpack export keep
-  using the Moonshine path above.
+  redecodes the current segment from BOS because new cross-attention memory
+  can revise a prior hypothesis; it reuses the last result when no new rows
+  arrived. Like offline transcription, the stream cuts audio into segments of
+  at most 30 s at the quietest 0.1 s window of the last 10 s: the cut segment
+  is re-encoded, finalized and decoded once, its text is committed, and a new
+  session starts on the remainder, so per-call cost and memory stay bounded.
+  Offline transcription and GGUF/zpack export keep using the Moonshine path
+  above.
 - **Parakeet-TDT**: NeMo FastConformer encoder (dw-striding subsampling,
   full relative-position attention, BatchNorm folded into the depthwise conv
   weights at load) reused through the Nemotron encoder graph with the conv
