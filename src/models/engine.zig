@@ -1423,6 +1423,8 @@ fn trimText(alloc: std.mem.Allocator, s: []const u8) LoadError![]u8 {
 /// dropped before that arena is bulk-freed (cDestroy does this).
 pub fn deinit(self: *Engine) void {
     if (self.xasr_onnx_model) |*m| m.deinitRuntime();
+    // GPU weight uploads are keyed by this engine's host addresses.
+    metal.dropCachedBuffers();
 }
 
 /// Transcribe and return text owned by the engine's load-time arena: it lives
