@@ -415,14 +415,22 @@ fn cmdServe(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []con
         if (path.len == 0) continue;
         var pa = std.heap.ArenaAllocator.init(gpa);
         defer pa.deinit();
-        const palloc = pa.allocator();
-        const wav_bytes = try readWholeFile(io, gpa, path);
-        defer gpa.free(wav_bytes);
-        const pcm = try zstt.wav.decodeWav(palloc, wav_bytes);
-        const text = try zstt.engine.transcribe(&eng, pcm.samples, pcm.sample_rate_in, opts.lang);
+        // One bad input must not end the server: report it on stderr and
+        // write an empty line so stdout stays one line per request.
+        const text = serveOne(io, gpa, pa.allocator(), &eng, path, opts.lang) catch |err| blk: {
+            std.debug.print("error: {s}: {s}\n", .{ path, @errorName(err) });
+            break :blk "";
+        };
         try out.print("{s}\n", .{text});
         try out.flush();
     }
+}
+
+fn serveOne(io: std.Io, gpa: std.mem.Allocator, palloc: std.mem.Allocator, eng: *zstt.engine.Engine, path: []const u8, lang: []const u8) ![]const u8 {
+    const wav_bytes = try readWholeFile(io, gpa, path);
+    defer gpa.free(wav_bytes);
+    const pcm = try zstt.wav.decodeWav(palloc, wav_bytes);
+    return zstt.engine.transcribeAlloc(eng, palloc, pcm.samples, pcm.sample_rate_in, lang);
 }
 
 test "cli parses" {
