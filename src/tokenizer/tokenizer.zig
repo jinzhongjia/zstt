@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const json = @import("../loader/json.zig");
 const dt = @import("../loader/dtype.zig");
+const unicode_tables = @import("unicode_tables.zig");
 
 pub const LoadError = dt.LoadError;
 
@@ -396,19 +397,53 @@ fn buildByteEncoder(alloc: std.mem.Allocator) LoadError![256][]const u8 {
     return encoder;
 }
 
-const CharKind = enum { letter, digit, space, other };
-
-fn classify(cp: u21) CharKind {
-    if (cp == ' ' or cp == '\t' or cp == '\n' or cp == '\r' or cp == 0x0B or cp == 0x0C) return .space;
-    if (cp >= '0' and cp <= '9') return .digit;
-    if ((cp >= 'A' and cp <= 'Z') or (cp >= 'a' and cp <= 'z')) return .letter;
-    if (cp >= 0x80) {
-        if (cp >= 0xFF10 and cp <= 0xFF19) return .digit;
-        if ((cp >= 0x3000 and cp <= 0x30FF) or (cp >= 0x4E00 and cp <= 0x9FFF) or (cp >= 0xAC00 and cp <= 0xD7AF)) return .letter;
-        if (cp >= 0x00C0 and cp <= 0x024F) return .letter;
-        return .other;
+fn inUnicodeRanges(cp: u21, ranges: anytype) bool {
+    var lo: usize = 0;
+    var hi: usize = ranges.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const r = ranges[mid];
+        if (cp < r.lo) {
+            hi = mid;
+        } else if (cp > r.hi) {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
     }
-    return .other;
+    return false;
+}
+
+fn isUnicodeLetter(cp: u21) bool {
+    return inUnicodeRanges(cp, &unicode_tables.letter_ranges);
+}
+
+fn isUnicodeNumber(cp: u21) bool {
+    return inUnicodeRanges(cp, &unicode_tables.number_ranges);
+}
+
+/// Unicode whitespace as matched by the regex `\s` class in HF's
+/// tokenizers library (White_Space property).
+fn isUnicodeWhitespace(cp: u21) bool {
+    return switch (cp) {
+        0x0009...0x000d,
+        0x0020,
+        0x0085,
+        0x00a0,
+        0x1680,
+        0x2000...0x200a,
+        0x2028,
+        0x2029,
+        0x202f,
+        0x205f,
+        0x3000,
+        => true,
+        else => false,
+    };
+}
+
+fn isRegexOther(cp: u21) bool {
+    return !isUnicodeWhitespace(cp) and !isUnicodeLetter(cp) and !isUnicodeNumber(cp);
 }
 
 fn nextCp(text: []const u8, pos: usize) struct { cp: u21, len: usize } {
@@ -417,63 +452,115 @@ fn nextCp(text: []const u8, pos: usize) struct { cp: u21, len: usize } {
     return .{ .cp = cp, .len = l };
 }
 
+fn contractionLen(text: []const u8, pos: usize) usize {
+    if (text[pos] != '\'' or pos + 1 >= text.len) return 0;
+    const tails = [_][]const u8{ "re", "ve", "ll", "s", "t", "m", "d" };
+    for (tails) |tail| {
+        if (text.len - pos - 1 >= tail.len and std.ascii.eqlIgnoreCase(text[pos + 1 ..][0..tail.len], tail)) {
+            return 1 + tail.len;
+        }
+    }
+    return 0;
+}
+
+/// Match `[^\r\n\p{L}\p{N}]?\p{L}+` at byte offset `start`.
+fn letterSequenceEnd(text: []const u8, start: usize) ?usize {
+    const first = nextCp(text, start);
+    var cursor = start;
+    if (!isUnicodeLetter(first.cp)) {
+        // The optional leading character may be punctuation, a symbol, or
+        // whitespace other than CR/LF, but not a letter or number.
+        if (first.cp == '\r' or first.cp == '\n' or isUnicodeNumber(first.cp)) return null;
+        cursor = start + first.len;
+        if (cursor >= text.len) return null;
+        if (!isUnicodeLetter(nextCp(text, cursor).cp)) return null;
+    }
+    var end = cursor;
+    while (end < text.len) {
+        const c = nextCp(text, end);
+        if (!isUnicodeLetter(c.cp)) break;
+        end += c.len;
+    }
+    return if (end > start) end else null;
+}
+
+/// Match ` ?[^\s\p{L}\p{N}]+[\r\n]*` at byte offset `start`.
+fn otherSequenceEnd(text: []const u8, start: usize) ?usize {
+    var cursor = start;
+    if (text[start] == ' ' and start + 1 < text.len and isRegexOther(nextCp(text, start + 1).cp)) {
+        cursor = start + 1;
+    }
+    if (!isRegexOther(nextCp(text, cursor).cp)) return null;
+    var end = cursor;
+    while (end < text.len) {
+        const c = nextCp(text, end);
+        if (!isRegexOther(c.cp)) break;
+        end += c.len;
+    }
+    while (end < text.len and (text[end] == '\r' or text[end] == '\n')) end += 1;
+    return end;
+}
+
+/// Match the three whitespace alternatives `\s*[\r\n]+`, `\s+(?!\S)`,
+/// `\s+` at byte offset `start`. The middle alternative is greedy but
+/// backtracks: before non-whitespace it consumes all but the final
+/// whitespace character, leaving that character available as the optional
+/// prefix of a following word/punctuation token.
+fn whitespaceSequenceEnd(text: []const u8, start: usize) ?usize {
+    if (!isUnicodeWhitespace(nextCp(text, start).cp)) return null;
+    var end = start;
+    var last_start = start;
+    var after_last_newline: ?usize = null;
+    while (end < text.len) {
+        const c = nextCp(text, end);
+        if (!isUnicodeWhitespace(c.cp)) break;
+        last_start = end;
+        end += c.len;
+        if (c.cp == '\r' or c.cp == '\n') after_last_newline = end;
+    }
+    if (after_last_newline) |nl_end| return nl_end;
+    if (end == text.len) return end;
+    if (last_start > start) return last_start;
+    return end;
+}
+
+/// Pre-tokenize with the Qwen2/Qwen3 byte-level BPE regex:
+///
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|`
+/// ` ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+///
+/// This is intentionally a direct implementation rather than a regex
+/// dependency. Unicode letters/numbers use the general-category tables in
+/// `unicode_tables.zig`; combining marks are therefore *not* letters (this
+/// matters for scripts such as Devanagari and matches the upstream regex).
 pub fn pretokenize(alloc: std.mem.Allocator, text: []const u8) LoadError![][]u8 {
     var chunks: std.ArrayList([]u8) = .empty;
     errdefer {
         for (chunks.items) |c| alloc.free(c);
         chunks.deinit(alloc);
     }
-    var i: usize = 0;
-    while (i < text.len) {
-        const start = i;
-        if (text[i] == '\'' and i + 1 < text.len) {
-            const rest_len = text.len - (i + 1);
-            const tails = [_][]const u8{ "re", "ve", "ll", "s", "t", "m", "d" };
-            var matched: usize = 0;
-            for (tails) |t| {
-                if (rest_len >= t.len and std.ascii.eqlIgnoreCase(text[i + 1 ..][0..t.len], t)) {
-                    matched = t.len;
-                    break;
-                }
-            }
-            if (matched > 0) {
-                try chunks.append(alloc, try alloc.dupe(u8, text[start .. i + 1 + matched]));
-                i = i + 1 + matched;
-                continue;
-            }
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const start = pos;
+        var end: usize = 0;
+        const contraction_len = contractionLen(text, start);
+        if (contraction_len != 0) {
+            end = start + contraction_len;
+        } else if (letterSequenceEnd(text, start)) |e| {
+            end = e;
+        } else if (isUnicodeNumber(nextCp(text, start).cp)) {
+            end = start + nextCp(text, start).len;
+        } else if (otherSequenceEnd(text, start)) |e| {
+            end = e;
+        } else if (whitespaceSequenceEnd(text, start)) |e| {
+            end = e;
+        } else {
+            // Every Unicode scalar value is covered by one of the classes
+            // above. This is only a malformed-UTF-8/fallback path.
+            end = start + nextCp(text, start).len;
         }
-        var j = i;
-        if (text[j] == ' ' and j + 1 < text.len) {
-            const nx = nextCp(text, j + 1);
-            if (nx.cp != ' ' and nx.cp != '\t' and nx.cp != '\n' and nx.cp != '\r') {
-                j += 1;
-            }
-        }
-        const first = nextCp(text, j);
-        if (first.cp == ' ' or first.cp == '\t' or first.cp == '\n' or first.cp == '\r' or first.cp == 0x0B or first.cp == 0x0C) {
-            var k = j;
-            while (k < text.len) {
-                const c = nextCp(text, k);
-                if (classify(c.cp) != .space) break;
-                k += c.len;
-            }
-            const has_next_word = k < text.len;
-            const end = if (has_next_word and k > j + 1) k - 1 else k;
-            try chunks.append(alloc, try alloc.dupe(u8, text[start..end]));
-            i = end;
-            continue;
-        }
-        const kind = classify(first.cp);
-        var k = j;
-        while (k < text.len) {
-            const c = nextCp(text, k);
-            var ck = classify(c.cp);
-            if (ck == .other and c.cp > 0x7F) ck = .other;
-            if (ck != kind) break;
-            k += c.len;
-        }
-        try chunks.append(alloc, try alloc.dupe(u8, text[start..k]));
-        i = k;
+        try chunks.append(alloc, try alloc.dupe(u8, text[start..end]));
+        pos = end;
     }
     return chunks.toOwnedSlice(alloc) catch return error.OutOfMemory;
 }
@@ -521,8 +608,10 @@ pub fn fromTokenList(alloc: std.mem.Allocator, tokens: []const []const u8, merge
     var tok = try emptyTokenizer(alloc);
     errdefer tok.deinit();
     tok.byte_level = true;
+    const token_copies = alloc.alloc([]const u8, tokens.len) catch return error.OutOfMemory;
     for (tokens, 0..) |t, idx| {
         const copy = try alloc.dupe(u8, t);
+        token_copies[idx] = copy;
         tok.vocab.put(copy, @intCast(idx)) catch return error.OutOfMemory;
     }
     for (merges_strs, 0..) |m, idx| {
@@ -538,6 +627,9 @@ pub fn fromTokenList(alloc: std.mem.Allocator, tokens: []const []const u8, merge
         }
     }
     try finishByIdTable(alloc, &tok, tok.vocab);
+    if (tok.tokens_by_id.len == token_copies.len) {
+        for (token_copies, 0..) |copy, idx| tok.tokens_by_id[idx] = copy;
+    }
     return tok;
 }
 
@@ -617,11 +709,17 @@ pub fn loadTokenizerJson(alloc: std.mem.Allocator, src: []const u8) LoadError!To
         if (at.* == .array) {
             for (at.array) |e| {
                 if (e.get("content")) |c| {
-                    const name = c.asString() orelse continue;
+                    const name_raw = c.asString() orelse continue;
                     const idv = e.get("id");
                     if (idv != null and idv.?.asInt() != null and idv.?.asInt().? >= 0) {
-                        const ncopy = try alloc.dupe(u8, name);
-                        tok.specials.put(ncopy, @intCast(idv.?.asInt().?)) catch return error.OutOfMemory;
+                        const ncopy = try decStr(alloc, name_raw);
+                        const id: u32 = @intCast(idv.?.asInt().?);
+                        const special = if (e.get("special")) |sp| sp.asBool() orelse false else false;
+                        if (special) {
+                            tok.specials.put(ncopy, id) catch return error.OutOfMemory;
+                        } else {
+                            tok.vocab.put(ncopy, id) catch return error.OutOfMemory;
+                        }
                     }
                 }
             }
@@ -798,48 +896,95 @@ pub fn loadSentencePiece(alloc: std.mem.Allocator, src: []const u8) LoadError!To
     return tok;
 }
 
+fn isWhisperTimestampTokenName(name: []const u8) bool {
+    return name.len >= 8 and name[0] == '<' and name[1] == '|' and name[name.len - 2] == '|' and name[name.len - 1] == '>' and std.ascii.isDigit(name[2]);
+}
+
+fn putAddedToken(self: *Tokenizer, name: []const u8, id: u32, special: bool) LoadError!void {
+    if (special) {
+        self.specials.put(name, id) catch return error.OutOfMemory;
+    } else {
+        // Timestamp tokens are added tokens but deliberately are not marked
+        // special in Whisper tokenizer configs. They still need vocab/table
+        // entries so high-ID model outputs decode and round-trip correctly.
+        self.vocab.put(name, id) catch return error.OutOfMemory;
+    }
+}
+
+fn extendTokensById(self: *Tokenizer) LoadError!void {
+    var max_id_plus: usize = self.tokens_by_id.len;
+    var vit = self.vocab.iterator();
+    while (vit.next()) |e| if (e.value_ptr.* + 1 > max_id_plus) {
+        max_id_plus = e.value_ptr.* + 1;
+    };
+    var sit = self.specials.iterator();
+    while (sit.next()) |e| if (e.value_ptr.* + 1 > max_id_plus) {
+        max_id_plus = e.value_ptr.* + 1;
+    };
+    if (max_id_plus <= self.tokens_by_id.len) {
+        vit = self.vocab.iterator();
+        while (vit.next()) |e| self.tokens_by_id[e.value_ptr.*] = e.key_ptr.*;
+        sit = self.specials.iterator();
+        while (sit.next()) |e| self.tokens_by_id[e.value_ptr.*] = e.key_ptr.*;
+        return;
+    }
+    const by_id = self.alloc.alloc(?[]const u8, max_id_plus) catch return error.OutOfMemory;
+    for (by_id) |*slot| slot.* = null;
+    const old_len = @min(self.tokens_by_id.len, by_id.len);
+    @memcpy(by_id[0..old_len], self.tokens_by_id[0..old_len]);
+    self.alloc.free(self.tokens_by_id);
+    self.tokens_by_id = by_id;
+    vit = self.vocab.iterator();
+    while (vit.next()) |e| self.tokens_by_id[e.value_ptr.*] = e.key_ptr.*;
+    sit = self.specials.iterator();
+    while (sit.next()) |e| self.tokens_by_id[e.value_ptr.*] = e.key_ptr.*;
+}
+
+/// Merge tokenizer_config `added_tokens_decoder` entries or the standalone
+/// Whisper `added_tokens.json` object. The `special` flag is significant:
+/// language/control tokens are special, while timestamp tokens are decodable
+/// non-special added tokens. Standalone added-token maps carry no flags, so
+/// numeric Whisper timestamp spellings are classified as non-special and the
+/// rest keep the historical control-token behavior.
 pub fn mergeAddedTokens(self: *Tokenizer, config_src: []const u8) LoadError!void {
     const root = json.parse(self.alloc, config_src) catch |e| switch (e) {
         error.InvalidJson => return error.InvalidHeader,
         error.OutOfMemory => return error.OutOfMemory,
     };
+    var merged = false;
     if (root.get("added_tokens_decoder")) |atd| {
         if (atd.* == .object) {
             for (atd.object) |f| {
                 if (f.value.asInt()) |idv| {
                     if (idv < 0) continue;
                     const name = try decStr(self.alloc, f.key);
-                    self.specials.put(name, @intCast(idv)) catch return error.OutOfMemory;
+                    try putAddedToken(self, name, @intCast(idv), !isWhisperTimestampTokenName(name));
+                    merged = true;
                     continue;
                 }
                 if (f.value.get("content")) |c| {
                     if (c.asString()) |content| {
                         const idv = std.fmt.parseInt(u32, f.key, 10) catch continue;
                         const name = try decStr(self.alloc, content);
-                        self.specials.put(name, idv) catch return error.OutOfMemory;
+                        const special = if (f.value.get("special")) |sp| sp.asBool() orelse false else false;
+                        try putAddedToken(self, name, idv, special);
+                        merged = true;
                     }
                 }
             }
         }
-    }
-    if (root.get("added_tokens_decoder")) |_| {
-        const vocab_copy = self.vocab;
-        _ = vocab_copy;
-        var max_id_plus: usize = self.tokens_by_id.len;
-        var sit = self.specials.iterator();
-        while (sit.next()) |e| if (e.value_ptr.* + 1 > max_id_plus) {
-            max_id_plus = e.value_ptr.* + 1;
-        };
-        if (max_id_plus > self.tokens_by_id.len) {
-            const by_id = self.alloc.alloc(?[]const u8, max_id_plus) catch return error.OutOfMemory;
-            for (by_id) |*slot| slot.* = null;
-            @memcpy(by_id[0..self.tokens_by_id.len], self.tokens_by_id);
-            self.alloc.free(self.tokens_by_id);
-            self.tokens_by_id = by_id;
-            sit = self.specials.iterator();
-            while (sit.next()) |e| self.tokens_by_id[e.value_ptr.*] = e.key_ptr.*;
+    } else if (root == .object) {
+        // Standalone added_tokens.json: {"<|endoftext|>": 51865, ...}.
+        for (root.object) |f| {
+            const idv = f.value.asInt() orelse continue;
+            if (idv < 0 or idv > 1_000_000) continue;
+            if (!std.mem.startsWith(u8, f.key, "<|")) continue;
+            const name = try decStr(self.alloc, f.key);
+            try putAddedToken(self, name, @intCast(idv), !isWhisperTimestampTokenName(name));
+            merged = true;
         }
     }
+    if (merged) try extendTokensById(self);
 }
 
 test "tokenizer.json Sequence ByteLevel pretokenizer sets byte_level" {
@@ -872,6 +1017,42 @@ test "tokenizer.json Sequence ByteLevel pretokenizer sets byte_level" {
     var tok3 = try loadTokenizerJson(alloc, spaced);
     defer tok3.deinit();
     try std.testing.expect(!tok3.byte_level);
+}
+
+test "qwen regex pretokenizer segmentation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const Case = struct { input: []const u8, want: []const []const u8 };
+    const cases = [_]Case{
+        .{ .input = "  hello", .want = &.{ " ", " hello" } },
+        .{ .input = "hello  world", .want = &.{ "hello", " ", " world" } },
+        .{ .input = "\n\n\n**", .want = &.{ "\n\n\n", "**" } },
+        .{ .input = "abc\n\n  x", .want = &.{ "abc", "\n\n", " ", " x" } },
+        .{ .input = "[天气, tribal chieftain]\n语音", .want = &.{ "[天气", ",", " tribal", " chieftain", "]\n", "语音" } },
+        .{ .input = "hello\nworld", .want = &.{ "hello", "\n", "world" } },
+        .{ .input = " \nhello", .want = &.{ " \n", "hello" } },
+        .{ .input = "  \n\nhello", .want = &.{ "  \n\n", "hello" } },
+        .{ .input = "a1b23", .want = &.{ "a", "1", "b", "2", "3" } },
+        .{ .input = "１２3", .want = &.{ "１", "２", "3" } },
+        .{ .input = "中文abc", .want = &.{"中文abc"} },
+        .{ .input = "¿Cómo", .want = &.{"¿Cómo"} },
+        // Combining vowel signs are category M, not L, so the upstream
+        // regex splits Devanagari in this non-intuitive but exact way.
+        .{ .input = "हिन्दी", .want = &.{ "ह", "िन", "्द", "ी" } },
+        .{ .input = "ภาษาไทย", .want = &.{"ภาษาไทย"} },
+        .{ .input = "العربية", .want = &.{"العربية"} },
+        .{ .input = "Ελληνικά", .want = &.{"Ελληνικά"} },
+        .{ .input = "  123", .want = &.{ " ", " ", "1", "2", "3" } },
+        .{ .input = "  !", .want = &.{ " ", " !" } },
+        .{ .input = "hello   ", .want = &.{ "hello", "   " } },
+        .{ .input = "it's YOU'RE", .want = &.{ "it", "'s", " YOU", "'RE" } },
+    };
+    for (cases) |c| {
+        const chunks = try pretokenize(alloc, c.input);
+        try std.testing.expectEqual(c.want.len, chunks.len);
+        for (c.want, chunks) |want, got| try std.testing.expectEqualStrings(want, got);
+    }
 }
 
 test "bpe byte roundtrip" {
@@ -967,6 +1148,39 @@ test "sentencepiece protobuf load and decode" {
     try std.testing.expectEqualStrings("hello world", dec);
     const dec_sp = try tok.decode(&[_]u32{ 3, 1 });
     try std.testing.expectEqualStrings("<|en|> hello", dec_sp);
+}
+
+test "whisper added token ids and special flags" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tok = try loadVocabMerges(alloc,
+        \\{"<|endoftext|>":0,"<|0.00|>":1,"!":2}
+    ,
+        "#version: 0.2\n"
+    );
+    try mergeAddedTokens(&tok,
+        \\{"added_tokens_decoder":{
+        \\ "51865":{"content":"<|endoftext|>","special":true},
+        \\ "51866":{"content":"<|startoftranscript|>","special":true},
+        \\ "51885":{"content":"<|fi|>","special":true},
+        \\ "51968":{"content":"<|transcribe|>","special":true},
+        \\ "51972":{"content":"<|notimestamps|>","special":true},
+        \\ "51973":{"content":"<|0.00|>","special":false}
+        \\}}
+    );
+    try std.testing.expectEqual(@as(u32,51865),try tok.findSpecial("<|endoftext|>"));
+    try std.testing.expectEqual(@as(u32,51885),try tok.findSpecial("<|fi|>"));
+    try std.testing.expectEqual(@as(u32,51968),try tok.findSpecial("<|transcribe|>"));
+    try std.testing.expectEqual(@as(u32,51972),try tok.findSpecial("<|notimestamps|>"));
+    try std.testing.expectEqual(@as(u32,51973),tok.vocab.get("<|0.00|>").?);
+    try std.testing.expect(!tok.isSpecial(51973));
+    try std.testing.expectEqualStrings("<|0.00|>",tok.tokens_by_id[51973].?);
+    // Standalone added_tokens.json carries the same IDs without flags.
+    try mergeAddedTokens(&tok,
+        \\{"<|endoftext|>":51865,"<|0.00|>":51973}
+    );
+    try std.testing.expectEqual(@as(u32,51973),tok.vocab.get("<|0.00|>").?);
 }
 
 test "greedy tokenization for hotwords" {

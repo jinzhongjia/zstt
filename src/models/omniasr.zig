@@ -71,18 +71,84 @@ pub const OmniasrModel = struct {
     ctc_b: []const f32,
 };
 
+fn viewFirst(table: st.TensorTable, a: []const u8, b: []const u8) LoadError!dt.TensorView {
+    if (reqView(table, a)) |v| return v else |_| {}
+    if (table.get(b)) |v| return v;
+    return error.MissingTensor;
+}
+
+fn f32First(table: st.TensorTable, alloc: std.mem.Allocator, a: []const u8, b: []const u8) LoadError![]const f32 {
+    const v = try viewFirst(table, a, b);
+    return v.materializeF32(alloc);
+}
+
+fn f32FirstP(table: st.TensorTable, alloc: std.mem.Allocator, pa: []const u8, fa: []const u8, pb: []const u8, fb: []const u8) LoadError![]const f32 {
+    const a = try fmtAlloc(alloc, "{s}{s}", .{ pa, fa });
+    const b = try fmtAlloc(alloc, "{s}{s}", .{ pb, fb });
+    return f32First(table, alloc, a, b);
+}
+
+fn viewFirstP(table: st.TensorTable, alloc: std.mem.Allocator, pa: []const u8, fa: []const u8, pb: []const u8, fb: []const u8) LoadError!dt.TensorView {
+    const a = try fmtAlloc(alloc, "{s}{s}", .{ pa, fa });
+    const b = try fmtAlloc(alloc, "{s}{s}", .{ pb, fb });
+    return viewFirst(table, a, b);
+}
+
+fn foldPositionalWeight(alloc: std.mem.Allocator, direct: ?dt.TensorView, wg: ?dt.TensorView, wv: ?dt.TensorView, d: usize, cin: usize, kernel: usize) LoadError![]const f32 {
+    if (direct) |v| {
+        if (v.ndim != 3 or v.dim(0) != d or v.dim(1) != cin or v.dim(2) != kernel) return error.DimensionMismatch;
+        return v.materializeF32(alloc);
+    }
+    const g = wg orelse return error.MissingTensor;
+    const vv = wv orelse return error.MissingTensor;
+    if (vv.ndim != 3 or vv.dim(0) != d or vv.dim(1) != cin or vv.dim(2) != kernel) return error.DimensionMismatch;
+    const out = try alloc.alloc(f32, d * cin * kernel);
+    const gn = g.numel() catch return error.DimensionMismatch;
+    if (gn == kernel) {
+        // fairseq2 applies weight_norm(..., dim=2): normalize each kernel
+        // slice over output/input channels, then scale by one g per tap.
+        for (0..kernel) |ki| {
+            var ss: f64 = 0;
+            for (0..d * cin) |i| {
+                const x = vv.valueAtF32(i * kernel + ki);
+                ss += @as(f64, x) * x;
+            }
+            const scale = g.valueAtF32(ki) / @as(f32, @floatCast(@sqrt(ss)));
+            for (0..d * cin) |i| out[i * kernel + ki] = vv.valueAtF32(i * kernel + ki) * scale;
+        }
+    } else if (gn == d) {
+        const rown = cin * kernel;
+        for (0..d) |oc| {
+            var ss: f64 = 0;
+            for (0..rown) |i| {
+                const x = vv.valueAtF32(oc * rown + i);
+                ss += @as(f64, x) * x;
+            }
+            const scale = g.valueAtF32(oc) / @as(f32, @floatCast(@sqrt(ss)));
+            for (0..rown) |i| out[oc * rown + i] = vv.valueAtF32(oc * rown + i) * scale;
+        }
+    } else return error.DimensionMismatch;
+    return out;
+}
+
 pub fn load(alloc: std.mem.Allocator, table_in: st.TensorTable, cfg: Cfg) LoadError!OmniasrModel {
     const table = table_in;
     if (cfg.hidden == 0 or cfg.heads == 0 or cfg.hidden % cfg.heads != 0) return error.InvalidConfig;
     if (cfg.layers == 0 or cfg.vocab_size == 0 or cfg.conv_stages == 0) return error.InvalidConfig;
+    // Dual layout: HF safetensors (`model.audio_tower.*`, `ctc_head.*`) and
+    // official fairseq2 `.pt` (`{model.}encoder_frontend.*`,
+    // `{model.}encoder.layers.*`, `{model.}final_proj.*`).
+    const hf = table.get("ctc_head.weight") != null;
+    const fair_prefix: []const u8 = if (table.get("model.final_proj.weight") != null) "model." else "";
     const convs = try alloc.alloc(ConvStage, cfg.conv_stages);
     for (0..cfg.conv_stages) |i| {
         const p = try fmtAlloc(alloc, "model.audio_tower.subsampling.conv_layers.{d}.", .{i});
+        const fp = try fmtAlloc(alloc, "{s}encoder_frontend.feature_extractor.layers.{d}.", .{ fair_prefix, i });
         convs[i] = .{
-            .w = try reqF32P(table, alloc, p, "conv.weight"),
-            .b = try reqF32P(table, alloc, p, "conv.bias"),
-            .ln_w = try reqF32P(table, alloc, p, "layer_norm.weight"),
-            .ln_b = try reqF32P(table, alloc, p, "layer_norm.bias"),
+            .w = try f32FirstP(table, alloc, p, "conv.weight", fp, "conv.weight"),
+            .b = try f32FirstP(table, alloc, p, "conv.bias", fp, "conv.bias"),
+            .ln_w = try f32FirstP(table, alloc, p, "layer_norm.weight", fp, "layer_norm.weight"),
+            .ln_b = try f32FirstP(table, alloc, p, "layer_norm.bias", fp, "layer_norm.bias"),
             .kernel = cfg.conv_kernel[i],
             .stride = cfg.conv_stride[i],
         };
@@ -92,39 +158,55 @@ pub fn load(alloc: std.mem.Allocator, table_in: st.TensorTable, cfg: Cfg) LoadEr
         const p = try fmtAlloc(alloc, "model.audio_tower.layers.{d}.", .{i});
         const ap = try fmtAlloc(alloc, "{s}attention.", .{p});
         const fp = try fmtAlloc(alloc, "{s}feed_forward.", .{p});
+        const fl = try fmtAlloc(alloc, "{s}encoder.layers.{d}.", .{ fair_prefix, i });
+        const sa = try fmtAlloc(alloc, "{s}self_attn.", .{fl});
+        const ff = try fmtAlloc(alloc, "{s}ffn.", .{fl});
         layers[i] = .{
-            .ln1_w = try reqF32P(table, alloc, p, "layer_norm.weight"),
-            .ln1_b = try reqF32P(table, alloc, p, "layer_norm.bias"),
-            .q_w = try reqViewP(table, alloc, ap, "q_proj.weight"),
-            .q_b = try reqF32P(table, alloc, ap, "q_proj.bias"),
-            .k_w = try reqViewP(table, alloc, ap, "k_proj.weight"),
-            .k_b = try reqF32P(table, alloc, ap, "k_proj.bias"),
-            .v_w = try reqViewP(table, alloc, ap, "v_proj.weight"),
-            .v_b = try reqF32P(table, alloc, ap, "v_proj.bias"),
-            .o_w = try reqViewP(table, alloc, ap, "out_proj.weight"),
-            .o_b = try reqF32P(table, alloc, ap, "out_proj.bias"),
-            .ln2_w = try reqF32P(table, alloc, p, "final_layer_norm.weight"),
-            .ln2_b = try reqF32P(table, alloc, p, "final_layer_norm.bias"),
-            .fc1_w = try reqViewP(table, alloc, fp, "intermediate_dense.weight"),
-            .fc1_b = try reqF32P(table, alloc, fp, "intermediate_dense.bias"),
-            .fc2_w = try reqViewP(table, alloc, fp, "output_dense.weight"),
-            .fc2_b = try reqF32P(table, alloc, fp, "output_dense.bias"),
+            .ln1_w = try f32FirstP(table, alloc, p, "layer_norm.weight", fl, "self_attn_layer_norm.weight"),
+            .ln1_b = try f32FirstP(table, alloc, p, "layer_norm.bias", fl, "self_attn_layer_norm.bias"),
+            .q_w = try viewFirstP(table, alloc, ap, "q_proj.weight", sa, "q_proj.weight"),
+            .q_b = try f32FirstP(table, alloc, ap, "q_proj.bias", sa, "q_proj.bias"),
+            .k_w = try viewFirstP(table, alloc, ap, "k_proj.weight", sa, "k_proj.weight"),
+            .k_b = try f32FirstP(table, alloc, ap, "k_proj.bias", sa, "k_proj.bias"),
+            .v_w = try viewFirstP(table, alloc, ap, "v_proj.weight", sa, "v_proj.weight"),
+            .v_b = try f32FirstP(table, alloc, ap, "v_proj.bias", sa, "v_proj.bias"),
+            .o_w = try viewFirstP(table, alloc, ap, "out_proj.weight", sa, "output_proj.weight"),
+            .o_b = try f32FirstP(table, alloc, ap, "out_proj.bias", sa, "output_proj.bias"),
+            .ln2_w = try f32FirstP(table, alloc, p, "final_layer_norm.weight", fl, "ffn_layer_norm.weight"),
+            .ln2_b = try f32FirstP(table, alloc, p, "final_layer_norm.bias", fl, "ffn_layer_norm.bias"),
+            .fc1_w = try viewFirstP(table, alloc, fp, "intermediate_dense.weight", ff, "inner_proj.weight"),
+            .fc1_b = try f32FirstP(table, alloc, fp, "intermediate_dense.bias", ff, "inner_proj.bias"),
+            .fc2_w = try viewFirstP(table, alloc, fp, "output_dense.weight", ff, "output_proj.weight"),
+            .fc2_b = try f32FirstP(table, alloc, fp, "output_dense.bias", ff, "output_proj.bias"),
         };
     }
+    const d: usize = cfg.hidden;
+    const pos_groups: usize = cfg.pos_groups;
+    const pos_kernel: usize = cfg.pos_kernel;
+    if (d % pos_groups != 0) return error.InvalidConfig;
+    const pos_in = d / pos_groups;
+    const pos_direct = table.get("model.audio_tower.encode_positions.conv.weight");
+    const pos_g = if (hf) null else table.get(try fmtAlloc(alloc, "{s}encoder_frontend.pos_encoder.conv.weight_g", .{fair_prefix}));
+    const pos_v = if (hf) null else table.get(try fmtAlloc(alloc, "{s}encoder_frontend.pos_encoder.conv.weight_v", .{fair_prefix}));
+    const fair = struct {
+        fn pre(a: std.mem.Allocator, pfx: []const u8, suffix: []const u8) LoadError![]const u8 {
+            return fmtAlloc(a, "{s}{s}", .{ pfx, suffix });
+        }
+    }.pre;
     return .{
         .cfg = cfg,
         .convs = convs,
-        .sub_ln_w = try reqF32(table, alloc, "model.audio_tower.subsampling.layer_norm.weight"),
-        .sub_ln_b = try reqF32(table, alloc, "model.audio_tower.subsampling.layer_norm.bias"),
-        .proj_w = try reqView(table, "model.audio_tower.subsampling.projection.weight"),
-        .proj_b = try reqF32(table, alloc, "model.audio_tower.subsampling.projection.bias"),
-        .pos_w = try reqF32(table, alloc, "model.audio_tower.encode_positions.conv.weight"),
-        .pos_b = try reqF32(table, alloc, "model.audio_tower.encode_positions.conv.bias"),
+        .sub_ln_w = try f32First(table, alloc, "model.audio_tower.subsampling.layer_norm.weight", try fair(alloc, fair_prefix, "encoder_frontend.post_extract_layer_norm.weight")),
+        .sub_ln_b = try f32First(table, alloc, "model.audio_tower.subsampling.layer_norm.bias", try fair(alloc, fair_prefix, "encoder_frontend.post_extract_layer_norm.bias")),
+        .proj_w = try viewFirst(table, "model.audio_tower.subsampling.projection.weight", try fair(alloc, fair_prefix, "encoder_frontend.model_dim_proj.weight")),
+        .proj_b = try f32First(table, alloc, "model.audio_tower.subsampling.projection.bias", try fair(alloc, fair_prefix, "encoder_frontend.model_dim_proj.bias")),
+        .pos_w = try foldPositionalWeight(alloc, pos_direct, pos_g, pos_v, d, pos_in, pos_kernel),
+        .pos_b = try f32First(table, alloc, "model.audio_tower.encode_positions.conv.bias", try fair(alloc, fair_prefix, "encoder_frontend.pos_encoder.conv.bias")),
         .layers = layers,
-        .final_ln_w = try reqF32(table, alloc, "model.audio_tower.layer_norm.weight"),
-        .final_ln_b = try reqF32(table, alloc, "model.audio_tower.layer_norm.bias"),
-        .ctc_w = try reqView(table, "ctc_head.weight"),
-        .ctc_b = try reqF32(table, alloc, "ctc_head.bias"),
+        .final_ln_w = try f32First(table, alloc, "model.audio_tower.layer_norm.weight", try fair(alloc, fair_prefix, "encoder.layer_norm.weight")),
+        .final_ln_b = try f32First(table, alloc, "model.audio_tower.layer_norm.bias", try fair(alloc, fair_prefix, "encoder.layer_norm.bias")),
+        .ctc_w = try viewFirst(table, "ctc_head.weight", try fair(alloc, fair_prefix, "final_proj.weight")),
+        .ctc_b = try f32First(table, alloc, "ctc_head.bias", try fair(alloc, fair_prefix, "final_proj.bias")),
     };
 }
 

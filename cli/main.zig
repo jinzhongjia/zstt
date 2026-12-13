@@ -45,12 +45,13 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\zstt - pure-Zig offline speech-to-text (Whisper / Cohere Transcribe 2.0 / Qwen3-ASR / Nemotron 3.5 ASR / SenseVoice / Moonshine / Zipformer)
         \\
         \\Usage:
-        \\  zstt transcribe --model <HF-dir|.gguf|.zpack|ONNX-dir> --audio <wav> [--lang auto|xx] [--threads N] [--max-tokens N]
+        \\  zstt transcribe --model <HF-dir|.gguf|.zpack|ONNX-dir> --audio <wav> [--lang auto|xx] [--mode verbatim|clean] [--threads N] [--max-tokens N]
         \\                     [--hotword <text>]... [--hotword-boost N]
         \\  zstt <wav> --model <dir>            same (subcommand optional)
         \\  zstt inspect --model <HF-dir|.gguf|.zpack> [--verify]
         \\  zstt quantize --model <HF-dir> --out <out.gguf> [--f32]   Q8_0 unless --f32
         \\  zstt convert --model <HF-dir> --out <out.zpack> [--quant q4|q8|f32|f16|bf16]
+        \\                              [--quant-keep-q8 <glob>] [--quant-keep-f32 <glob>]
         \\  zstt verify --model <out.zpack>          check structure and payload CRC32s
         \\  zstt mel-dump --audio <wav> [--n-mels 80|128] [--expect-frames 3000]
         \\  zstt serve --model <dir>            read wav paths from stdin, one per line
@@ -63,6 +64,7 @@ const Opts = struct {
     model: ?[]const u8 = null,
     audio: ?[]const u8 = null,
     lang: []const u8 = "auto",
+    mode: []const u8 = "verbatim",
     threads: u32 = 0,
     max_tokens: i32 = 0,
     out_path: ?[]const u8 = null,
@@ -70,11 +72,14 @@ const Opts = struct {
     expect_frames: u32 = 0,
     f32_only: bool = false,
     quant_mode: []const u8 = "q4",
+    quant_keep_q8: std.ArrayList([]const u8) = .empty,
+    quant_keep_f32: std.ArrayList([]const u8) = .empty,
     verify_checksums: bool = false,
     debug: bool = false,
     no_normalize: bool = false,
     cohere: bool = false,
     nemotron: bool = false,
+    parakeet: bool = false,
     sensevoice: bool = false,
     zipformer: bool = false,
     full_padding: bool = false,
@@ -83,6 +88,13 @@ const Opts = struct {
     hotwords: std.ArrayList([]const u8) = .empty,
     hotword_boost: f32 = 2.0,
     positional: std.ArrayList([]const u8) = .empty,
+
+    fn deinit(self: *Opts, gpa: std.mem.Allocator) void {
+        self.hotwords.deinit(gpa);
+        self.positional.deinit(gpa);
+        self.quant_keep_q8.deinit(gpa);
+        self.quant_keep_f32.deinit(gpa);
+    }
 };
 
 fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
@@ -99,6 +111,9 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         } else if (std.mem.eql(u8, a, "--lang") and i + 1 < args.len) {
             i += 1;
             o.lang = args[i];
+        } else if (std.mem.eql(u8, a, "--mode") and i + 1 < args.len) {
+            i += 1;
+            o.mode = args[i];
         } else if (std.mem.eql(u8, a, "--threads") and i + 1 < args.len) {
             i += 1;
             o.threads = std.fmt.parseInt(u32, args[i], 10) catch 0;
@@ -132,6 +147,8 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
             o.cohere = true;
         } else if (std.mem.eql(u8, a, "--nemotron")) {
             o.nemotron = true;
+        } else if (std.mem.eql(u8, a, "--parakeet")) {
+            o.parakeet = true;
         } else if (std.mem.eql(u8, a, "--sensevoice")) {
             o.sensevoice = true;
         } else if (std.mem.eql(u8, a, "--zipformer")) {
@@ -143,6 +160,12 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         } else if (std.mem.eql(u8, a, "--quant") and i + 1 < args.len) {
             i += 1;
             o.quant_mode = args[i];
+        } else if (std.mem.eql(u8, a, "--quant-keep-q8") and i + 1 < args.len) {
+            i += 1;
+            try o.quant_keep_q8.append(gpa, args[i]);
+        } else if (std.mem.eql(u8, a, "--quant-keep-f32") and i + 1 < args.len) {
+            i += 1;
+            try o.quant_keep_f32.append(gpa, args[i]);
         } else if (std.mem.eql(u8, a, "--f32")) {
             o.f32_only = true;
         } else if (std.mem.startsWith(u8, a, "--model=")) {
@@ -168,7 +191,8 @@ fn readWholeFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
 }
 
 fn transcribeFile(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, wav_path: []const u8, rest: []const [:0]const u8) !void {
-    const opts = try parseOpts(gpa, rest);
+    var opts = try parseOpts(gpa, rest);
+    defer opts.deinit(gpa);
     const model_path = opts.model orelse {
         try out.writeAll("error: missing --model <HF-dir|.gguf>\n");
         std.process.exit(2);
@@ -183,6 +207,7 @@ fn transcribeFile(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, wav_p
         .debug_dump = opts.debug,
         .trim_padding = opts.trim_padding and !opts.full_padding,
         .use_gpu = !opts.no_gpu,
+        .cohere_mode = opts.mode,
         .hotwords = opts.hotwords.items,
         .hotword_boost = if (opts.hotwords.items.len > 0) opts.hotword_boost else 0,
     });
@@ -196,7 +221,8 @@ fn transcribeFile(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, wav_p
 }
 
 fn cmdTranscribe(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
-    const opts = try parseOpts(gpa, args);
+    var opts = try parseOpts(gpa, args);
+    defer opts.deinit(gpa);
     const audio = opts.audio orelse (if (opts.positional.items.len > 0) opts.positional.items[0] else null) orelse {
         try out.writeAll("error: missing --audio <wav>\n");
         std.process.exit(2);
@@ -205,7 +231,8 @@ fn cmdTranscribe(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: 
 }
 
 fn cmdInspect(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
-    const opts = try parseOpts(gpa, args);
+    var opts = try parseOpts(gpa, args);
+    defer opts.deinit(gpa);
     const model_path = opts.model orelse (if (opts.positional.items.len > 0) opts.positional.items[0] else null) orelse {
         try out.writeAll("error: missing --model <HF-dir|.gguf>\n");
         std.process.exit(2);
@@ -216,7 +243,8 @@ fn cmdInspect(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
 }
 
 fn cmdQuantize(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
-    const opts = try parseOpts(gpa, args);
+    var opts = try parseOpts(gpa, args);
+    defer opts.deinit(gpa);
     const model_path = opts.model orelse (if (opts.positional.items.len > 0) opts.positional.items[0] else null) orelse {
         try out.writeAll("error: missing --model <HF-dir>\n");
         std.process.exit(2);
@@ -239,7 +267,8 @@ fn cmdQuantize(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []
 }
 
 fn cmdConvert(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
-    const opts = try parseOpts(gpa, args);
+    var opts = try parseOpts(gpa, args);
+    defer opts.deinit(gpa);
     const model_path = opts.model orelse (if (opts.positional.items.len > 0) opts.positional.items[0] else null) orelse {
         try out.writeAll("error: missing --model <HF-dir>\n");
         std.process.exit(2);
@@ -264,7 +293,11 @@ fn cmdConvert(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
     };
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    zstt.engine.packPath(io, arena.allocator(), model_path, out_path, mode) catch |e| switch (e) {
+    zstt.engine.packPathWithOptions(io, arena.allocator(), model_path, out_path, .{
+        .mode = mode,
+        .keep_q8 = opts.quant_keep_q8.items,
+        .keep_f32 = opts.quant_keep_f32.items,
+    }) catch |e| switch (e) {
         error.UnsupportedFormat => {
             try out.writeAll("error: unsupported model family for zpack conversion\n");
             try out.flush();
@@ -276,7 +309,8 @@ fn cmdConvert(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
 }
 
 fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
-    const opts = try parseOpts(gpa, args);
+    var opts = try parseOpts(gpa, args);
+    defer opts.deinit(gpa);
     const model_path = opts.model orelse (if (opts.positional.items.len > 0) opts.positional.items[0] else null) orelse {
         try out.writeAll("error: missing --model <out.zpack>\n");
         std.process.exit(2);
@@ -293,7 +327,8 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []co
 }
 
 fn cmdMelDump(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
-    const opts = try parseOpts(gpa, args);
+    var opts = try parseOpts(gpa, args);
+    defer opts.deinit(gpa);
     const audio = opts.audio orelse (if (opts.positional.items.len > 0) opts.positional.items[0] else null) orelse {
         try out.writeAll("error: missing --audio <wav>\n");
         std.process.exit(2);
@@ -340,6 +375,18 @@ fn cmdMelDump(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
         .preemphasis = 0.97,
         .log_kind = .ln,
         .normalize = false,
+        .drop_last_frame = true,
+        .pad_mode = .zero,
+        .target_frames = opts.expect_frames,
+    } else if (opts.parakeet) .{
+        .n_mels = 128,
+        .n_fft = 512,
+        .win_length = 400,
+        .window_periodic = false,
+        .preemphasis = 0.97,
+        .log_kind = .ln,
+        .normalize = false,
+        .per_bin_normalize = true,
         .drop_last_frame = true,
         .pad_mode = .zero,
         .target_frames = opts.expect_frames,
@@ -391,7 +438,8 @@ fn cmdMelDump(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []c
 }
 
 fn cmdServe(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
-    const opts = try parseOpts(gpa, args);
+    var opts = try parseOpts(gpa, args);
+    defer opts.deinit(gpa);
     const model_path = opts.model orelse {
         try out.writeAll("error: missing --model <HF-dir|.gguf>\n");
         std.process.exit(2);
@@ -404,6 +452,7 @@ fn cmdServe(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, args: []con
         .max_new_tokens = opts.max_tokens,
         .trim_padding = opts.trim_padding and !opts.full_padding,
         .use_gpu = !opts.no_gpu,
+        .cohere_mode = opts.mode,
     });
     var stdin_buf: [4096]u8 = undefined;
     const stdin_file: std.Io.File = .stdin();
