@@ -218,6 +218,13 @@ pub fn matVec(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: []f32, 
             return;
         }
     }
+    // Only Q4_0: there the int8 path is ~5x faster than unpacking nibbles to
+    // f32. For Q8_0 it measured about even, so Q8_0 keeps the exact f32 path
+    // instead of paying for activation quantization.
+    if (w.dtype == .q4_0 and w.dim(1) % 32 == 0 and w.dim(1) <= q8_act_max and int8DotAvailable()) {
+        matVecInt8(w, x, bias, out, threads);
+        return;
+    }
     var ctx = MatVecCtx{ .w = w, .x = x, .bias = bias, .out = out };
     const work = @as(u128, w.dim(0)) * @as(u128, w.dim(1));
     if (work < (1 << 21)) {
@@ -225,6 +232,62 @@ pub fn matVec(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: []f32, 
         return;
     }
     pool.parRows(MatVecCtx, &ctx, w.dim(0), threads, matVecRowFn);
+}
+
+/// Largest K whose quantized activations fit the on-stack buffers below.
+const q8_act_max = 32768;
+
+/// Whether the selected kernel set multiplies int8 natively (see
+/// kernels.zig `has_int8_dot`). Set ZSTT_INT8=0 to compare against the f32
+/// dequantizing path.
+fn int8DotAvailable() bool {
+    const S = struct {
+        var state = std.atomic.Value(u8).init(0);
+    };
+    const st = S.state.load(.monotonic);
+    if (st != 0) return st == 2;
+    var r = kern.has_int8_dot and kernelIndex() == 0 and useSimd();
+    const idx = kernelIndex();
+    inline for (kernel_variants, 0..) |V, i| {
+        if (idx == i + 1) r = V.k.has_int8_dot;
+    }
+    if (comptime builtin.link_libc and builtin.os.tag != .windows) {
+        if (std.c.getenv("ZSTT_INT8")) |v| {
+            if (v[0] == '0') r = false;
+        }
+    }
+    S.state.store(if (r) 2 else 1, .monotonic);
+    return r;
+}
+
+const MatVecInt8Ctx = struct {
+    w: dt.TensorView,
+    xq: []const i8,
+    xs: []const f32,
+    bias: ?[]const f32,
+    out: []f32,
+};
+
+fn matVecInt8RowFn(ctx: *MatVecInt8Ctx, row: usize) void {
+    kc("matVecRowQ8Act", .{ ctx.w, ctx.xq, ctx.xs, ctx.bias, &ctx.out[row], row });
+}
+
+/// q8_0/q4_0 GEMV through int8 dot products: the activations are quantized
+/// once, then every weight row is consumed without dequantizing to f32.
+fn matVecInt8(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: []f32, threads: usize) void {
+    const k = w.dim(1);
+    var xq_buf: [q8_act_max]i8 = undefined;
+    var xs_buf: [q8_act_max / 32]f32 = undefined;
+    const xq = xq_buf[0..k];
+    const xs = xs_buf[0 .. k / 32];
+    kc("quantizeRowQ8", .{ x[0..k], xq, xs });
+    var ctx = MatVecInt8Ctx{ .w = w, .xq = xq, .xs = xs, .bias = bias, .out = out };
+    const work = @as(u128, w.dim(0)) * @as(u128, k);
+    if (work < (1 << 21)) {
+        for (0..w.dim(0)) |r| matVecInt8RowFn(&ctx, r);
+        return;
+    }
+    pool.parRows(MatVecInt8Ctx, &ctx, w.dim(0), threads, matVecInt8RowFn);
 }
 
 pub const MatMulCtx = struct {
@@ -686,6 +749,46 @@ test "blocked f32 matmul matches scalar" {
     defer alloc.free(got5);
     matMulPar(a2, k2, n2, w2b, bias2[0..], got5, 3);
     for (exp3, got5) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-4);
+}
+
+test "q4_0 matvec matches the dequantized reference" {
+    const a = std.testing.allocator;
+    const rows: usize = 300;
+    const cols: usize = 1024;
+    const blocks = cols / 32;
+    const bytes = try a.alloc(u8, rows * blocks * 18);
+    defer a.free(bytes);
+    var prng = std.Random.DefaultPrng.init(42);
+    const rnd = prng.random();
+    for (0..rows * blocks) |bi| {
+        const blk = bytes[bi * 18 ..][0..18];
+        const scale: f16 = @floatCast(0.005 + rnd.float(f32) * 0.02);
+        std.mem.writeInt(u16, blk[0..2], @bitCast(scale), .little);
+        rnd.bytes(blk[2..18]);
+    }
+    const w = dt.TensorView{ .bytes = bytes, .dtype = .q4_0, .shape = .{ rows, cols, 0, 0 }, .ndim = 2 };
+    const ref = try w.materializeF32(a);
+    defer a.free(ref);
+    const wref = dt.TensorView{ .bytes = std.mem.sliceAsBytes(ref), .dtype = .f32, .shape = .{ rows, cols, 0, 0 }, .ndim = 2 };
+    const x = try a.alloc(f32, cols);
+    defer a.free(x);
+    for (x) |*v| v.* = rnd.float(f32) * 2 - 1;
+    const bias = try a.alloc(f32, rows);
+    defer a.free(bias);
+    for (bias, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) * 0.1;
+    const got = try a.alloc(f32, rows);
+    defer a.free(got);
+    const exp = try a.alloc(f32, rows);
+    defer a.free(exp);
+    matVec(w, x, bias, got, 4);
+    kern.matVecScalar(wref, x, bias, exp);
+    // The int8 path quantizes x to 8 bits per block of 32, as llama.cpp does,
+    // so allow a small error relative to the row's magnitude.
+    for (0..rows) |r| {
+        var mag: f32 = 0;
+        for (0..cols) |c| mag += @abs(ref[r * cols + c] * x[c]);
+        try std.testing.expectApproxEqAbs(exp[r], got[r], mag * 1e-2 + 1e-4);
+    }
 }
 
 test "q8 matvec and matmul match dequantized reference" {
