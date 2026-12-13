@@ -38,7 +38,8 @@ Runtime kernel dispatch, `-Dtarget=x86_64-linux-gnu -Dcpu=baseline`, 4 threads:
 | GEMM q4_0 200x1024x3072 | 157 ms | ~6.4 ms | 6.2 ms |
 
 Q4_0 GEMV 1x1024x4096 with the int8 path (`ZSTT_INT8=1`, default) vs the f32
-path (`ZSTT_INT8=0`): 0.28 ms vs 2.97 ms on 1 thread, 0.21 ms vs 1.01 ms on 4.
+path (`ZSTT_INT8=0`), three runs each: 0.28-0.38 ms vs 0.37-0.49 ms on 1
+thread, 0.08-0.17 ms vs 0.23-0.25 ms on 4.
 
 ## GPU offload (optional Metal/Vulkan backends)
 

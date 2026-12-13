@@ -218,8 +218,8 @@ pub fn matVec(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: []f32, 
             return;
         }
     }
-    // Only Q4_0: there the int8 path is ~5x faster than unpacking nibbles to
-    // f32. For Q8_0 it measured about even, so Q8_0 keeps the exact f32 path
+    // Only Q4_0: there the int8 path beats the vectorized nibble-to-f32 dot
+    // (about 1.25x on one thread, more with several). For Q8_0 it measured about even, so Q8_0 keeps the exact f32 path
     // instead of paying for activation quantization.
     if (w.dtype == .q4_0 and w.dim(1) % 32 == 0 and w.dim(1) <= q8_act_max and int8DotAvailable()) {
         matVecInt8(w, x, bias, out, threads);
