@@ -6,6 +6,7 @@ const pool = @import("pool.zig");
 const cpu = @import("../platform/cpu.zig");
 const vulkan = @import("../platform/vulkan.zig");
 const metal = @import("../platform/metal.zig");
+const kernel_variants = @import("zstt_kernel_variants").list;
 
 pub const scalar = kern;
 pub const simd = kern;
@@ -14,7 +15,59 @@ pub fn runtimeFeatures() cpu.Features {
     return cpu.detect();
 }
 
+/// Kernels compiled for the build target are index 0; index i > 0 selects
+/// `kernel_variants[i - 1]`, a copy of kernels.zig compiled for a higher CPU
+/// level (see `kernelVariants` in build.zig).
+var kernel_index = std.atomic.Value(u8).init(0xff);
+
+fn variantSupported(name: []const u8, f: cpu.Features) bool {
+    if (std.mem.eql(u8, name, "x86_64_v3")) return f.avx2_fma;
+    if (std.mem.eql(u8, name, "x86_64_v3_vnni")) return f.avx2_fma and f.avxvnni;
+    if (std.mem.eql(u8, name, "x86_64_v4")) return f.avx512 and f.avx512vnni;
+    if (std.mem.eql(u8, name, "aarch64_dotprod")) return f.neon_dotprod;
+    return false;
+}
+
+fn baseKernelsUsable(f: cpu.Features) bool {
+    if (!kern.use_vector) return false;
+    return switch (builtin.cpu.arch) {
+        .x86_64 => f.avx2_fma,
+        .aarch64 => true,
+        .wasm32 => f.simd128,
+        else => false,
+    };
+}
+
+fn kernelIndex() u8 {
+    const cached = kernel_index.load(.monotonic);
+    if (cached != 0xff) return cached;
+    const f = cpu.detect();
+    var idx: u8 = 0;
+    // Prefer the highest supported level; a ZSTT_KERNELS=<name>|base
+    // environment override exists for benchmarking and bisecting.
+    const forced: ?[]const u8 = forcedKernels();
+    inline for (kernel_variants, 0..) |V, i| {
+        if (forced) |name| {
+            if (std.mem.eql(u8, name, V.name) and variantSupported(V.name, f)) idx = i + 1;
+        } else if (variantSupported(V.name, f)) {
+            idx = i + 1;
+        }
+    }
+    kernel_index.store(idx, .monotonic);
+    return idx;
+}
+
+fn forcedKernels() ?[]const u8 {
+    if (comptime !builtin.link_libc or builtin.os.tag == .windows) return null;
+    const v = std.c.getenv("ZSTT_KERNELS") orelse return null;
+    return std.mem.span(v);
+}
+
 pub fn selectedName() []const u8 {
+    const idx = kernelIndex();
+    inline for (kernel_variants, 0..) |V, i| {
+        if (idx == i + 1) return V.name;
+    }
     return if (useSimd()) "simd" else "scalar";
 }
 
@@ -24,17 +77,60 @@ pub fn useSimd() bool {
     const s = simd_state.load(.acquire);
     if (s != 0) return s == 2;
     var r = false;
-    if (kern.use_vector) {
-        const f = cpu.detect();
-        r = switch (builtin.cpu.arch) {
-            .x86_64 => f.avx2_fma,
-            .aarch64 => true,
-            .wasm32 => f.simd128,
-            else => false,
-        };
+    const idx = kernelIndex();
+    inline for (kernel_variants, 0..) |V, i| {
+        if (idx == i + 1) r = V.k.use_vector;
     }
+    if (idx == 0) r = baseKernelsUsable(cpu.detect());
     _ = simd_state.cmpxchgStrong(0, if (r) 2 else 1, .acq_rel, .monotonic);
     return simd_state.load(.acquire) == 2;
+}
+
+/// Convert an argument from the build-target kernel types to the identically
+/// declared types of a variant's own copy of kernels.zig/dtype.zig.
+inline fn convertArg(comptime To: type, v: anytype) To {
+    const From = @TypeOf(v);
+    if (From == To) return v;
+    if (From == dt.TensorView) {
+        return .{
+            .bytes = v.bytes,
+            .dtype = @enumFromInt(@intFromEnum(v.dtype)),
+            .shape = v.shape,
+            .ndim = v.ndim,
+        };
+    }
+    if (From == @TypeOf(.enum_literal)) return v;
+    switch (@typeInfo(To)) {
+        .@"enum" => return @enumFromInt(@intFromEnum(v)),
+        else => return v,
+    }
+}
+
+fn KernRet(comptime name: []const u8) type {
+    return @typeInfo(@TypeOf(@field(kern, name))).@"fn".return_type.?;
+}
+
+/// Call kernel `name` from the best kernel set for this CPU.
+inline fn kc(comptime name: []const u8, args: anytype) KernRet(name) {
+    const idx = kernelIndex();
+    inline for (kernel_variants, 0..) |V, i| {
+        if (idx == i + 1) {
+            const F = @TypeOf(@field(V.k, name));
+            var vargs: std.meta.ArgsTuple(F) = undefined;
+            inline for (@typeInfo(@TypeOf(vargs)).@"struct".field_types, 0..) |FT, j| {
+                vargs[j] = convertArg(FT, args[j]);
+            }
+            return @call(.auto, @field(V.k, name), vargs);
+        }
+    }
+    return @call(.auto, @field(kern, name), args);
+}
+
+/// Vector kernel `vec_name` when the selected kernel set is vectorized,
+/// otherwise its scalar twin.
+inline fn kcv(comptime vec_name: []const u8, comptime scalar_name: []const u8, args: anytype) KernRet(vec_name) {
+    if (useSimd()) return kc(vec_name, args);
+    return kc(scalar_name, args);
 }
 
 pub fn hasAvxVnni() bool {
@@ -42,10 +138,25 @@ pub fn hasAvxVnni() bool {
 }
 
 pub fn dotF32(a: []const f32, b: []const f32) f32 {
-    return if (useSimd()) kern.dotF32Vec(a, b) else kern.dotF32Scalar(a, b);
+    return kcv("dotF32Vec", "dotF32Scalar", .{ a, b });
 }
 pub fn dotI8(a: []const i8, b: []const i8) i32 {
-    return if (useSimd()) kern.dotI8Vec(a, b) else kern.dotI8Scalar(a, b);
+    return kcv("dotI8Vec", "dotI8Scalar", .{ a, b });
+}
+
+/// One output row of a GEMV with the best kernels for this CPU.
+pub fn matVecRow(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out_row: *f32, row: usize) void {
+    kcv("matVecRowVec", "matVecRowScalar", .{ w, x, bias, out_row, row });
+}
+
+/// Single-threaded GEMV with the best kernels for this CPU.
+pub fn matVecSerial(w: dt.TensorView, x: []const f32, bias: ?[]const f32, out: []f32) void {
+    kcv("matVecVec", "matVecScalar", .{ w, x, bias, out });
+}
+
+/// BF16 GEMM over a block of rows/columns with the best kernels for this CPU.
+pub fn matMulBlockBf16(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32, row_begin: usize, row_end: usize, col_begin: usize, col_end: usize) void {
+    kc("matMulBlockBf16", .{ a, k, n, w, bias, out, row_begin, row_end, col_begin, col_end });
 }
 
 pub const MatVecCtx = struct {
@@ -56,11 +167,7 @@ pub const MatVecCtx = struct {
 };
 
 fn matVecRowFn(ctx: *MatVecCtx, row: usize) void {
-    if (useSimd()) {
-        kern.matVecRowVec(ctx.w, ctx.x, ctx.bias, &ctx.out[row], row);
-    } else {
-        kern.matVecRowScalar(ctx.w, ctx.x, ctx.bias, &ctx.out[row], row);
-    }
+    kcv("matVecRowVec", "matVecRowScalar", .{ ctx.w, ctx.x, ctx.bias, &ctx.out[row], row });
 }
 
 pub const GemvJob = struct {
@@ -133,8 +240,7 @@ pub const MatMulCtx = struct {
 fn matMulColFn(ctx: *MatMulCtx, j: usize) void {
     const bj: f32 = if (ctx.bias) |b| b[j] else 0;
     for (0..ctx.rows) |i| {
-        const v = if (useSimd()) kern.matVecRowVec(ctx.w, ctx.a[i * ctx.k ..][0..ctx.k], null, &ctx.out[i * ctx.n + j], j) else kern.matVecRowScalar(ctx.w, ctx.a[i * ctx.k ..][0..ctx.k], null, &ctx.out[i * ctx.n + j], j);
-        _ = v;
+        kcv("matVecRowVec", "matVecRowScalar", .{ ctx.w, ctx.a[i * ctx.k ..][0..ctx.k], null, &ctx.out[i * ctx.n + j], j });
         ctx.out[i * ctx.n + j] += bj;
     }
 }
@@ -157,19 +263,19 @@ fn matMulBlockFn(ctx: *MatMulBlockCtx, block: usize) void {
     if (ctx.w.dtype == .bf16) {
         const c0 = block * 2;
         const c1 = @min(c0 + 2, ctx.n);
-        kern.matMulBlockBf16(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
+        kc("matMulBlockBf16", .{ ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1 });
     } else if (ctx.w.dtype == .q8_0) {
         const c0 = block * ctx.block_cols;
         const c1 = @min(c0 + ctx.block_cols, ctx.n);
-        kern.matMulBlockQ8_0(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
+        kc("matMulBlockQ8_0", .{ ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1 });
     } else if (ctx.w.dtype == .q4_0) {
         const c0 = block * ctx.block_cols;
         const c1 = @min(c0 + ctx.block_cols, ctx.n);
-        kern.matMulBlockQ4_0(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
+        kc("matMulBlockQ4_0", .{ ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1 });
     } else {
         const c0 = block * f32_block_cols;
         const c1 = @min(c0 + f32_block_cols, ctx.n);
-        kern.matMulBlockF32(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
+        kc("matMulBlockF32", .{ ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1 });
     }
 }
 
@@ -261,7 +367,7 @@ fn matMulParImpl(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]
                 fn f(ctx: *Pctx, block: usize) void {
                     const c0 = block * 2;
                     const c1 = @min(c0 + 2, ctx.n);
-                    kern.matMulPackedF32Range(ctx.pkd, ctx.a, ctx.k, ctx.n, ctx.bias, ctx.out, c0, c1);
+                    kc("matMulPackedF32Range", .{ ctx.pkd, ctx.a, ctx.k, ctx.n, ctx.bias, ctx.out, c0, c1 });
                 }
             }.f;
             var pctx = Pctx{ .pkd = pkd, .a = a, .k = k, .n = n, .bias = bias, .out = out };
@@ -272,9 +378,9 @@ fn matMulParImpl(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]
     if ((w.dtype == .f32 or w.dtype == .bf16) and useSimd()) {
         if (work < (1 << 21)) {
             if (w.dtype == .bf16) {
-                kern.matMulBlockBf16(a, k, n, w, bias, out, 0, rows, 0, n);
+                kc("matMulBlockBf16", .{ a, k, n, w, bias, out, 0, rows, 0, n });
             } else {
-                kern.matMulBlockF32(a, k, n, w, bias, out, 0, rows, 0, n);
+                kc("matMulBlockF32", .{ a, k, n, w, bias, out, 0, rows, 0, n });
             }
             return;
         }
@@ -289,9 +395,9 @@ fn matMulParImpl(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]
         const block_cols = kern.q8PanelCols(k);
         if (work < (1 << 21)) {
             if (w.dtype == .q8_0) {
-                kern.matMulBlockQ8_0(a, k, n, w, bias, out, 0, rows, 0, n);
+                kc("matMulBlockQ8_0", .{ a, k, n, w, bias, out, 0, rows, 0, n });
             } else {
-                kern.matMulBlockQ4_0(a, k, n, w, bias, out, 0, rows, 0, n);
+                kc("matMulBlockQ4_0", .{ a, k, n, w, bias, out, 0, rows, 0, n });
             }
             return;
         }
@@ -311,66 +417,62 @@ fn matMulParImpl(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]
 pub fn matMul(a: []const f32, k: usize, n: usize, w: dt.TensorView, bias: ?[]const f32, out: []f32) void {
     const rows = @divTrunc(out.len, n);
     if (w.dtype == .f32 and useSimd()) {
-        kern.matMulBlockF32(a, k, n, w, bias, out, 0, rows, 0, n);
+        kc("matMulBlockF32", .{ a, k, n, w, bias, out, 0, rows, 0, n });
         return;
     }
     if (w.dtype == .bf16 and useSimd()) {
-        kern.matMulBlockBf16(a, k, n, w, bias, out, 0, rows, 0, n);
+        kc("matMulBlockBf16", .{ a, k, n, w, bias, out, 0, rows, 0, n });
         return;
     }
     if (w.dtype == .q8_0 and useSimd()) {
-        kern.matMulBlockQ8_0(a, k, n, w, bias, out, 0, rows, 0, n);
+        kc("matMulBlockQ8_0", .{ a, k, n, w, bias, out, 0, rows, 0, n });
         return;
     }
     if (w.dtype == .q4_0 and useSimd()) {
-        kern.matMulBlockQ4_0(a, k, n, w, bias, out, 0, rows, 0, n);
+        kc("matMulBlockQ4_0", .{ a, k, n, w, bias, out, 0, rows, 0, n });
         return;
     }
     for (0..rows) |i| {
         const row_out = out[i * n ..][0..n];
-        if (useSimd()) {
-            kern.matMulVec(a[i * k ..][0..k], k, n, w, bias, row_out);
-        } else {
-            kern.matMulScalar(a[i * k ..][0..k], k, n, w, bias, row_out);
-        }
+        kcv("matMulVec", "matMulScalar", .{ a[i * k ..][0..k], k, n, w, bias, row_out });
     }
 }
 
 pub fn layerNorm(out: []f32, in: []const f32, weight: []const f32, bias: ?[]const f32, eps: f32) void {
-    kern.layerNorm(out, in, weight, bias, eps);
+    kc("layerNorm", .{ out, in, weight, bias, eps });
 }
 pub fn rmsNorm(out: []f32, in: []const f32, weight: []const f32, eps: f32) void {
-    kern.rmsNorm(out, in, weight, eps);
+    kc("rmsNorm", .{ out, in, weight, eps });
 }
 pub fn geluInPlace(x: []f32) void {
-    kern.geluInPlace(x);
+    kc("geluInPlace", .{ x });
 }
 pub fn reluInPlace(x: []f32) void {
-    kern.reluInPlace(x);
+    kc("reluInPlace", .{ x });
 }
 pub fn siluInPlace(x: []f32) void {
-    kern.siluInPlace(x);
+    kc("siluInPlace", .{ x });
 }
 pub fn swiglu(out: []f32, gate: []const f32, up: []const f32) void {
-    kern.swiglu(out, gate, up);
+    kc("swiglu", .{ out, gate, up });
 }
 pub fn softmaxInPlace(x: []f32) void {
-    kern.softmaxInPlace(x);
+    kc("softmaxInPlace", .{ x });
 }
 pub fn addInPlace(a: []f32, b: []const f32) void {
-    kern.addInPlace(a, b);
+    kc("addInPlace", .{ a, b });
 }
 pub fn addScaled(a: []f32, b: []const f32, s: f32) void {
-    kern.addScaled(a, b, s);
+    kc("addScaled", .{ a, b, s });
 }
 pub fn copyRow(dst: []f32, w: dt.TensorView, row: usize) void {
-    kern.copyRow(dst, w, row);
+    kc("copyRow", .{ dst, w, row });
 }
 pub fn ropeQK(q: []f32, k: []f32, heads: usize, head_dim: usize, cos: []const f32, sin: []const f32, mode: anytype) void {
-    kern.ropeQK(q, k, heads, head_dim, cos, sin, mode);
+    kc("ropeQK", .{ q, k, heads, head_dim, cos, sin, mode });
 }
 pub fn attentionSingleHead(out: []f32, q: []const f32, kk: []const f32, vv: []const f32, tq: usize, tk: usize, d: usize, causal: bool, scores_buf: []f32) void {
-    kern.attentionSingleHead(out, q, kk, vv, tq, tk, d, causal, scores_buf);
+    kc("attentionSingleHead", .{ out, q, kk, vv, tq, tk, d, causal, scores_buf });
 }
 const SoftmaxRowsCtx = struct {
     data: []f32,
@@ -378,7 +480,7 @@ const SoftmaxRowsCtx = struct {
 };
 
 fn softmaxRowFn(ctx: *SoftmaxRowsCtx, r: usize) void {
-    kern.softmaxInPlace(ctx.data[r * ctx.cols ..][0..ctx.cols]);
+    kc("softmaxInPlace", .{ ctx.data[r * ctx.cols ..][0..ctx.cols] });
 }
 
 pub fn softmaxRowsPar(data: []f32, cols: usize, threads: usize) void {
@@ -422,7 +524,7 @@ const RmsRowsCtx = struct {
 };
 
 fn rmsRowFn(ctx: *RmsRowsCtx, r: usize) void {
-    kern.rmsNorm(ctx.out[r * ctx.dim ..][0..ctx.dim], ctx.inp[r * ctx.dim ..][0..ctx.dim], ctx.weight, ctx.eps);
+    kc("rmsNorm", .{ ctx.out[r * ctx.dim ..][0..ctx.dim], ctx.inp[r * ctx.dim ..][0..ctx.dim], ctx.weight, ctx.eps });
 }
 
 pub fn rmsNormRows(out: []f32, inp: []const f32, weight: []const f32, eps: f32, dim: usize, threads: usize) void {
@@ -448,15 +550,13 @@ const Conv2dCtx = struct {
 };
 
 fn conv2dOcFn(ctx: *Conv2dCtx, oc: usize) void {
-    kern.conv2dOcS2P1(
-        ctx.out[oc * ctx.h_out * ctx.w_out ..][0 .. ctx.h_out * ctx.w_out],
+    kc("conv2dOcS2P1", .{ ctx.out[oc * ctx.h_out * ctx.w_out ..][0 .. ctx.h_out * ctx.w_out],
         ctx.inp,
         ctx.w[oc * ctx.cin * 9 ..][0 .. ctx.cin * 9],
         if (ctx.bias) |b| b[oc] else 0,
         ctx.cin,
         ctx.h_in,
-        ctx.w_in,
-    );
+        ctx.w_in, });
 }
 
 pub fn conv2dS2P1Par(out: []f32, inp: []const f32, w: []const f32, cin: usize, cout: usize, h_in: usize, w_in: usize, bias: ?[]const f32, threads: usize) void {
@@ -465,7 +565,7 @@ pub fn conv2dS2P1Par(out: []f32, inp: []const f32, w: []const f32, cin: usize, c
     const work = @as(u128, cout) * @as(u128, h_out * w_out) * @as(u128, cin) * 9;
     if (work >= (1 << 24) and metal.conv2dS2P1(std.heap.page_allocator, inp, w, bias, out, cin, cout, h_in, w_in)) return;
     if (work < (1 << 21)) {
-        kern.conv2dS2P1(out, inp, w, cin, cout, h_in, w_in, bias);
+        kc("conv2dS2P1", .{ out, inp, w, cin, cout, h_in, w_in, bias });
         return;
     }
     var ctx = Conv2dCtx{ .out = out, .inp = inp, .w = w, .cin = cin, .h_in = h_in, .w_in = w_in, .h_out = h_out, .w_out = w_out, .bias = bias };
@@ -482,7 +582,7 @@ const LnRowsCtx = struct {
 };
 
 fn lnRowFn(ctx: *LnRowsCtx, r: usize) void {
-    kern.layerNorm(ctx.out[r * ctx.dim ..][0..ctx.dim], ctx.inp[r * ctx.dim ..][0..ctx.dim], ctx.weight, ctx.bias, ctx.eps);
+    kc("layerNorm", .{ ctx.out[r * ctx.dim ..][0..ctx.dim], ctx.inp[r * ctx.dim ..][0..ctx.dim], ctx.weight, ctx.bias, ctx.eps });
 }
 
 pub fn layerNormRows(out: []f32, inp: []const f32, weight: []const f32, bias: ?[]const f32, eps: f32, dim: usize, threads: usize) void {
@@ -497,22 +597,22 @@ pub fn layerNormRows(out: []f32, inp: []const f32, weight: []const f32, bias: ?[
 pub fn depthwiseConv1d(out: []f32, inp: []const f32, w: []const f32, channels: usize, t_in: usize, kernel: usize, stride: usize, pad: usize, bias: ?[]const f32, t_out: usize) void {
     const work = @as(u128, channels) * @as(u128, t_out) * @as(u128, kernel);
     if (work >= (1 << 20) and metal.depthwiseConv1d(std.heap.page_allocator, inp, w, bias, out, channels, t_in, kernel, stride, pad, t_out)) return;
-    kern.depthwiseConv1d(out, inp, w, channels, t_in, kernel, stride, pad, bias, t_out);
+    kc("depthwiseConv1d", .{ out, inp, w, channels, t_in, kernel, stride, pad, bias, t_out });
 }
 pub fn conv2dS2P1(out: []f32, inp: []const f32, w: []const f32, cin: usize, cout: usize, h_in: usize, w_in: usize, bias: ?[]const f32) void {
-    kern.conv2dS2P1(out, inp, w, cin, cout, h_in, w_in, bias);
+    kc("conv2dS2P1", .{ out, inp, w, cin, cout, h_in, w_in, bias });
 }
 pub fn depthwiseConv2dS2P1(out: []f32, inp: []const f32, w: []const f32, bias: ?[]const f32, channels: usize, h_in: usize, w_in: usize) void {
-    kern.depthwiseConv2dS2P1(out, inp, w, bias, channels, h_in, w_in);
+    kc("depthwiseConv2dS2P1", .{ out, inp, w, bias, channels, h_in, w_in });
 }
 pub fn conv2dCausalS2(out: []f32, inp: []const f32, w: []const f32, cin: usize, cout: usize, h_in: usize, w_in: usize, bias: ?[]const f32) void {
-    kern.conv2dCausalS2(out, inp, w, cin, cout, h_in, w_in, bias);
+    kc("conv2dCausalS2", .{ out, inp, w, cin, cout, h_in, w_in, bias });
 }
 pub fn depthwiseConv2dCausalS2(out: []f32, inp: []const f32, w: []const f32, bias: ?[]const f32, channels: usize, h_in: usize, w_in: usize) void {
-    kern.depthwiseConv2dCausalS2(out, inp, w, bias, channels, h_in, w_in);
+    kc("depthwiseConv2dCausalS2", .{ out, inp, w, bias, channels, h_in, w_in });
 }
 pub fn pointwiseConv2d(out: []f32, inp: []const f32, w: []const f32, bias: ?[]const f32, cin: usize, cout: usize, h: usize, wdt: usize) void {
-    kern.pointwiseConv2d(out, inp, w, bias, cin, cout, h, wdt);
+    kc("pointwiseConv2d", .{ out, inp, w, bias, cin, cout, h, wdt });
 }
 
 test "scalar vs vec matvec equal" {
