@@ -408,6 +408,207 @@ fn buildToyMoonshine(alloc: std.mem.Allocator) !ToyBundle {
     };
 }
 
+fn buildToyMoonshineStreaming(alloc: std.mem.Allocator) !ToyBundle {
+    return buildToyMoonshineStreamingSized(alloc, 8, 1024);
+}
+
+/// `fl` samples per frame (frame_ms = fl / 16) and `maxpos` adapter
+/// positions; long-stream tests need real 5 ms frames to fit 30 s segments.
+fn buildToyMoonshineStreamingSized(alloc: std.mem.Allocator, fl: usize, maxpos: usize) !ToyBundle {
+    var entries: std.ArrayList(zstt.safetensors.TestEntry) = .empty;
+    defer entries.deinit(alloc);
+    var seed: u32 = 99221;
+    const d: usize = 16;
+    const ff: usize = 32;
+    const vocab: usize = 261;
+    try toyLin(&entries, alloc, "model.encoder.embedder.linear.weight", d, fl, &seed);
+    try toyVec(&entries, alloc, "model.encoder.embedder.comp.log_k", 1, &seed, false);
+    try toyAdd(&entries, alloc, "model.encoder.embedder.conv1.weight", &.{ 2 * d, d, 5 }, 2 * d * d * 5, &seed, 0.03);
+    try toyVec(&entries, alloc, "model.encoder.embedder.conv1.bias", 2 * d, &seed, false);
+    try toyAdd(&entries, alloc, "model.encoder.embedder.conv2.weight", &.{ d, 2 * d, 5 }, d * 2 * d * 5, &seed, 0.03);
+    try toyVec(&entries, alloc, "model.encoder.embedder.conv2.bias", d, &seed, false);
+    const ep = "model.encoder.layers.0.";
+    inline for (.{ "q_proj", "k_proj", "v_proj", "o_proj" }) |pn| {
+        try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}self_attn.{s}.weight", .{ ep, pn }), d, d, &seed);
+    }
+    // Streaming encoder norms use the upstream unit-offset parameterization;
+    // values near zero therefore mean near-identity gains.
+    try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}input_layernorm.gamma", .{ep}), d, &seed, false);
+    try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}post_attention_layernorm.gamma", .{ep}), d, &seed, false);
+    try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc1.weight", .{ep}), ff, d, &seed);
+    try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc1.bias", .{ep}), ff, &seed, false);
+    try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc2.weight", .{ep}), d, ff, &seed);
+    try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc2.bias", .{ep}), d, &seed, false);
+    try toyVec(&entries, alloc, "model.encoder.final_norm.gamma", d, &seed, false);
+    const dp = "model.decoder.layers.0.";
+    inline for (.{ "self_attn", "encoder_attn" }) |att| {
+        inline for (.{ "q_proj", "k_proj", "v_proj", "o_proj" }) |pn| {
+            try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}{s}.{s}.weight", .{ dp, att, pn }), d, d, &seed);
+        }
+    }
+    inline for (.{ "input_layernorm", "post_attention_layernorm", "final_layernorm" }) |nm| {
+        try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}{s}.weight", .{ dp, nm }), d, &seed, true);
+    }
+    try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc1.weight", .{dp}), 2 * ff, d, &seed);
+    try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc1.bias", .{dp}), 2 * ff, &seed, false);
+    try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc2.weight", .{dp}), d, ff, &seed);
+    try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc2.bias", .{dp}), d, &seed, false);
+    try toyVec(&entries, alloc, "model.decoder.norm.weight", d, &seed, true);
+    try toyLin(&entries, alloc, "model.decoder.embed_tokens.weight", vocab, d, &seed);
+    try toyLin(&entries, alloc, "proj_out.weight", vocab, d, &seed);
+    try toyAdd(&entries, alloc, "model.decoder.pos_emb.weight", &.{ maxpos, d }, maxpos * d, &seed, 0.01);
+    return .{
+        .config = try std.fmt.allocPrint(alloc,
+            \\{{"model_type":"moonshine_streaming","hidden_size":16,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,"intermediate_size":32,"vocab_size":261,"max_position_embeddings":{d},"rope_parameters":{{"rope_type":"default","rope_theta":10000,"partial_rotary_factor":0.5}},"bos_token_id":1,"eos_token_id":2,"pad_token_id":0,"tie_word_embeddings":false,"encoder_config":{{"hidden_size":16,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,"intermediate_size":32,"sample_rate":16000,"frame_ms":{d:.1},"sliding_windows":[[3,2]]}}}}
+        , .{ maxpos, @as(f64, @floatFromInt(fl)) / 16.0 }),
+        .weights = try zstt.safetensors.writeSafetensorsForTest(alloc, entries.items),
+        .tokenizer = try toyTokenizer(alloc, 5),
+    };
+}
+
+test "toy moonshine streaming batch equals chunked stream" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyMoonshineStreaming(alloc);
+    // 1996 full 8-sample frames plus 5 samples: the partial 1997th frame is
+    // masked by both paths and still reaches both strided convolutions.
+    const samples = (try sineSamples(alloc))[0 .. 1996 * 8 + 5];
+    var eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1, .max_new_tokens = 16 });
+    // This toy fits moonshine.zig's layout, so engine.transcribe runs the
+    // offline Moonshine path. The stream must match the streaming module's
+    // own batch transcription, run with the parameters the stream uses.
+    const model = &(eng.moonshine_streaming_model orelse return error.UnsupportedFormat);
+    const batch_ids = try zstt.moonshine_streaming.transcribe(model, alloc, samples, .{
+        .max_new_tokens = 16,
+        .eos_ids = eng.config.eos_ids,
+        .suppress_ids = eng.config.suppress_ids,
+        .begin_suppress_ids = eng.config.begin_suppress_ids,
+        .no_repeat_ngram = eng.config.no_repeat_ngram,
+        .repetition_penalty = eng.options.repetition_penalty,
+        .threads = 1,
+    });
+    var tok = eng.tokenizer;
+    tok.alloc = alloc;
+    const batch_text = std.mem.trim(u8, try zstt.engine.decodeSkippingSpecials(alloc, &tok, batch_ids), " \t\r\n");
+
+    var stream: ?*zstt.engine.CStream = null;
+    try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamCreate(&eng, &stream));
+    defer zstt.engine.cStreamDestroy(stream);
+    var pos: usize = 0;
+    const chunks = [_]usize{ 7, 160, 1, 313, 800, 79, 2000 };
+    for (chunks) |n| {
+        if (pos >= samples.len) break;
+        const take = @min(n, samples.len - pos);
+        try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamFeed(stream, samples.ptr + pos, take, 16000));
+        pos += take;
+    }
+    if (pos < samples.len) {
+        try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamFeed(stream, samples.ptr + pos, samples.len - pos, 16000));
+    }
+    var out: ?[*:0]u8 = null;
+    try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamFinalize(stream, &out));
+    defer zstt.engine.cFreeText(out);
+    try std.testing.expectEqualStrings(batch_text, std.mem.span(out.?));
+    // moonshine.zig's offline path (untied proj_out head, masked tail frame)
+    // must agree with the streaming module.
+    try std.testing.expectEqualStrings(batch_text, try zstt.engine.transcribe(&eng, samples, 16000, "auto"));
+}
+
+test "toy moonshine streaming encoder masks the trailing partial frame" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyMoonshineStreaming(alloc);
+    const sine = try sineSamples(alloc);
+    var eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1, .max_new_tokens = 16 });
+    const m = &(eng.moonshine_model orelse return error.UnsupportedFormat);
+    // A masked partial frame contributes a zero embedding, exactly like a
+    // frame of digital silence, so both inputs must give the same encoder
+    // output, including the last rows that the partial frame reaches.
+    const partial = sine[0 .. 1996 * 8 + 5];
+    const silent = try alloc.alloc(f32, 1997 * 8);
+    @memcpy(silent[0 .. 1996 * 8], sine[0 .. 1996 * 8]);
+    @memset(silent[1996 * 8 ..], 0);
+    const a = try zstt.moonshine.encodeStreaming(m, alloc, partial, 1);
+    const b = try zstt.moonshine.encodeStreaming(m, alloc, silent, 1);
+    try std.testing.expectEqual(a.len, b.len);
+    for (a.data, b.data) |x, y| try std.testing.expectApproxEqAbs(y, x, 1e-5);
+}
+
+fn longStreamSamples(alloc: std.mem.Allocator, n: usize) ![]f32 {
+    const s = try alloc.alloc(f32, n);
+    var rng: u32 = 12345;
+    for (s, 0..) |*v, i| {
+        rng = rng *% 1664525 +% 1013904223;
+        const noise = @as(f32, @floatFromInt(rng >> 9)) / @as(f32, 1 << 23) - 0.5;
+        const t = @as(f32, @floatFromInt(i)) / 16000.0;
+        // Quiet stretch around 25 s so the 30 s cut has a clear best point.
+        const gain: f32 = if (t > 24.8 and t < 25.4) 0.01 else 0.4;
+        v.* = gain * (noise + 0.5 * @sin(2.0 * std.math.pi * 220.0 * t));
+    }
+    return s;
+}
+
+test "toy moonshine stream over 30 s segments like offline" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyMoonshineStreamingSized(alloc, 80, 2048);
+    const samples = try longStreamSamples(alloc, 47 * 16000 + 31);
+    var eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1, .max_new_tokens = 16 });
+    const offline = try zstt.engine.transcribe(&eng, samples, 16000, "auto");
+
+    var stream: ?*zstt.engine.CStream = null;
+    try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamCreate(&eng, &stream));
+    defer zstt.engine.cStreamDestroy(stream);
+    var pos: usize = 0;
+    var feeds: usize = 0;
+    while (pos < samples.len) : (feeds += 1) {
+        const take = @min(@as(usize, 16000 * 3 + 7), samples.len - pos);
+        try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamFeed(stream, samples.ptr + pos, take, 16000));
+        pos += take;
+        // One segment's memory at most: 30 s of 20 ms encoder rows.
+        try std.testing.expect(stream.?.session.memory_len <= 1500);
+        if (feeds % 4 == 0) {
+            var part: ?[*:0]u8 = null;
+            try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamPartial(stream, &part));
+            zstt.engine.cFreeText(part);
+        }
+    }
+    try std.testing.expect(stream.?.committed.items.len > 0 or stream.?.seg_len < samples.len);
+    var out: ?[*:0]u8 = null;
+    try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamFinalize(stream, &out));
+    defer zstt.engine.cFreeText(out);
+    try std.testing.expectEqualStrings(offline, std.mem.span(out.?));
+    // A finalized stream takes no more audio, and finalize stays repeatable.
+    try std.testing.expectEqual(@as(i32, 1), zstt.engine.cStreamFeed(stream, samples.ptr, 160, 16000));
+    var again: ?[*:0]u8 = null;
+    try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamFinalize(stream, &again));
+    defer zstt.engine.cFreeText(again);
+    try std.testing.expectEqualStrings(offline, std.mem.span(again.?));
+}
+
+test "toy moonshine streaming decode does not grow session memory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyMoonshineStreaming(alloc);
+    const samples = try sineSamples(alloc);
+    var eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1, .max_new_tokens = 16 });
+    const model = &(eng.moonshine_streaming_model orelse return error.UnsupportedFormat);
+    const sess = try zstt.moonshine_streaming.streamCreate(model, alloc, 16, 1);
+    try zstt.moonshine_streaming.streamFeed(sess, samples);
+    try zstt.moonshine_streaming.streamFinalizeEncoder(sess);
+    try std.testing.expect(sess.memory_len > 0);
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    sess.alloc = failing.allocator();
+    var ids: [16]u32 = undefined;
+    _ = try zstt.moonshine_streaming.streamDecode(sess, &ids, .{ .max_new_tokens = 16 });
+    _ = try zstt.moonshine_streaming.streamDecode(sess, &ids, .{ .max_new_tokens = 16 });
+}
+
 test "toy moonshine end-to-end + determinism" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

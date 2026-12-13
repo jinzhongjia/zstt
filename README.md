@@ -18,6 +18,7 @@
 - **SenseVoiceSmall** — SAN-M encoder + CTC; validated on English, Chinese, Japanese, Korean, and Cantonese.
 - **Fun-ASR-Nano-2512** — SenseVoice encoder/adaptor + Qwen3-0.6B decoder; hotwords can be used as prompt context.
 - **Moonshine** — validated with tiny and base checkpoints; raw-waveform convolutional frontend.
+- **Moonshine Streaming (v2)** — validated with `moonshine-streaming-tiny`; 50 Hz time-domain frontend, sliding-window ergodic encoder, and an incremental C streaming API.
 - **Zipformer / X-ASR** — icefall/k2 Zipformer2 CTC and RNNT transducer checkpoints, including X-ASR ONNX deployment graphs; decode-time hotword boosting. Use the token table that matches each checkpoint.
 
 Real-weight validation compares transcripts (and, where available, intermediate tensors) against transformers, FunASR-family, or sherpa-onnx references. See [docs/DESIGN.md](docs/DESIGN.md) for model-specific implementation notes.
@@ -113,6 +114,19 @@ zstt_transcribe_pcm(eng, samples, n, 16000, &text); /* caller owns text */
 zstt_free_text(text);
 zstt_engine_destroy(eng);
 ```
+
+Moonshine Streaming checkpoints additionally support incremental 16 kHz PCM input:
+
+```c
+zstt_stream* stream = NULL;
+zstt_stream_create(eng, &stream);
+zstt_stream_feed_pcm(stream, samples, n, 16000);
+zstt_stream_partial(stream, &text);   /* optional; caller owns text */
+zstt_stream_finalize(stream, &text);  /* caller owns text */
+zstt_stream_destroy(stream);
+```
+
+A stream is single-threaded and must be destroyed before its parent engine. `partial`/`finalize` greedily redecode the current segment, so partial text can change when new audio arrives. Like offline transcription, the stream splits audio into segments of at most 30 s at the quietest point of the last 10 s; a finished segment's text is committed and no longer revised, and its encoder state and decoder memory are dropped. Stream length is therefore unbounded and each `partial` costs at most one segment's decode (it reuses the previous result when no new encoder rows arrived). If `feed` or `finalize` fails, the stream refuses further calls and should be destroyed. The streaming API needs a safetensors checkpoint directory: engines loaded from GGUF/zpack transcribe offline as usual, but `zstt_stream_create` returns `ZSTT_ERR_UNSUPPORTED_FORMAT`. Checkpoints whose encoder and decoder widths differ (`moonshine-streaming-small`/`-medium`) run offline on the streaming implementation too, and cannot be exported to GGUF yet.
 
 ## Documentation
 

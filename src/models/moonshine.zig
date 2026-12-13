@@ -57,6 +57,10 @@ pub const MoonshineModel = struct {
     dec_layers: []const DecLayer,
     dec_ln_w: []const f32,
     embed: dt.TensorView,
+    /// Output projection: `proj_out.weight` when the checkpoint stores an
+    /// untied head (moonshine-streaming sets tie_word_embeddings=false),
+    /// otherwise the tied `embed_tokens.weight`.
+    lm_head: dt.TensorView,
     enc_head_dim: usize,
     dec_head_dim: usize,
     enc_rot_dim: usize,
@@ -267,6 +271,7 @@ fn loadStreaming(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) Load
         .dec_layers = dec_layers,
         .dec_ln_w = try common.loadF32(table, alloc, "model.decoder.norm.weight"),
         .embed = try common.loadView(table, "model.decoder.embed_tokens.weight"),
+        .lm_head = try loadLmHead(table, cfg),
         .enc_head_dim = enc_head_dim,
         .dec_head_dim = dec_head_dim,
         .enc_rot_dim = dec_rot_dim,
@@ -284,6 +289,12 @@ fn loadStreaming(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) Load
         .s_conv2_b = try common.loadF32(table, alloc, "model.encoder.embedder.conv2.bias"),
         .pos_emb = try common.loadF32(table, alloc, "model.decoder.pos_emb.weight"),
     };
+}
+
+fn loadLmHead(table: st.TensorTable, cfg: Cfg) LoadError!dt.TensorView {
+    const head = common.loadViewOpt(table, "proj_out.weight") orelse return common.loadView(table, "model.decoder.embed_tokens.weight");
+    if (head.ndim != 2 or head.dim(0) != cfg.vocab_size or head.dim(1) != cfg.d_model) return error.DimensionMismatch;
+    return head;
 }
 
 pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError!MoonshineModel {
@@ -328,6 +339,7 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         .dec_layers = dec_layers,
         .dec_ln_w = try common.loadF32(table, alloc, "model.decoder.norm.weight"),
         .embed = try common.loadView(table, "model.decoder.embed_tokens.weight"),
+        .lm_head = try loadLmHead(table, cfg),
         .enc_head_dim = enc_head_dim,
         .dec_head_dim = dec_head_dim,
         .enc_rot_dim = enc_rot_dim,
@@ -411,7 +423,7 @@ fn tanhInPlaceStats(x: []f32, sum: *f64, sumsq: *f64) void {
     }
 }
 
-const EncOut = struct { data: []const f32, len: usize };
+pub const EncOut = struct { data: []const f32, len: usize };
 
 fn f32Bytes(x: []const f32) []const u8 {
     return std.mem.sliceAsBytes(x);
@@ -540,7 +552,8 @@ fn tryMetalStreamingEncoder(self: *const MoonshineModel, alloc: std.mem.Allocato
 /// window attention (no RoPE) -> final gamma LayerNorm -> + pos_emb.
 /// Mirrors transformers MoonshineStreamingEncoderEmbedder/Encoder and the
 /// pos_emb addition in MoonshineStreamingDecoder.forward.
-fn encodeStreaming(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []const f32, threads: u32) LoadError!EncOut {
+/// Streaming-checkpoint encoder (pub so tests can check the tail frame mask).
+pub fn encodeStreaming(self: *const MoonshineModel, alloc: std.mem.Allocator, samples: []const f32, threads: u32) LoadError!EncOut {
     const cfg = self.cfg;
     const d: usize = cfg.d_model;
     const H: usize = cfg.encoder_heads;
@@ -582,6 +595,9 @@ fn encodeStreaming(self: *const MoonshineModel, alloc: std.mem.Allocator, sample
     const hbuf = alloc.alloc(f32, frames * d) catch return error.OutOfMemory;
     dispatch.matMulPar(fx, fl, d, self.s_lin_w, null, hbuf, th);
     dispatch.siluInPlace(hbuf);
+    // The HF processor pads only the trailing partial frame, and its input
+    // padding mask zeroes that frame's embedding before the convolutions.
+    if (samples.len % fl != 0) @memset(hbuf[(frames - 1) * d ..][0..d], 0);
     // Transpose to channel-major for the causal convs.
     const ct = alloc.alloc(f32, d * frames) catch return error.OutOfMemory;
     for (0..frames) |t| {
@@ -1166,13 +1182,13 @@ fn tryMetalDecoderStep(self: *const MoonshineModel, alloc: std.mem.Allocator, st
             .fc2_b = f32Bytes(layer.fc2_b),
         };
     }
-    if (!validGraphWeight(self.embed, logits.len, d, wk.want)) { metal.logFallback("moonshine.decoder", "head-weight"); return false; }
+    if (!validGraphWeight(self.lm_head, logits.len, d, wk.want)) { metal.logFallback("moonshine.decoder", "head-weight"); return false; }
     const ok_dec = metal.moonshineDecoderStepGraph(
         alloc,
         x,
         glayers,
         f32Bytes(self.dec_ln_w),
-        self.embed.bytes,
+        self.lm_head.bytes,
         stt.gpu orelse return false,
         stt.self_k,
         stt.self_v,
@@ -1260,7 +1276,7 @@ fn decStep(
     }
     if (!metal_decoder_done) {
         dispatch.layerNorm(x, x, self.dec_ln_w, null, @floatCast(cfg.dec_eps));
-        matVecDec(self.embed, x, null, logits, th, helper);
+        matVecDec(self.lm_head, x, null, logits, th, helper);
     }
     stt.pos = pos + 1;
 }

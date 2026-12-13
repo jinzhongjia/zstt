@@ -4,7 +4,7 @@ const dt = @import("dtype.zig");
 
 pub const LoadError = dt.LoadError;
 
-pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, nemotron_asr, parakeet_asr, omniasr_ctc, sensevoice, fun_asr_nano, moonshine, zipformer, xasr_onnx, unknown };
+pub const Family = enum { whisper, cohere_asr_v2, qwen3_asr, nemotron_asr, parakeet_asr, omniasr_ctc, sensevoice, fun_asr_nano, moonshine, moonshine_streaming, zipformer, xasr_onnx, unknown };
 
 pub const FrontendCfg = struct {
     sample_rate: u32 = 16000,
@@ -197,6 +197,31 @@ pub const MoonshineCfg = struct {
     enc_window_right: [24]u32 = @splat(0),
 };
 
+pub const MoonshineStreamingCfg = struct {
+    enc_d_model: u32 = 0,
+    dec_d_model: u32 = 0,
+    encoder_layers: u32 = 0,
+    decoder_layers: u32 = 0,
+    encoder_heads: u32 = 0,
+    decoder_heads: u32 = 0,
+    encoder_kv_heads: u32 = 0,
+    decoder_kv_heads: u32 = 0,
+    enc_head_dim: u32 = 0,
+    dec_head_dim: u32 = 0,
+    enc_intermediate: u32 = 0,
+    dec_intermediate: u32 = 0,
+    vocab_size: u32 = 0,
+    max_position_embeddings: u32 = 4096,
+    rope_theta: f64 = 10000,
+    partial_rotary_factor: f64 = 0.8,
+    bos_id: u32 = 1,
+    eos_id: u32 = 2,
+    pad_id: u32 = 0,
+    frame_len: u32 = 80,
+    tie_word_embeddings: bool = false,
+    sliding_windows: [32][2]u32 = @splat(.{ 0, 0 }),
+};
+
 pub const ZipCfg = struct {
     num_stacks: u32 = 0,
     encoder_dim: [8]u32 = @splat(0),
@@ -258,12 +283,15 @@ pub const ModelConfig = struct {
     sensevoice: SenseCfg = .{},
     fun_asr: FunAsrCfg = .{},
     moonshine: MoonshineCfg = .{},
+    moonshine_streaming: MoonshineStreamingCfg = .{},
     zipformer: ZipCfg = .{},
     xasr_onnx: XasrOnnxCfg = .{},
     eos_ids: []const u32 = &.{},
     suppress_ids: []const u32 = &.{},
     begin_suppress_ids: []const u32 = &.{},
     max_new_tokens: u32 = 224,
+    max_length: u32 = 0,
+    max_new_tokens_explicit: bool = false,
     no_repeat_ngram: u32 = 0,
     num_beams_note: u32 = 1,
 };
@@ -313,6 +341,9 @@ pub fn detectFamily(root: json.Value) Family {
         if (std.mem.indexOf(u8, s, "omniasr") != null) return .omniasr_ctc;
         if (std.mem.eql(u8, s, "sensevoice")) return .sensevoice;
         if (std.mem.indexOf(u8, s, "FunASRNano") != null or std.mem.indexOf(u8, s, "fun_asr_nano") != null) return .fun_asr_nano;
+        // Both `moonshine` and `moonshine_streaming` start on the Moonshine
+        // path; parseConfigValue moves streaming configs that moonshine.zig
+        // cannot describe over to `.moonshine_streaming`.
         if (std.mem.indexOf(u8, s, "moonshine") != null) return .moonshine;
         if (std.mem.indexOf(u8, s, "onnx") != null) return .xasr_onnx;
         if (std.mem.indexOf(u8, s, "x-asr") != null or std.mem.indexOf(u8, s, "x_asr") != null) return .xasr_onnx;
@@ -354,6 +385,76 @@ pub fn parseConfig(alloc: std.mem.Allocator, src: []const u8) LoadError!ModelCon
     };
     if (root != .object) return error.InvalidHeader;
     return parseConfigValue(alloc, root);
+}
+
+/// Parses the transformers `moonshine_streaming` layout (encoder knobs in
+/// encoder_config, decoder knobs at the root) into the dedicated streaming
+/// config used by moonshine_streaming.zig.
+fn parseMoonshineStreamingCfg(root: json.Value) LoadError!MoonshineStreamingCfg {
+    const ec = subObj(root, "encoder_config") orelse return error.InvalidConfig;
+    var sw: [32][2]u32 = @splat(.{ 0, 0 });
+    if (ec.get("sliding_windows")) |arrv| {
+        if (arrv.* != .array) return error.InvalidConfig;
+        if (arrv.array.len > sw.len) return error.InvalidConfig;
+        for (arrv.array, 0..) |pair, i| {
+            if (pair != .array or pair.array.len != 2) return error.InvalidConfig;
+            const l = pair.array[0].asInt() orelse return error.InvalidConfig;
+            const r = pair.array[1].asInt() orelse return error.InvalidConfig;
+            if (l < 1 or l > 1024 or r < 0 or r > 1024) return error.InvalidConfig;
+            sw[i] = .{ @intCast(l), @intCast(r) };
+        }
+    } else return error.InvalidConfig;
+    var theta: f64 = 10000;
+    var part: f64 = 0.8;
+    if (subObj(root, "rope_parameters")) |rp| {
+        theta = floatField(rp, "rope_theta", theta);
+        part = floatField(rp, "partial_rotary_factor", part);
+    }
+    var out: MoonshineStreamingCfg = .{
+        .enc_d_model = try uintAny(ec, &.{ "hidden_size", "d_model" }, 0),
+        .dec_d_model = try uintAny(root, &.{ "hidden_size", "d_model" }, 0),
+        .encoder_layers = try uintAny(ec, &.{ "num_hidden_layers", "encoder_layers" }, 0),
+        .decoder_layers = try uintAny(root, &.{"num_hidden_layers"}, 0),
+        .encoder_heads = try uintAny(ec, &.{"num_attention_heads"}, 0),
+        .decoder_heads = try uintAny(root, &.{"num_attention_heads"}, 0),
+        .encoder_kv_heads = try uintAny(ec, &.{"num_key_value_heads"}, 0),
+        .decoder_kv_heads = try uintAny(root, &.{"num_key_value_heads"}, 0),
+        .enc_head_dim = try uintAny(ec, &.{"head_dim"}, 0),
+        .dec_head_dim = try uintAny(root, &.{"head_dim"}, 0),
+        .enc_intermediate = try uintAny(ec, &.{"intermediate_size"}, 0),
+        .dec_intermediate = try uintAny(root, &.{"intermediate_size"}, 0),
+        .vocab_size = try uintField(root, "vocab_size", 0),
+        .max_position_embeddings = try uintField(root, "max_position_embeddings", 4096),
+        .rope_theta = theta,
+        .partial_rotary_factor = part,
+        .bos_id = try uintField(root, "bos_token_id", 1),
+        .eos_id = try uintField(root, "eos_token_id", 2),
+        .pad_id = try uintField(root, "pad_token_id", 0),
+        .frame_len = @intFromFloat(@round(floatField(ec, "sample_rate", 16000) * floatField(ec, "frame_ms", 5.0) / 1000.0)),
+        .tie_word_embeddings = if (root.get("tie_word_embeddings")) |v| (v.asBool() orelse false) else false,
+        .sliding_windows = sw,
+    };
+    const mc = out;
+    if (mc.enc_d_model == 0 or mc.dec_d_model == 0 or mc.encoder_layers == 0 or mc.decoder_layers == 0 or mc.encoder_layers > 32 or mc.encoder_heads == 0 or mc.decoder_heads == 0 or mc.enc_head_dim == 0 or mc.dec_head_dim == 0 or mc.enc_intermediate == 0 or mc.dec_intermediate == 0 or mc.vocab_size == 0 or mc.frame_len == 0) return error.InvalidConfig;
+    if (mc.encoder_kv_heads == 0) out.encoder_kv_heads = mc.encoder_heads;
+    if (mc.decoder_kv_heads == 0) out.decoder_kv_heads = mc.decoder_heads;
+    for (0..mc.encoder_layers) |i| {
+        if (mc.sliding_windows[i][0] == 0) return error.InvalidConfig;
+    }
+    return out;
+}
+
+/// True when the streaming config fits moonshine.zig's single-width layout
+/// (shared d_model, MHA, d_model = heads * head_dim, one FFN width), so the
+/// offline path, GGUF/zpack export and Metal graphs can keep handling it.
+fn moonshineCanDescribe(sc: MoonshineStreamingCfg) bool {
+    return sc.enc_d_model == sc.dec_d_model and
+        sc.encoder_heads * sc.enc_head_dim == sc.enc_d_model and
+        sc.decoder_heads * sc.dec_head_dim == sc.dec_d_model and
+        sc.encoder_kv_heads == sc.encoder_heads and
+        sc.decoder_kv_heads == sc.decoder_heads and
+        sc.enc_intermediate == sc.dec_intermediate and
+        sc.encoder_layers <= 24;
 }
 
 pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!ModelConfig {
@@ -579,7 +680,22 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             cfg.fun_asr = .{};
             cfg.frontend.n_mels = cfg.fun_asr.n_mels;
         },
-        .moonshine => {
+        .moonshine => moonshine_blk: {
+            if (subObj(root, "encoder_config") != null) {
+                // Streaming checkpoints also get the dedicated config, which
+                // the incremental stream API needs. Layouts moonshine.zig
+                // cannot describe (small/medium: different encoder/decoder
+                // widths, head_dim != d_model/heads) run fully on
+                // moonshine_streaming.zig.
+                if (parseMoonshineStreamingCfg(root)) |sc| {
+                    cfg.moonshine_streaming = sc;
+                    if (!moonshineCanDescribe(sc)) {
+                        cfg.family = .moonshine_streaming;
+                        cfg.frontend.n_mels = 1;
+                        break :moonshine_blk;
+                    }
+                } else |_| {}
+            }
             if (subObj(root, "encoder_config")) |ec| {
                 // Streaming layout: encoder knobs live in encoder_config,
                 // decoder knobs at the root, RoPE settings nested under
@@ -651,6 +767,7 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             if (cfg.moonshine.d_model % cfg.moonshine.encoder_heads != 0 or cfg.moonshine.d_model % cfg.moonshine.decoder_heads != 0) return error.InvalidConfig;
             cfg.frontend.n_mels = 1;
         },
+        .moonshine_streaming => return error.InvalidConfig,
         .zipformer => {
             var zc = ZipCfg{};
             const readArr = struct {
@@ -761,6 +878,8 @@ pub const GenerationLists = struct {
     suppress: []const u32 = &.{},
     begin_suppress: []const u32 = &.{},
     max_new_tokens: u32 = 0,
+    max_length: u32 = 0,
+    max_new_tokens_explicit: bool = false,
     no_repeat_ngram: ?u32 = null,
     decoder_start_token_id: ?u32 = null,
     default_language_token_id: ?u32 = null,
@@ -824,6 +943,10 @@ pub fn parseGenerationLists(alloc: std.mem.Allocator, src: []const u8) LoadError
     out.begin_suppress = try intListField(alloc, root, "begin_suppress_tokens");
     if (root.get("max_new_tokens")) |v| if (v.asInt()) |x| if (x > 0) {
         out.max_new_tokens = @intCast(x);
+        out.max_new_tokens_explicit = true;
+    };
+    if (root.get("max_length")) |v| if (v.asInt()) |x| if (x > 0) {
+        out.max_length = @intCast(x);
     };
     if (root.get("no_repeat_ngram_size")) |v| if (v.asInt()) |x| if (x >= 0) {
         out.no_repeat_ngram = @intCast(x);
@@ -1016,7 +1139,6 @@ test "detect families" {
     try std.testing.expectError(error.InvalidConfig, parseConfig(a, "{\"model_type\":\"whisper\",\"d_model\":100,\"encoder_attention_heads\":3,\"decoder_attention_heads\":3,\"vocab_size\":100}"));
 }
 
-
 test "whisper large-v3 family and generation metadata parsing" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1024,24 +1146,24 @@ test "whisper large-v3 family and generation metadata parsing" {
     const cfg = try parseConfig(a,
         \\{"model_type":"whisper","d_model":1280,"encoder_layers":32,"decoder_layers":4,"encoder_attention_heads":20,"decoder_attention_heads":20,"encoder_ffn_dim":5120,"decoder_ffn_dim":5120,"num_mel_bins":128,"vocab_size":51866,"max_source_positions":1500,"max_target_positions":448,"decoder_start_token_id":50258}
     );
-    try std.testing.expectEqual(@as(u32,1280),cfg.whisper.d_model);
-    try std.testing.expectEqual(@as(u32,32),cfg.whisper.encoder_layers);
-    try std.testing.expectEqual(@as(u32,4),cfg.whisper.decoder_layers);
-    try std.testing.expectEqual(@as(u32,128),cfg.whisper.n_mels);
-    try std.testing.expectEqual(@as(u32,5120),cfg.whisper.d_ff);
-    try std.testing.expectEqual(@as(u32,5120),cfg.whisper.decoder_d_ff);
-    try std.testing.expectEqual(@as(?u32,50258),cfg.whisper.decoder_start_token_id);
+    try std.testing.expectEqual(@as(u32, 1280), cfg.whisper.d_model);
+    try std.testing.expectEqual(@as(u32, 32), cfg.whisper.encoder_layers);
+    try std.testing.expectEqual(@as(u32, 4), cfg.whisper.decoder_layers);
+    try std.testing.expectEqual(@as(u32, 128), cfg.whisper.n_mels);
+    try std.testing.expectEqual(@as(u32, 5120), cfg.whisper.d_ff);
+    try std.testing.expectEqual(@as(u32, 5120), cfg.whisper.decoder_d_ff);
+    try std.testing.expectEqual(@as(?u32, 50258), cfg.whisper.decoder_start_token_id);
 
     const gl = try parseGenerationLists(a,
         \\{"eos_token_id":51865,"decoder_start_token_id":51866,"language":"fi","lang_to_id":{"<|fi|>":51885},"task":"transcribe","task_to_id":{"transcribe":51968,"translate":51967},"no_timestamps_token_id":51972,"suppress_tokens":[],"begin_suppress_tokens":[220,50257],"max_length":448}
     );
-    try std.testing.expectEqualSlices(u32,&.{51865},gl.eos);
-    try std.testing.expectEqual(@as(usize,0),gl.suppress.len);
-    try std.testing.expectEqualSlices(u32,&.{ 220, 50257 },gl.begin_suppress);
-    try std.testing.expectEqual(@as(?u32,51866),gl.decoder_start_token_id);
-    try std.testing.expectEqual(@as(?u32,51885),gl.default_language_token_id);
-    try std.testing.expectEqual(@as(?u32,51968),gl.task_token_id);
-    try std.testing.expectEqual(@as(?u32,51972),gl.no_timestamps_token_id);
+    try std.testing.expectEqualSlices(u32, &.{51865}, gl.eos);
+    try std.testing.expectEqual(@as(usize, 0), gl.suppress.len);
+    try std.testing.expectEqualSlices(u32, &.{ 220, 50257 }, gl.begin_suppress);
+    try std.testing.expectEqual(@as(?u32, 51866), gl.decoder_start_token_id);
+    try std.testing.expectEqual(@as(?u32, 51885), gl.default_language_token_id);
+    try std.testing.expectEqual(@as(?u32, 51968), gl.task_token_id);
+    try std.testing.expectEqual(@as(?u32, 51972), gl.no_timestamps_token_id);
 }
 
 test "no_repeat_ngram parsing" {
@@ -1127,6 +1249,19 @@ test "moonshine streaming config parsing" {
     try std.testing.expectEqual(@as(u32, 4), m.moonshine.enc_window_right[0]);
     try std.testing.expectEqual(@as(u32, 0), m.moonshine.enc_window_right[2]);
     try std.testing.expectEqual(@as(f64, 0.8), m.moonshine.partial_rotary_factor);
+}
+
+test "moonshine streaming small routes to the streaming module" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const m = try parseConfig(arena.allocator(),
+        \\{"model_type":"moonshine_streaming","hidden_size":512,"num_hidden_layers":10,"num_attention_heads":8,"num_key_value_heads":8,"head_dim":64,"intermediate_size":2048,"vocab_size":32768,"max_position_embeddings":4096,"bos_token_id":1,"eos_token_id":2,"pad_token_id":0,"tie_word_embeddings":false,"rope_parameters":{"partial_rotary_factor":0.5,"rope_theta":10000.0,"rope_type":"default"},"encoder_config":{"hidden_size":620,"intermediate_size":2480,"num_attention_heads":8,"num_hidden_layers":10,"num_key_value_heads":8,"head_dim":64,"frame_ms":5.0,"sample_rate":16000,"sliding_windows":[[16,4],[16,4],[16,0],[16,0],[16,0],[16,0],[16,0],[16,0],[16,4],[16,4]]}}
+    );
+    try std.testing.expectEqual(Family.moonshine_streaming, m.family);
+    try std.testing.expectEqual(@as(u32, 620), m.moonshine_streaming.enc_d_model);
+    try std.testing.expectEqual(@as(u32, 512), m.moonshine_streaming.dec_d_model);
+    try std.testing.expectEqual(@as(u32, 64), m.moonshine_streaming.enc_head_dim);
+    try std.testing.expectEqual(@as(u32, 1), m.frontend.n_mels);
 }
 
 test "fun_asr_nano yaml parsing" {
