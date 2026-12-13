@@ -228,9 +228,8 @@ pub fn inferZipformerConfig(alloc: std.mem.Allocator, table: st.TensorTable) Loa
         .blank_id = 0,
         .context_size = 2,
         .use_model_avg = false,
-        // Raw .pt zipformer2 dumps in the wild (multi-zh XL family) are
-        // trained on Whisper-style features; overridable via config/meta.
-        .use_whisper_features = true,
+        // Frontend default resolved from vocab size below (see there).
+        .use_whisper_features = false,
     };
     var p_rows: [8]usize = @splat(0);
     var q_rows: [8]usize = @splat(0);
@@ -349,6 +348,10 @@ pub fn inferZipformerConfig(alloc: std.mem.Allocator, table: st.TensorTable) Loa
         zc.has_encoder_proj = ld.view("joiner.encoder_proj.weight") != null or ld.view("encoder_proj.weight") != null;
     }
     if (zc.vocab_size == 0) return error.DimensionMismatch;
+    // Frontend heuristic for raw .pt/safetensors dumps (no config): the
+    // multi-zh whisper-feature models (XL family, vocab 2000) vs Kaldi
+    // librispeech-style models (vocab 500). Explicit config/meta overrides.
+    zc.use_whisper_features = zc.vocab_size >= 1000;
     var cfg = cfgmod.ModelConfig{ .family = .zipformer, .frontend = .{} };
     cfg.zipformer = zc;
     cfg.frontend.n_mels = zc.feature_dim;
