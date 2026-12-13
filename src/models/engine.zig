@@ -195,7 +195,7 @@ fn loadDirWeights(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, table: 
         try st.loadSafetensorsFile(alloc, mapped.items[mapped.items.len - 1].bytes, table);
         return;
     }
-    const pt_candidates = [_][]const u8{ "pretrained.pt", "model.pt" };
+    const pt_candidates = [_][]const u8{ "pretrained.pt", "model.pt", "omniASR-CTC-300M-v2.pt", "omniASR-CTC-1B-v2.pt", "omniASR-CTC-3B-v2.pt", "omniASR-CTC-7B-v2.pt", "omniASR-CTC-300M.pt", "omniASR-CTC-1B.pt", "omniASR-CTC-3B.pt", "omniASR-CTC-7B.pt" };
     for (pt_candidates) |fname| {
         const pp = try pathJoin(alloc, dir, fname);
         if (tryMapFile(io, alloc, pp)) |m| {
@@ -224,6 +224,70 @@ fn loadDirWeights(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, table: 
 /// mid-training average); averaged-only exports still load via the
 /// loader's prefix fallback. A user-supplied `config.json` always
 /// takes precedence over this preset.
+pub fn inferOmniAsrCtcConfig(alloc: std.mem.Allocator, table: st.TensorTable) LoadError!cfgmod.ModelConfig {
+    const prefix: []const u8 = if (table.get("model.final_proj.weight") != null) "model." else if (table.get("final_proj.weight") != null) "" else return error.MissingTensor;
+    const Helper = struct {
+        alloc: std.mem.Allocator,
+        table: st.TensorTable,
+        prefix: []const u8,
+        fn view(self: @This(), suffix: []const u8) ?dt.TensorView {
+            const nm = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ self.prefix, suffix }) catch return null;
+            return self.table.get(nm);
+        }
+    };
+    const ld = Helper{ .alloc = alloc, .table = table, .prefix = prefix };
+    const head = ld.view("final_proj.weight") orelse return error.MissingTensor;
+    if (head.ndim != 2) return error.DimensionMismatch;
+    var oc = cfgmod.OmniasrCfg{
+        .vocab_size = @intCast(head.dim(0)),
+        .hidden = @intCast(head.dim(1)),
+        .blank_id = 0,
+    };
+    const d = head.dim(1);
+    if (d == 0 or d % 64 != 0) return error.DimensionMismatch;
+    oc.heads = @intCast(d / 64);
+    var nconv: usize = 0;
+    var expect_in: usize = 1;
+    while (nconv < 8) : (nconv += 1) {
+        const nm = std.fmt.allocPrint(alloc, "encoder_frontend.feature_extractor.layers.{d}.conv.weight", .{nconv}) catch return error.OutOfMemory;
+        const cv = ld.view(nm) orelse break;
+        if (cv.ndim != 3 or cv.dim(1) != expect_in) return error.DimensionMismatch;
+        oc.conv_dim[nconv] = @intCast(cv.dim(0));
+        oc.conv_kernel[nconv] = @intCast(cv.dim(2));
+        expect_in = cv.dim(0);
+    }
+    if (nconv == 0) return error.MissingTensor;
+    // The Omnilingual CTC frontend family uses the fixed wav2vec2-style
+    // stride layout: first layer 5, all remaining layers 2.
+    oc.conv_stages = @intCast(nconv);
+    for (0..nconv) |i| oc.conv_stride[i] = if (i == 0) 5 else 2;
+    var nenc: usize = 0;
+    while (nenc < 128) : (nenc += 1) {
+        const nm = std.fmt.allocPrint(alloc, "encoder.layers.{d}.self_attn.q_proj.weight", .{nenc}) catch return error.OutOfMemory;
+        if (ld.view(nm) == null) break;
+    }
+    if (nenc == 0) return error.MissingTensor;
+    oc.layers = @intCast(nenc);
+    const fc1n = std.fmt.allocPrint(alloc, "encoder.layers.0.ffn.inner_proj.weight", .{}) catch return error.OutOfMemory;
+    const fc1 = ld.view(fc1n) orelse return error.MissingTensor;
+    if (fc1.ndim != 2 or fc1.dim(1) != d) return error.DimensionMismatch;
+    oc.intermediate = @intCast(fc1.dim(0));
+    if (ld.view("encoder_frontend.pos_encoder.conv.weight_v")) |pv| {
+        if (pv.ndim != 3 or pv.dim(0) != d or pv.dim(1) == 0 or d % pv.dim(1) != 0) return error.DimensionMismatch;
+        oc.pos_kernel = @intCast(pv.dim(2));
+        oc.pos_groups = @intCast(d / pv.dim(1));
+    } else if (ld.view("encoder_frontend.pos_encoder.conv.weight")) |pv| {
+        if (pv.ndim != 3 or pv.dim(0) != d or pv.dim(1) == 0 or d % pv.dim(1) != 0) return error.DimensionMismatch;
+        oc.pos_kernel = @intCast(pv.dim(2));
+        oc.pos_groups = @intCast(d / pv.dim(1));
+    } else return error.MissingTensor;
+    var cfg = cfgmod.ModelConfig{ .family = .omniasr_ctc, .frontend = .{} };
+    cfg.omniasr = oc;
+    cfg.frontend.n_mels = 1;
+    cfg.frontend.sample_rate = 16000;
+    return cfg;
+}
+
 pub fn inferZipformerConfig(alloc: std.mem.Allocator, table: st.TensorTable) LoadError!cfgmod.ModelConfig {
     const prefix: []const u8 = blk: {
         if (table.get("model.encoder_embed.conv.0.weight") != null) break :blk "model.";
@@ -384,7 +448,7 @@ pub fn inferZipformerConfig(alloc: std.mem.Allocator, table: st.TensorTable) Loa
 }
 
 fn loadSentencePieceForDir(io: std.Io, alloc: std.mem.Allocator, dir: []const u8) LoadError!?tokenizer_mod.Tokenizer {
-    const candidates = [_][]const u8{ "chn_jpn_yue_eng_ko_spectok.bpe.model", "sensevoice.bpe.model", "tokens.bpe.model" };
+    const candidates = [_][]const u8{ "chn_jpn_yue_eng_ko_spectok.bpe.model", "sensevoice.bpe.model", "tokens.bpe.model", "omniASR_tokenizer_written_v2.model", "omniASR_tokenizer.model" };
     for (candidates) |name| {
         const p = try pathJoin(alloc, dir, name);
         if (tryReadFile(io, alloc, p)) |bytes| {
@@ -641,7 +705,7 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
         // Preset inference for icefall Zipformer `.pt` directories
         // shipped without config.json (see inferZipformerConfig).
         try loadDirWeights(io, alloc, path, &table, &mapped);
-        const pcfg = inferZipformerConfig(alloc, table) catch return error.InvalidHeader;
+        const pcfg = inferOmniAsrCtcConfig(alloc, table) catch inferZipformerConfig(alloc, table) catch return error.InvalidHeader;
         const ptok = try loadTokenizerForDir(io, alloc, path);
         var peng = Engine{
             .io = io,
@@ -1967,10 +2031,16 @@ pub fn inspectPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, out: 
                 try out.writeAll("error: config.json not found\n");
                 return;
             };
-            const pcfg = inferZipformerConfig(alloc, table0) catch {
+            const pcfg = inferOmniAsrCtcConfig(alloc, table0) catch inferZipformerConfig(alloc, table0) catch {
                 try out.writeAll("error: config.json not found\n");
                 return;
             };
+            if (pcfg.family == .omniasr_ctc) {
+                try out.print("family: omniasr_ctc (preset inferred)\n", .{});
+                try out.print("d={d} layers={d} heads={d} vocab={d} conv_layers={d}\n", .{ pcfg.omniasr.hidden, pcfg.omniasr.layers, pcfg.omniasr.heads, pcfg.omniasr.vocab_size, pcfg.omniasr.conv_stages });
+                try out.print("kernels: {s}\n", .{dispatch.selectedName()});
+                return;
+            }
             try out.print("family: zipformer (preset inferred)\n", .{});
             try out.print("stacks={d} dims=", .{pcfg.zipformer.num_stacks});
             for (0..pcfg.zipformer.num_stacks) |i| {
