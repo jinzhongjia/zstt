@@ -807,12 +807,24 @@ const shader_source: [:0]const u8 =
     \\    uint base = row * (kdim / 256u) * 144u + sb * 144u;
     \\    float d = f16At((device const ushort*)b, base / 2u);
     \\    float dmin = f16At((device const ushort*)b, (base + 2u) / 2u);
-    \\    uint grp = idx / 32u;
-    \\    float sc = float(q4kBits6(b, base + 4u, grp * 6u)) * d;
-    \\    float mn = float(q4kBits6(b, base + 4u, (grp + 8u) * 6u)) * dmin;
-    \\    uint byte = uint(b[base + 16u + idx / 2u]);
-    \\    uint nib = (idx % 2u == 0u) ? (byte & 15u) : (byte >> 4);
-    \\    return mn + float(nib) * sc;
+    \\    uint chunk = idx / 64u;
+    \\    uint rem = idx % 64u;
+    \\    uint hi = (rem >= 32u) ? 1u : 0u;
+    \\    uint l = rem % 32u;
+    \\    uint grp = chunk * 2u + hi;
+    \\    uint scb = base + 4u;
+    \\    uint sc;
+    \\    uint mn;
+    \\    if (grp < 4u) {
+    \\        sc = uint(b[scb + grp]) & 63u;
+    \\        mn = uint(b[scb + grp + 4u]) & 63u;
+    \\    } else {
+    \\        sc = (uint(b[scb + grp + 4u]) & 15u) | ((uint(b[scb + grp - 4u]) >> 6) << 4);
+    \\        mn = (uint(b[scb + grp + 4u]) >> 4) | ((uint(b[scb + grp]) >> 6) << 4);
+    \\    }
+    \\    uint byte = uint(b[base + 16u + chunk * 32u + l]);
+    \\    uint nib = (hi != 0u) ? (byte >> 4) : (byte & 15u);
+    \\    return d * float(sc) * float(nib) - dmin * float(mn);
     \\}
     \\
 \\kernel void gemm_q4_k(
