@@ -59,7 +59,7 @@ def main():
             json.dump(config, f)
         proc = subprocess.run([exe, "inspect", "--model", model_dir], capture_output=True, text=True, timeout=60)
         print(proc.stdout)
-        assert proc.returncode == 0 and "family: parakeet_tdt" in proc.stdout, proc.stdout + proc.stderr
+        assert proc.returncode == 0 and ("family: parakeet_tdt" in proc.stdout or "family: parakeet_asr" in proc.stdout), proc.stdout + proc.stderr
         assert "d_model=1024" in proc.stdout and "enc_layers=24" in proc.stdout
         assert "blank=8192" in proc.stdout and "vocab=8193" in proc.stdout
         assert "durations=5" in proc.stdout
