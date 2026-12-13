@@ -11,7 +11,7 @@
 
 ## Supported models
 
-- **Whisper** — validated with `whisper-tiny`; multilingual transcription with automatic language detection.
+- **Whisper** — validated with `whisper-tiny`, `whisper-large-v3-turbo`, and BuzzASR large-v3 language packs; multilingual transcription with automatic language detection or checkpoint-baked monolingual prompts.
 - **Cohere Transcribe 2.0** — validated with the full 2B `cohere-transcribe-2.0` and `cohere-transcribe-2.0-nano`; native safetensors and zstt Q8 GGUF, explicit or automatic language prompting, and verbatim/clean transcript modes. Word timestamps/forced alignment are not currently exposed.
 - **Qwen3-ASR** — validated with `Qwen3-ASR-0.6B`.
 - **Nemotron 3.5 ASR** — validated with `nemotron-3.5-asr-streaming-0.6b`; streaming FastConformer-RNNT architecture with language prompting.
