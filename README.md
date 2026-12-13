@@ -97,7 +97,7 @@ Cross-compile targets:
 - `x86_64-linux-musl`, `aarch64-linux-musl`
 - `wasm32-freestanding`, `wasm32-wasi`
 
-Use the standard `-Dtarget` and `-Doptimize` options for cross-compilation and optimization. Project-specific options include `-Dbuild-lib`, `-Denable-avxvnni`, `-Denable-metal`, `-Denable-vulkan`, and `-Dwasm-threads`. Metal is preferred on macOS when available; Vulkan remains the fallback/cross-platform backend. GPU offload is detected at runtime and falls back to CPU on failure; static musl builds are CPU-only.
+Use the standard `-Dtarget` and `-Doptimize` options for cross-compilation and optimization. Project-specific options include `-Dbuild-lib`, `-Denable-avxvnni`, `-Denable-metal`, `-Denable-vulkan`, and `-Dwasm-threads`. Metal is preferred on macOS when available; Vulkan remains the fallback/cross-platform backend. GPU offload is detected at runtime and falls back to CPU on failure; static musl builds are CPU-only. CPU kernels for higher instruction sets (AVX2, AVX-512, VNNI, Arm dotprod) are built into every binary and picked at runtime, so a portable `-Dcpu=baseline` build still runs them.
 
 ## C ABI
 

@@ -307,7 +307,7 @@ const MatMulBlockCtx = struct {
 fn matMulBlockRowFn(ctx: *MatMulBlockCtx, block: usize) void {
     const c0 = block * 2;
     const c1 = @min(c0 + 2, ctx.n);
-    dispatch.simd.matMulBlockBf16(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
+    dispatch.matMulBlockBf16(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
 }
 
 /// Row-count window in which the CPU block path measured faster; larger
@@ -537,11 +537,7 @@ fn gemvBatchRowFn(ctx: *GemvBatchCtx, row: usize) void {
     while (ji + 1 < ctx.jobs.len and row >= ctx.starts[ji + 1]) ji += 1;
     const job = ctx.jobs[ji];
     const local = row - ctx.starts[ji];
-    if (dispatch.useSimd()) {
-        dispatch.simd.matVecRowVec(job.w, job.x, null, &job.out[local], local);
-    } else {
-        dispatch.simd.matVecRowScalar(job.w, job.x, null, &job.out[local], local);
-    }
+    dispatch.matVecRow(job.w, job.x, null, &job.out[local], local);
 }
 
 /// Parallel CPU GEMV over a batch of weight matrices sharing one pool
@@ -561,11 +557,7 @@ fn matVecBatchCpu(jobs: []const GemvJobCpu, threads: u32) void {
     }
     if (threads <= 1 or work < (1 << 21) or total_rows == 0) {
         for (jobs) |job| {
-            if (dispatch.useSimd()) {
-                dispatch.simd.matVecVec(job.w, job.x, null, job.out);
-            } else {
-                dispatch.simd.matVecScalar(job.w, job.x, null, job.out);
-            }
+            dispatch.matVecSerial(job.w, job.x, null, job.out);
         }
         return;
     }

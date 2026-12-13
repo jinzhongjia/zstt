@@ -26,9 +26,21 @@ const ObjcRuntime = struct {
 };
 
 var objc_runtime: ?ObjcRuntime = null;
-var gpu_state: enum { unknown, ready, unavailable } = .unknown;
+const GpuState = enum(u8) { unknown, ready, unavailable };
+/// Published with release after `gpu` is written, read with acquire, so the
+/// lock-free fast path in getGpu never sees `.ready` before the device.
+var gpu_state: GpuState = .unknown;
+
+fn loadGpuState() GpuState {
+    return @atomicLoad(GpuState, &gpu_state, .acquire);
+}
 var gpu: ?Gpu = null;
-var gpu_lock = std.atomic.Value(bool).init(false);
+/// Serializes every use of the shared device, queues and buffer caches. Held
+/// across `waitUntilCompleted`, so it must block rather than spin: on macOS
+/// this is os_unfair_lock (waiters sleep in the kernel). The atomic fallback
+/// only exists so the file still compiles where Metal is not supported.
+var gpu_lock_os: if (supported) std.c.os_unfair_lock else void = if (supported) .{} else {};
+var gpu_lock_spin = std.atomic.Value(bool).init(false);
 var gpu_enabled: bool = true;
 
 pub fn setEnabled(on: bool) void {
@@ -63,11 +75,25 @@ pub fn logFallback(tag: []const u8, reason: []const u8) void {
 var logged_fallbacks: [64]u64 = @splat(0);
 
 fn lockGpu() void {
-    while (gpu_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    if (comptime supported) {
+        std.c.os_unfair_lock_lock(&gpu_lock_os);
+        return;
+    }
+    while (gpu_lock_spin.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
 }
 
 fn unlockGpu() void {
-    gpu_lock.store(false, .release);
+    // Buffers retired inside the critical section are released only now, so
+    // a MetalBuf handed out earlier in the same call is never freed under it.
+    // Command buffers retain what they reference, so in-flight GPU work is safe.
+    if (comptime supported) {
+        if (loadGpuState() == .ready) {
+            if (gpu) |*g| drainRetired(g);
+        }
+        std.c.os_unfair_lock_unlock(&gpu_lock_os);
+        return;
+    }
+    gpu_lock_spin.store(false, .release);
 }
 
 fn msgSend(obj: anytype, sel_name: [:0]const u8, args: anytype, comptime ReturnType: type) ReturnType {
@@ -338,6 +364,9 @@ const Gpu = struct {
     cache_c: std.AutoHashMap(usize, MetalBuf),
     cache_w: std.AutoHashMap(usize, MetalBuf),
     c_pool: std.ArrayList(MetalBuf) = .empty,
+    /// MTLBuffers dropped from a cache while the GPU lock is held; released
+    /// in `unlockGpu`.
+    retired: std.ArrayList(*MTLBuffer) = .empty,
 };
 
 fn loadObjcRuntime() ?ObjcRuntime {
@@ -2779,14 +2808,20 @@ fn initGpu(alloc: std.mem.Allocator) ?Gpu {
 fn getGpu(alloc: std.mem.Allocator) ?*Gpu {
     _ = alloc;
     if (!supported or !gpu_enabled) return null;
-    if (gpu_state == .ready) return &gpu.?;
-    if (gpu_state == .unavailable) return null;
+    switch (loadGpuState()) {
+        .ready => return &gpu.?,
+        .unavailable => return null,
+        .unknown => {},
+    }
     lockGpu();
     defer unlockGpu();
-    if (gpu_state == .ready) return &gpu.?;
-    if (gpu_state == .unavailable) return null;
+    switch (loadGpuState()) {
+        .ready => return &gpu.?,
+        .unavailable => return null,
+        .unknown => {},
+    }
     gpu = initGpu(std.heap.page_allocator);
-    gpu_state = if (gpu != null) .ready else .unavailable;
+    @atomicStore(GpuState, &gpu_state, if (gpu != null) .ready else .unavailable, .release);
     return if (gpu) |*g| g else null;
 }
 
@@ -2796,24 +2831,86 @@ fn allocateBuffer(g: *Gpu, size: usize) ?MetalBuf {
     return .{ .buffer = obj, .mapped = @ptrCast(obj.contents()), .size = size };
 }
 
+/// Queue a buffer for release at the end of the current critical section.
+/// If the list cannot grow the buffer is leaked rather than freed early.
+fn retire(g: *Gpu, buf: *MTLBuffer) void {
+    g.retired.append(std.heap.page_allocator, buf) catch {};
+}
+
+fn drainRetired(g: *Gpu) void {
+    for (g.retired.items) |buf| releaseObj(buf);
+    g.retired.clearRetainingCapacity();
+}
+
+fn retireAll(g: *Gpu, cache: *std.AutoHashMap(usize, MetalBuf)) void {
+    var it = cache.valueIterator();
+    while (it.next()) |b| retire(g, b.buffer);
+    cache.clearRetainingCapacity();
+}
+
+/// Size-keyed scratch caches (a/b/c) see a new size for nearly every audio
+/// length, so without a bound they keep one buffer per length ever seen.
+const scratch_max_entries = 32;
+const scratch_max_bytes: usize = 512 << 20;
+
 fn getBuffer(g: *Gpu, cache: *std.AutoHashMap(usize, MetalBuf), size: usize) ?MetalBuf {
     if (cache.get(size)) |b| return b;
+    if (cache.count() >= scratch_max_entries) {
+        retireAll(g, cache);
+    } else {
+        var total: usize = size;
+        var it = cache.valueIterator();
+        while (it.next()) |b| total += b.size;
+        if (total > scratch_max_bytes) retireAll(g, cache);
+    }
     const b = allocateBuffer(g, size) orelse return null;
-    cache.put(size, b) catch {};
+    cache.put(size, b) catch {
+        retire(g, b.buffer);
+        return b;
+    };
     return b;
 }
 
 fn getWeightBuffer(g: *Gpu, host_bytes: []const u8) ?MetalBuf {
     const key = @intFromPtr(host_bytes.ptr);
     const fp = weightFp(host_bytes);
-    if (g.cache_w.get(key)) |b| {
+    const old = g.cache_w.get(key);
+    if (old) |b| {
         if (b.size == host_bytes.len and b.fp == fp) return b;
     }
     var b = allocateBuffer(g, host_bytes.len) orelse return null;
     b.fp = fp;
-    g.cache_w.put(key, b) catch {};
     @memcpy(b.mapped[0..host_bytes.len], host_bytes);
+    g.cache_w.put(key, b) catch {
+        retire(g, b.buffer);
+        return b;
+    };
+    // Same host address, different contents (a freed model's mapping was
+    // reused): the old upload is unreachable now.
+    if (old) |o| retire(g, o.buffer);
     return b;
+}
+
+/// Release every cached upload and scratch buffer. Called when an engine is
+/// destroyed: weight uploads are keyed by host address and would otherwise
+/// outlive the mapping they were copied from. Other live engines simply
+/// re-upload on their next call. Decoder/KV buffers are owned by callers.
+pub fn dropCachedBuffers() void {
+    if (!supported) return;
+    if (loadGpuState() != .ready) return;
+    lockGpu();
+    defer unlockGpu();
+    const g = &gpu.?;
+    retireAll(g, &g.cache_w);
+    retireAll(g, &g.cache_dyn);
+    retireAll(g, &g.cache_session);
+    retireAll(g, &g.cache_a);
+    retireAll(g, &g.cache_b);
+    retireAll(g, &g.cache_c);
+    for (g.c_pool.items) |b| retire(g, b.buffer);
+    g.c_pool.clearRetainingCapacity();
+    if (g.graph_scratch) |b| retire(g, b.buffer);
+    g.graph_scratch = null;
 }
 
 fn acquireC(g: *Gpu, size: usize) ?MetalBuf {
@@ -3367,7 +3464,11 @@ fn getEphemeralBuffer(g: *Gpu, bytes: []const u8) ?MetalBuf {
     var b = allocateBuffer(g, bytes.len) orelse return null;
     @memcpy(b.mapped[0..bytes.len], bytes);
     b.fp = fp;
-    g.cache_dyn.put(key, b) catch {};
+    const old = g.cache_dyn.fetchPut(key, b) catch {
+        retire(g, b.buffer);
+        return b;
+    };
+    if (old) |kv| retire(g, kv.value.buffer);
     return b;
 }
 
@@ -3376,7 +3477,7 @@ fn getGraphScratch(g: *Gpu, size: usize) ?MetalBuf {
         if (buf.size >= size) return buf;
     }
     const buf = allocateBuffer(g, size) orelse return null;
-    if (g.graph_scratch) |old| releaseObj(old.buffer);
+    if (g.graph_scratch) |old| retire(g, old.buffer);
     g.graph_scratch = buf;
     return buf;
 }
@@ -3390,6 +3491,7 @@ fn getBiasBuffer(g: *Gpu, bytes: []const u8, elems: usize) ?MetalBuf {
     }
     const z = allocateBuffer(g, @max(need, 65536)) orelse return null;
     @memset(z.mapped[0..z.size], 0);
+    if (g.zero_bias) |old| retire(g, old.buffer);
     g.zero_bias = z;
     return z;
 }
@@ -3472,7 +3574,11 @@ fn getSessionBuffer(g: *Gpu, key: usize, size: usize) ?MetalBuf {
         if (b.size >= size) return b;
     }
     const b = allocateBuffer(g, size) orelse return null;
-    g.cache_session.put(key, b) catch {};
+    const old = g.cache_session.fetchPut(key, b) catch {
+        retire(g, b.buffer);
+        return b;
+    };
+    if (old) |kv| retire(g, kv.value.buffer);
     return b;
 }
 

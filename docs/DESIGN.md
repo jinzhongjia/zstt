@@ -81,11 +81,22 @@ matrices are read in their source dtype by the kernels.
 
 ## Kernels and dispatch
 
-One `kernels.zig` compiled by `build.zig` as scalar and SIMD object files;
-the module contains scalar and vector implementations. `dispatch` picks by
-runtime CPU features (CPUID+XGETBV on x86_64, feature bitsets on aarch64,
-simd128 compile-time on wasm), cached after first detection. When touching
-that inline assembly, follow `docs/INLINE_ASM.md`. Parallel rows
+`kernels.zig` holds scalar and vector implementations. `build.zig` compiles
+it once for the build's own target and again, as separate modules in the
+same binary, for higher CPU levels the target does not already guarantee:
+`x86_64_v3`, `x86_64_v3_vnni` (with `-Denable-avxvnni`) and `x86_64_v4` on
+x86_64, `aarch64_dotprod` on aarch64. `dispatch` picks the best set the CPU
+supports (CPUID+XGETBV on x86_64, HWCAP/known-Apple on aarch64, simd128
+compile-time on wasm), cached after first detection, so a baseline release
+binary still runs AVX2/AVX-512 kernels. `ZSTT_KERNELS=<name>` (a variant
+name, or anything else for the build's own set) forces a choice for
+testing; it needs libc. When touching that inline assembly, follow
+`docs/INLINE_ASM.md`.
+
+Q4_0 GEMV quantizes the activation to 8 bits per block of 32 and multiplies
+int8 x int4 directly (VNNI `vpdpbusd`, AVX2 `vpmaddubsw`, Arm `sdot`), the
+same trade-off llama.cpp makes. Q8_0 keeps the exact f32 path, where int8
+measured no faster. `ZSTT_INT8=0` turns the int8 path off. Parallel rows
 are claimed from a shared atomic counter in blocks (the calling thread
 participates, so hybrid CPUs self-balance): each output element is
 computed by exactly one task with a fixed reduction order, so results are

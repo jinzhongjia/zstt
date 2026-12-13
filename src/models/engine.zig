@@ -1530,16 +1530,26 @@ fn trimText(alloc: std.mem.Allocator, s: []const u8) LoadError![]u8 {
 /// dropped before that arena is bulk-freed (cDestroy does this).
 pub fn deinit(self: *Engine) void {
     if (self.xasr_onnx_model) |*m| m.deinitRuntime();
+    // GPU weight uploads are keyed by this engine's host addresses.
+    metal.dropCachedBuffers();
 }
 
+/// Transcribe and return text owned by the engine's load-time arena: it lives
+/// until the engine is deinitialized, so every call grows the engine's memory.
+/// Long-running callers (servers, the C ABI) should use `transcribeAlloc`.
 pub fn transcribe(self: *Engine, samples_in: []const f32, sample_rate: u32, lang: []const u8) LoadError![]const u8 {
-    return transcribeInternal(self, samples_in, sample_rate, lang) catch |e| switch (e) {
+    return transcribeAlloc(self, self.alloc, samples_in, sample_rate, lang);
+}
+
+/// Transcribe and return text allocated with `result_alloc`; the caller frees it.
+pub fn transcribeAlloc(self: *Engine, result_alloc: std.mem.Allocator, samples_in: []const f32, sample_rate: u32, lang: []const u8) LoadError![]const u8 {
+    return transcribeInternal(self, result_alloc, samples_in, sample_rate, lang) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return e,
     };
 }
 
-fn transcribeInternal(self: *Engine, samples_in: []const f32, sample_rate: u32, lang: []const u8) ![]const u8 {
+fn transcribeInternal(self: *Engine, result_alloc: std.mem.Allocator, samples_in: []const f32, sample_rate: u32, lang: []const u8) ![]const u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1564,9 +1574,10 @@ fn transcribeInternal(self: *Engine, samples_in: []const f32, sample_rate: u32, 
     if (seg_len) |sl| {
         const search_span: usize = if (self.config.family == .cohere_asr_v2) 5 * 16000 else sl / 3;
         const ranges = try splitSegments(alloc, samples, sl, search_span);
-        return transcribeChunksParallel(self, alloc, samples, ranges, lang);
+        return transcribeChunksParallel(self, alloc, result_alloc, samples, ranges, lang);
     }
-    return transcribeSegment(self, alloc, samples, lang, self.alloc, 0);
+    const text = try transcribeSegment(self, alloc, samples, lang, alloc, 0);
+    return try result_alloc.dupe(u8, text);
 }
 
 const Range = struct { start: usize, end: usize };
@@ -1627,7 +1638,7 @@ fn totalThreads(self: *Engine) u32 {
     return @intCast(@max(pool.defaultThreads(), 1));
 }
 
-fn transcribeChunksParallel(self: *Engine, alloc: std.mem.Allocator, samples: []const f32, ranges: []const Range, lang: []const u8) ![]const u8 {
+fn transcribeChunksParallel(self: *Engine, alloc: std.mem.Allocator, result_alloc: std.mem.Allocator, samples: []const f32, ranges: []const Range, lang: []const u8) ![]const u8 {
     const total = totalThreads(self);
     const workers_u: u32 = @intCast(@min(ranges.len, total));
     const inner: u32 = @max(1, total / @max(workers_u, 1));
@@ -1669,7 +1680,7 @@ fn transcribeChunksParallel(self: *Engine, alloc: std.mem.Allocator, samples: []
         if (out.items.len > 0 and needsAsciiJoinSpace(out.items, t)) try out.append(alloc, ' ');
         try out.appendSlice(alloc, t);
     }
-    return try trimText(self.alloc, out.items);
+    return try trimText(result_alloc, out.items);
 }
 
 
@@ -3126,10 +3137,19 @@ fn memoryIo() std.Io {
     return cIo();
 }
 
+var c_threaded_once = std.atomic.Value(u8).init(0);
+
 fn cIo() std.Io {
-    if (!c_threaded_init) {
-        c_threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
-        c_threaded_init = true;
+    // 0 = uninitialized, 1 = initializing, 2 = ready. Concurrent first calls
+    // from several host threads must not initialize the runtime twice.
+    if (c_threaded_once.load(.acquire) != 2) {
+        if (c_threaded_once.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+            c_threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+            c_threaded_init = true;
+            c_threaded_once.store(2, .release);
+        } else {
+            while (c_threaded_once.load(.acquire) != 2) std.atomic.spinLoopHint();
+        }
     }
     return c_threaded.io();
 }
@@ -3152,12 +3172,16 @@ pub fn cCreate(model_path: [*:0]const u8, options: ?*const COptions, out_engine:
         return errCode(e);
     };
     const ptr = std.heap.page_allocator.create(Engine) catch {
-        arena_ptr.deinit();
-        std.heap.page_allocator.destroy(arena_ptr);
+        var e = eng;
+        releaseEngine(&e, arena_ptr);
         return 6;
     };
     ptr.* = eng;
-    registerOwned(ptr, arena_ptr);
+    registerOwned(ptr, arena_ptr) catch {
+        releaseEngine(ptr, arena_ptr);
+        std.heap.page_allocator.destroy(ptr);
+        return 6;
+    };
     out_engine.* = ptr;
     return 0;
 }
@@ -3175,14 +3199,24 @@ fn unlockOwned() void {
     owned_spin.store(false, .release);
 }
 
-fn registerOwned(ptr: *Engine, arena_ptr: *std.heap.ArenaAllocator) void {
+fn registerOwned(ptr: *Engine, arena_ptr: *std.heap.ArenaAllocator) error{OutOfMemory}!void {
     lockOwned();
     defer unlockOwned();
     if (!owned_map_init) {
         owned_map = std.AutoHashMap(usize, *std.heap.ArenaAllocator).init(std.heap.page_allocator);
         owned_map_init = true;
     }
-    owned_map.put(@intFromPtr(ptr), arena_ptr) catch {};
+    try owned_map.put(@intFromPtr(ptr), arena_ptr);
+}
+
+/// Free everything an engine created through the C ABI owns, except the
+/// `Engine` struct itself.
+fn releaseEngine(e: *Engine, arena_ptr: *std.heap.ArenaAllocator) void {
+    deinit(e);
+    for (e.mapped) |*m| m.deinit(std.heap.page_allocator);
+    e.table.map.deinit();
+    arena_ptr.deinit();
+    std.heap.page_allocator.destroy(arena_ptr);
 }
 
 pub fn cDestroy(eng: ?*CEngine) void {
@@ -3192,33 +3226,55 @@ pub fn cDestroy(eng: ?*CEngine) void {
     if (owned_map_init) {
         if (owned_map.get(@intFromPtr(e))) |arena_ptr| {
             _ = owned_map.remove(@intFromPtr(e));
-            deinit(e);
-            for (e.mapped) |*m| m.deinit(std.heap.page_allocator);
-            e.table.map.deinit();
-            arena_ptr.deinit();
-            std.heap.page_allocator.destroy(arena_ptr);
+            releaseEngine(e, arena_ptr);
             std.heap.page_allocator.destroy(e);
             return;
         }
     }
-    std.heap.page_allocator.destroy(e);
+    // Not an engine this library created (or already destroyed): freeing it
+    // would corrupt the host's heap, so ignore it.
 }
 
 pub fn cTranscribePcm(eng: ?*CEngine, samples: [*]const f32, sample_count: usize, sample_rate: u32, out_text: *?[*:0]u8) i32 {
     const e = eng orelse return 1;
     const slice = samples[0..sample_count];
-    const text = transcribe(e, slice, sample_rate, "auto") catch |err| return errCode(err);
-    const sbuf = std.heap.page_allocator.allocSentinel(u8, text.len, 0) catch return 6;
-    @memcpy(sbuf[0..text.len], text);
-    e.last_text = sbuf[0 .. text.len + 1];
-    out_text.* = sbuf.ptr;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const text = transcribeAlloc(e, scratch.allocator(), slice, sample_rate, "auto") catch |err| return errCode(err);
+    out_text.* = allocCText(text) orelse return 6;
     return 0;
+}
+
+/// C strings handed to the host carry their allocation length in a header
+/// just before the text, so `cFreeText` frees exactly what was allocated even
+/// if the text contains an interior NUL.
+const c_text_header = @sizeOf(usize);
+
+fn allocCText(text: []const u8) ?[*:0]u8 {
+    const buf = std.heap.page_allocator.alignedAlloc(u8, .of(usize), c_text_header + text.len + 1) catch return null;
+    std.mem.writeInt(usize, buf[0..c_text_header], buf.len, .little);
+    @memcpy(buf[c_text_header..][0..text.len], text);
+    buf[c_text_header + text.len] = 0;
+    return @ptrCast(buf[c_text_header..].ptr);
 }
 
 pub fn cFreeText(text: ?[*:0]u8) void {
     const t = text orelse return;
-    const span = std.mem.span(t);
-    std.heap.page_allocator.free(@constCast(t[0 .. span.len + 1]));
+    const base: [*]align(@alignOf(usize)) u8 = @alignCast(@as([*]u8, @ptrCast(t)) - c_text_header);
+    const len = std.mem.readInt(usize, base[0..c_text_header], .little);
+    std.heap.page_allocator.free(base[0..len]);
+}
+
+test "C text frees its whole allocation even with an interior NUL" {
+    const t = allocCText("ab\x00cd").?;
+    try std.testing.expectEqualStrings("ab", std.mem.span(t));
+    cFreeText(t);
+    cFreeText(null);
+}
+
+test "cDestroy ignores pointers it did not create" {
+    var fake: Engine = undefined;
+    cDestroy(&fake);
 }
 
 export fn zstt_alloc(n: usize) ?[*]u8 {
@@ -3246,9 +3302,17 @@ export fn zstt_engine_create_from_memory(
         std.heap.page_allocator.destroy(arena_ptr);
         return errCode(e);
     };
-    const ptr = std.heap.page_allocator.create(Engine) catch return 6;
+    const ptr = std.heap.page_allocator.create(Engine) catch {
+        var e = eng;
+        releaseEngine(&e, arena_ptr);
+        return 6;
+    };
     ptr.* = eng;
-    registerOwned(ptr, arena_ptr);
+    registerOwned(ptr, arena_ptr) catch {
+        releaseEngine(ptr, arena_ptr);
+        std.heap.page_allocator.destroy(ptr);
+        return 6;
+    };
     out_engine.* = ptr;
     return 0;
 }

@@ -21,6 +21,26 @@ Reproduce: `python tools/bench_vs_sherpa.py --zstt-model <dir> --sherpa-dir <dir
 - Exact HF mode (default, always 3000 frames): zstt CPU 0.61 s, zstt GPU 0.35 s at 4 threads on the en sample. Sherpa has no full-padding mode.
 - Decode step (trimmed): ~1.6 ms/token at 4 threads. Encoder dominates at full length; attention runs as batched GEMMs.
 
+## CPU kernel microbenchmark
+
+`zig build bench -Doptimize=ReleaseFast -- <threads>` times the core GEMM/GEMV
+kernels on synthetic weights (`tools/bench_kernels.zig`). Machine: 4-vCPU
+Xeon (Sapphire Rapids) VM, Linux; best of 15 (GEMM) / 301 (GEMV) runs. The VM
+is shared, so treat differences under ~20% as noise.
+
+Runtime kernel dispatch, `-Dtarget=x86_64-linux-gnu -Dcpu=baseline`, 4 threads:
+
+| Kernel | Before (scalar only) | After (picks `x86_64_v4`) | `-Dcpu=native` |
+|---|---|---|---|
+| GEMM f32 1500x384x1536 | 133 ms | ~13-16 ms | 18 ms |
+| GEMM bf16 200x1024x3072 | 97.7 ms | ~12 ms | 15.1 ms |
+| GEMM q8_0 200x1024x3072 | 128 ms | ~7 ms | 7.2 ms |
+| GEMM q4_0 200x1024x3072 | 157 ms | ~6.4 ms | 6.2 ms |
+
+Q4_0 GEMV 1x1024x4096 with the int8 path (`ZSTT_INT8=1`, default) vs the f32
+path (`ZSTT_INT8=0`), three runs each: 0.28-0.38 ms vs 0.37-0.49 ms on 1
+thread, 0.08-0.17 ms vs 0.23-0.25 ms on 4.
+
 ## GPU offload (optional Metal/Vulkan backends)
 
 Standalone spike (`tools/gpu_spike`, tiled SGEMM via dynamically loaded libvulkan, Apple M5 Pro through MoltenVK): 1500x384x384 in 1.86 ms (238 GFLOPS), max err 9e-8 vs CPU reference.

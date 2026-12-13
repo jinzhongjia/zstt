@@ -51,7 +51,7 @@ const MatMulBlockCtx = struct {
 fn matMulBlockRowFn(ctx: *MatMulBlockCtx, block: usize) void {
     const c0 = block * 2;
     const c1 = @min(c0 + 2, ctx.n);
-    dispatch.simd.matMulBlockBf16(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
+    dispatch.matMulBlockBf16(ctx.a, ctx.k, ctx.n, ctx.w, ctx.bias, ctx.out, 0, ctx.rows, c0, c1);
 }
 
 /// Row-count window in which the CPU block path measured faster than
