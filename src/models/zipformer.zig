@@ -32,7 +32,9 @@ const ConvModule = struct {
     chunk_b: []const f32,
     chunk_scale: []const f32,
     /// GGUF exports store the already-folded per-position scale [c][chunk];
-    /// expanded to the two-half icefall layout at load time.
+    /// expanded to the two-half icefall layout at load time. The unfold is
+    /// exact at the matching runtime chunk (the fused kernel only reads
+    /// the written regions), which is the GGUF preset configuration.
     scale_folded: bool = false,
 };
 
@@ -298,23 +300,25 @@ const Loader = struct {
     }
 };
 
-/// Expand a folded per-position chunk scale [c][chunk] (GGUF export form,
-/// already including the leading 1.0) into the two-half icefall layout
-/// [2][c][kernel] used by convDepthwiseFused.
+/// Expand a folded per-position chunk scale (GGUF export form, already
+/// including the leading 1.0) into the two-half icefall layout
+/// [2][c][kernel] used by convDepthwiseFused. The GGUF payload is stored
+/// [chunk][c] (GGUF dim0 = channel is the fastest axis), so element (c, i)
+/// lives at folded[i * c + c] — reading it as [c][chunk] would scramble
+/// channels and positions.
 fn unfoldChunkScale(alloc: std.mem.Allocator, folded: []const f32, c: usize, chunk: usize, kernel: usize) LoadError![]const f32 {
     if (folded.len != c * chunk) return error.DimensionMismatch;
     const out = try alloc.alloc(f32, 2 * c * kernel);
     @memset(out, 0);
     for (0..c) |ch| {
-        const S = folded[ch * chunk ..][0..chunk];
         const a_off = ch * kernel;
         const b_off = (c + ch) * kernel;
         if (chunk < kernel) {
-            for (0..chunk) |i| out[a_off + i] = S[i] - 1.0;
+            for (0..chunk) |i| out[a_off + i] = folded[i * c + ch] - 1.0;
         } else {
             for (0..chunk) |i| {
-                if (i < kernel) out[a_off + i] = S[i] - 1.0;
-                if (i >= kernel and i >= chunk - kernel) out[b_off + (i - (chunk - kernel))] = S[i] - 1.0;
+                if (i < kernel) out[a_off + i] = folded[i * c + ch] - 1.0;
+                if (i >= kernel and i >= chunk - kernel) out[b_off + (i - (chunk - kernel))] = folded[i * c + ch] - 1.0;
             }
         }
     }
@@ -497,8 +501,12 @@ pub fn load(alloc: std.mem.Allocator, table: st.TensorTable, cfg: Cfg) LoadError
         if (table.get(try ld.full("joiner.decoder_proj.weight")) != null) {
             m.dec_proj_w = try ld.view("joiner.decoder_proj.weight");
             m.dec_proj_b = try ld.flt("joiner.decoder_proj.bias");
+        } else if (table.get(try ld.full("decoder_proj.weight")) != null) {
+            // X-ASR GGUF export stores the projection at the top level.
+            m.dec_proj_w = try ld.view("decoder_proj.weight");
+            m.dec_proj_b = try ld.flt("decoder_proj.bias");
         } else if (cfg.decoder_dim == cfg.joiner_dim and cfg.decoder_dim > 0) {
-            // sherpa X-ASR GGUF export: no decoder projection (dims already match).
+            // No decoder projection stored (dims already match).
             const jd: usize = cfg.joiner_dim;
             const ident = try alloc.alloc(f32, jd * jd);
             @memset(ident, 0);
@@ -629,7 +637,7 @@ fn conv2dInPlace(
     transposeRowsToCM(out, orows, pos, cout);
 }
 
-fn depthwiseConv2d(out: []f32, inp: []const f32, w: []const f32, b: []const f32, ch: usize, h: usize, wd: usize, k: usize, pad: usize, ho: usize, wo: usize, threads: usize) void {
+fn depthwiseConv2d(out: []f32, inp: []const f32, w: []const f32, b: []const f32, ch: usize, h: usize, wd: usize, k: usize, pad_t: usize, pad_f: usize, ho: usize, wo: usize, threads: usize) void {
     const Ctx = struct {
         out: []f32,
         inp: []const f32,
@@ -638,7 +646,8 @@ fn depthwiseConv2d(out: []f32, inp: []const f32, w: []const f32, b: []const f32,
         h: usize,
         wd: usize,
         k: usize,
-        pad: usize,
+        pad_t: usize,
+        pad_f: usize,
         ho: usize,
         wo: usize,
         fn row(ctx: *@This(), c: usize) void {
@@ -649,18 +658,18 @@ fn depthwiseConv2d(out: []f32, inp: []const f32, w: []const f32, b: []const f32,
             // Interior columns [f_lo, f_hi): every freq tap in-bounds, so
             // accumulate tap-by-tap over contiguous columns (vectorizes,
             // and each output still adds taps in the original order).
-            const f_lo = ctx.pad;
-            const f_hi: usize = if (ctx.wd + ctx.pad + 1 >= ctx.k) @min(ctx.wo, ctx.wd + ctx.pad + 1 - ctx.k) else 0;
+            const f_lo = ctx.pad_f;
+            const f_hi: usize = if (ctx.wd + ctx.pad_f + 1 >= ctx.k) @min(ctx.wo, ctx.wd + ctx.pad_f + 1 - ctx.k) else 0;
             const has_interior = f_hi > f_lo;
             for (0..ctx.ho) |to| {
                 const dst = out_c[to * ctx.wo ..][0..ctx.wo];
-                const t_full = to >= ctx.pad and to + ctx.k <= ctx.h + ctx.pad;
+                const t_full = to >= ctx.pad_t and to + ctx.k <= ctx.h + ctx.pad_t;
                 if (t_full and has_interior) {
                     for (0..ctx.k) |kti| {
-                        const src_row = inp_c[(to + kti - ctx.pad) * ctx.wd ..][0..ctx.wd];
+                        const src_row = inp_c[(to + kti - ctx.pad_t) * ctx.wd ..][0..ctx.wd];
                         for (0..ctx.k) |kfi| {
                             const wv = wc[kti * ctx.k + kfi];
-                            for (f_lo..f_hi) |fo| dst[fo] += wv * src_row[fo + kfi - ctx.pad];
+                            for (f_lo..f_hi) |fo| dst[fo] += wv * src_row[fo + kfi - ctx.pad_f];
                         }
                     }
                     // Edge columns on full rows: all time taps valid.
@@ -668,9 +677,9 @@ fn depthwiseConv2d(out: []f32, inp: []const f32, w: []const f32, b: []const f32,
                         for (r[0]..r[1]) |fo| {
                             var acc: f32 = dst[fo];
                             for (0..ctx.k) |kti| {
-                                const src_row = inp_c[(to + kti - ctx.pad) * ctx.wd ..][0..ctx.wd];
+                                const src_row = inp_c[(to + kti - ctx.pad_t) * ctx.wd ..][0..ctx.wd];
                                 for (0..ctx.k) |kfi| {
-                                    const fi = @as(i64, @intCast(fo + kfi)) - @as(i64, @intCast(ctx.pad));
+                                    const fi = @as(i64, @intCast(fo + kfi)) - @as(i64, @intCast(ctx.pad_f));
                                     if (fi < 0 or fi >= @as(i64, @intCast(ctx.wd))) continue;
                                     acc += wc[kti * ctx.k + kfi] * src_row[@as(usize, @intCast(fi))];
                                 }
@@ -682,10 +691,10 @@ fn depthwiseConv2d(out: []f32, inp: []const f32, w: []const f32, b: []const f32,
                     for (0..ctx.wo) |fo| {
                         var acc: f32 = dst[fo];
                         for (0..ctx.k) |kti| {
-                            const ti = @as(i64, @intCast(to + kti)) - @as(i64, @intCast(ctx.pad));
+                            const ti = @as(i64, @intCast(to + kti)) - @as(i64, @intCast(ctx.pad_t));
                             if (ti < 0 or ti >= @as(i64, @intCast(ctx.h))) continue;
                             for (0..ctx.k) |kfi| {
-                                const fi = @as(i64, @intCast(fo + kfi)) - @as(i64, @intCast(ctx.pad));
+                                const fi = @as(i64, @intCast(fo + kfi)) - @as(i64, @intCast(ctx.pad_f));
                                 if (fi < 0 or fi >= @as(i64, @intCast(ctx.wd))) continue;
                                 acc += wc[kti * ctx.k + kfi] * inp_c[@as(usize, @intCast(ti)) * ctx.wd + @as(usize, @intCast(fi))];
                             }
@@ -696,7 +705,7 @@ fn depthwiseConv2d(out: []f32, inp: []const f32, w: []const f32, b: []const f32,
             }
         }
     };
-    var ctx = Ctx{ .out = out, .inp = inp, .w = w, .b = b, .h = h, .wd = wd, .k = k, .pad = pad, .ho = ho, .wo = wo };
+    var ctx = Ctx{ .out = out, .inp = inp, .w = w, .b = b, .h = h, .wd = wd, .k = k, .pad_t = pad_t, .pad_f = pad_f, .ho = ho, .wo = wo };
     pool.parRows(Ctx, &ctx, ch, threads, Ctx.row);
 }
 
@@ -715,8 +724,88 @@ fn pointwiseRowsGEMM(alloc: std.mem.Allocator, inp_rows: []const f32, cin: usize
 
 const SubsampleOut = struct { data: []const f32, len: usize };
 
+/// Streaming Conv2dSubsampling: process fbank frames in chunks of
+/// cfg.stream_T (step cfg.stream_shift, overlapping) exactly like sherpa's
+/// streaming export — the 3-conv stack runs per chunk without cache, and
+/// ConvNeXt carries a 3-frame left-pad cache across chunks (dropping the
+/// last 3 conv frames of each chunk from its output). Models trained with
+/// simulated streaming (e.g. X-ASR GGUF) require this framing; the
+/// resulting embed sequence feeds the regular offline encoder.
+fn subsampleStreaming(self: *const ZipformerModel, alloc: std.mem.Allocator, feats: []const f32, t_in: usize, threads: usize) LoadError!SubsampleOut {
+    const cfg = self.cfg;
+    const fdim: usize = cfg.feature_dim;
+    const T: usize = cfg.stream_T;
+    const shift: usize = cfg.stream_shift;
+    if (T < 16 or shift == 0 or shift > T or fdim < 7) return error.DimensionMismatch;
+    const f1 = (fdim - 3) / 2 + 1;
+    const f2 = (f1 - 3) / 2 + 1;
+    const flatten = 128 * f2;
+    const d: usize = cfg.encoder_dim[0];
+    if (self.embed_out_w.dim(1) != flatten) return error.DimensionMismatch;
+    // conv stack output sizes for a full chunk
+    const t0 = T - 2;
+    const t1 = (t0 - 3) / 2 + 1;
+    const t2 = t1 - 2;
+    const t_out = t2 - 3;
+    if (t_out == 0) return error.DimensionMismatch;
+    var cache = alloc.alloc(f32, 128 * 3 * f2) catch return error.OutOfMemory;
+    @memset(cache, 0);
+    var out: std.ArrayList(f32) = .empty;
+    var out_len: usize = 0;
+    var start: usize = 0;
+    while (start < t_in) : (start += shift) {
+        const avail = @min(T, t_in - start);
+        const inp = alloc.alloc(f32, T * fdim) catch return error.OutOfMemory;
+        @memcpy(inp[0 .. avail * fdim], feats[start * fdim ..][0 .. avail * fdim]);
+        if (avail < T) {
+            const last = inp[(avail - 1) * fdim ..][0..fdim];
+            for (avail..T) |t| @memcpy(inp[t * fdim ..][0..fdim], last);
+        }
+        const c0 = alloc.alloc(f32, 8 * t0 * fdim) catch return error.OutOfMemory;
+        try conv2dInPlace(alloc, c0, inp, self.conv0_w, self.conv0_b, 1, 8, T, fdim, 3, 3, 1, 1, 0, 1, t0, fdim, threads);
+        applySwooshR(c0);
+        const c1 = alloc.alloc(f32, 32 * t1 * f1) catch return error.OutOfMemory;
+        try conv2dInPlace(alloc, c1, c0, self.conv1_w, self.conv1_b, 8, 32, t0, fdim, 3, 3, 2, 2, 0, 0, t1, f1, threads);
+        applySwooshR(c1);
+        const c2 = alloc.alloc(f32, 128 * t2 * f2) catch return error.OutOfMemory;
+        try conv2dInPlace(alloc, c2, c1, self.conv2_w, self.conv2_b, 32, 128, t1, f1, 3, 3, 1, 2, 0, 0, t2, f2, threads);
+        applySwooshR(c2);
+        // ConvNeXt streaming: input = cache(3) ++ c2; cache <- last 3 frames of c2.
+        const cin = alloc.alloc(f32, 128 * (t2 + 3) * f2) catch return error.OutOfMemory;
+        for (0..128) |c| {
+            @memcpy(cin[c * (t2 + 3) * f2 ..][0 .. 3 * f2], cache[c * 3 * f2 ..][0 .. 3 * f2]);
+            @memcpy(cin[(c * (t2 + 3) + 3) * f2 ..][0 .. t2 * f2], c2[c * t2 * f2 ..][0 .. t2 * f2]);
+            @memcpy(cache[c * 3 * f2 ..][0 .. 3 * f2], c2[(c * t2 + t2 - 3) * f2 ..][0 .. 3 * f2]);
+        }
+        const pos2 = t_out * f2;
+        const dw = alloc.alloc(f32, 128 * pos2) catch return error.OutOfMemory;
+        depthwiseConv2d(dw, cin, self.cn_dw_w, self.cn_dw_b, 128, t2 + 3, f2, 7, 0, 3, t_out, f2, threads);
+        const hidden = 384;
+        const dw_rows = alloc.alloc(f32, 128 * pos2) catch return error.OutOfMemory;
+        transposeCMToRows(dw_rows, dw, 128, pos2);
+        const p1 = try pointwiseRowsGEMM(alloc, dw_rows, 128, self.cn_pw1_w, self.cn_pw1_b, hidden, pos2, threads);
+        applySwooshL(p1);
+        const p2 = try pointwiseRowsGEMM(alloc, p1, hidden, self.cn_pw2_w, self.cn_pw2_b, 128, pos2, threads);
+        const rows = alloc.alloc(f32, t_out * flatten) catch return error.OutOfMemory;
+        for (0..t_out) |t| {
+            for (0..128) |c| {
+                const dst = rows[(t * flatten + c * f2)..][0..f2];
+                const src = c2[(c * t2 + t) * f2 ..][0..f2];
+                for (0..f2) |f| dst[f] = src[f] + p2[(t * f2 + f) * 128 + c];
+            }
+        }
+        const emb = alloc.alloc(f32, t_out * d) catch return error.OutOfMemory;
+        dispatch.matMulPar(rows, flatten, d, self.embed_out_w, self.embed_out_b, emb, threads);
+        biasNorm(emb, self.embed_norm_bias, self.embed_norm_log_scale, d, threads);
+        out.appendSlice(alloc, emb) catch return error.OutOfMemory;
+        out_len += t_out;
+    }
+    return .{ .data = out.toOwnedSlice(alloc) catch return error.OutOfMemory, .len = out_len };
+}
+
 fn subsample(self: *const ZipformerModel, alloc: std.mem.Allocator, feats: []const f32, t_in: usize, threads: usize) LoadError!SubsampleOut {
     const cfg = self.cfg;
+    if (cfg.stream_T > 0) return subsampleStreaming(self, alloc, feats, t_in, threads);
     const fdim: usize = cfg.feature_dim;
     if (t_in < 7 or fdim < 7) return error.DimensionMismatch;
     // conv0: k=3, pad (0,1) on (time, freq) -> time shrinks by 2
@@ -753,7 +842,7 @@ fn subsample(self: *const ZipformerModel, alloc: std.mem.Allocator, feats: []con
     {
         const pos2 = t2 * f2;
         const dw = alloc.alloc(f32, 128 * pos2) catch return error.OutOfMemory;
-        depthwiseConv2d(dw, c2, self.cn_dw_w, self.cn_dw_b, 128, t2, f2, 7, 3, t2, f2, threads);
+        depthwiseConv2d(dw, c2, self.cn_dw_w, self.cn_dw_b, 128, t2, f2, 7, 3, 3, t2, f2, threads);
         const hidden = 384;
         const dw_rows = alloc.alloc(f32, 128 * pos2) catch return error.OutOfMemory;
         transposeCMToRows(dw_rows, dw, 128, pos2);

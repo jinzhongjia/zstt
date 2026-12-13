@@ -1138,6 +1138,10 @@ if (std.mem.eql(u8, arch, "asr")) {
         if (ggufInt(parsed, "xasr.encoder.decode_chunk_len")) |v| {
             if (v >= 2) cfg.zipformer.chunk_frames = @intCast(@divTrunc(v, 2));
         }
+        // Streaming embed framing from the export metadata (T = fbank frames
+        // per encoder run, decode_chunk_len = shift).
+        if (ggufInt(parsed, "xasr.encoder.T")) |v| cfg.zipformer.stream_T = @intCast(@max(0, v));
+        if (ggufInt(parsed, "xasr.encoder.decode_chunk_len")) |v| cfg.zipformer.stream_shift = @intCast(@max(0, v));
         applyGgufGenMetas(alloc, parsed, &cfg);
         return cfg;
     }
@@ -1173,6 +1177,8 @@ if (std.mem.eql(u8, arch, "asr")) {
         zc.left_context_frames = @intCast(@max(0, getI(parsed, "zstt.left_context_frames") orelse 256));
         zc.has_encoder_proj = (getI(parsed, "zstt.has_encoder_proj") orelse 0) != 0;
         zc.use_whisper_features = (getI(parsed, "zstt.use_whisper_features") orelse 0) != 0;
+        zc.stream_T = @intCast(@max(0, getI(parsed, "zstt.stream_T") orelse 0));
+        zc.stream_shift = @intCast(@max(0, getI(parsed, "zstt.stream_shift") orelse 0));
         zc.is_ctc = (getI(parsed, "zstt.is_ctc") orelse 1) != 0;
         zc.decoder_dim = @intCast(@max(0, getI(parsed, "zstt.decoder_dim") orelse 0));
         zc.joiner_dim = @intCast(@max(0, getI(parsed, "zstt.joiner_dim") orelse 0));
@@ -2846,6 +2852,8 @@ pub fn quantizePath(io: std.Io, _: std.mem.Allocator, in_dir: []const u8, out_pa
         try metas.append(aalloc, .{ .k = "zstt.left_context_frames", .v = z.left_context_frames });
         try metas.append(aalloc, .{ .k = "zstt.has_encoder_proj", .v = if (z.has_encoder_proj) 1 else 0 });
         try metas.append(aalloc, .{ .k = "zstt.use_whisper_features", .v = if (z.use_whisper_features) 1 else 0 });
+        try metas.append(aalloc, .{ .k = "zstt.stream_T", .v = z.stream_T });
+        try metas.append(aalloc, .{ .k = "zstt.stream_shift", .v = z.stream_shift });
         try metas.append(aalloc, .{ .k = "zstt.is_ctc", .v = if (z.is_ctc) 1 else 0 });
         try metas.append(aalloc, .{ .k = "zstt.decoder_dim", .v = z.decoder_dim });
         try metas.append(aalloc, .{ .k = "zstt.joiner_dim", .v = z.joiner_dim });

@@ -220,6 +220,10 @@ pub const ZipCfg = struct {
     /// pre-emphasis/DC removal, librosa mel, log10 clamp normalization)
     /// instead of Kaldi fbank.
     use_whisper_features: bool = false,
+    /// Streaming embed framing (fbank frames): frontend chunk size T and
+    /// shift for chunked Conv2dSubsampling (ConvNeXt left-pad cache). 0 = off.
+    stream_T: u32 = 0,
+    stream_shift: u32 = 0,
 };
 
 pub const XasrOnnxCfg = struct {
@@ -670,6 +674,8 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
             if (root.get("use_whisper_features")) |v| if (v.asBool()) |b| {
                 zc.use_whisper_features = b;
             };
+            zc.stream_T = try uintField(root, "stream_T", 0);
+            zc.stream_shift = try uintField(root, "stream_shift", 0);
             // chunk_frames==0 is the dynamic-full sentinel (whole sequence one chunk)
             if (zc.vocab_size == 0 or zc.output_downsampling_factor != 2) return error.InvalidConfig;
             cfg.zipformer = zc;
