@@ -45,13 +45,16 @@ pub fn setDebugEnabled(on: bool) void {
 /// wrappers call this at their validation/return points so "GPU silently
 /// not engaged" is diagnosable from one transcript run.
 pub fn logFallback(tag: []const u8, reason: []const u8) void {
+    // std.debug.print pulls in std.Io.Threaded, which does not analyze on
+    // wasm32-freestanding; skip entirely there (same guard as dbgPrint).
+    if (comptime builtin.os.tag == .freestanding) return;
     if (!debug_enabled) return;
     // Print each (tag, reason) pair once: decoder-step wrappers run per token.
     var h: u64 = 1469598103934665603;
     for (tag) |c| h = (h ^ c) *% 1099511628211;
     h = (h ^ 0xff) *% 1099511628211;
     for (reason) |c| h = (h ^ c) *% 1099511628211;
-    const slot = h % logged_fallbacks.len;
+    const slot: usize = @intCast(h % logged_fallbacks.len);
     if (logged_fallbacks[slot] == h +% 1) return;
     logged_fallbacks[slot] = h +% 1;
     std.debug.print("[gpu] {s}: CPU fallback ({s})\n", .{ tag, reason });
