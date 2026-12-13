@@ -21,7 +21,27 @@ Reproduce: `python tools/bench_vs_sherpa.py --zstt-model <dir> --sherpa-dir <dir
 - Exact HF mode (default, always 3000 frames): zstt CPU 0.61 s, zstt GPU 0.35 s at 4 threads on the en sample. Sherpa has no full-padding mode.
 - Decode step (trimmed): ~1.6 ms/token at 4 threads. Encoder dominates at full length; attention runs as batched GEMMs.
 
-## GPU offload (optional Vulkan backend)
+## CPU kernel microbenchmark
+
+`zig build bench -Doptimize=ReleaseFast -- <threads>` times the core GEMM/GEMV
+kernels on synthetic weights (`tools/bench_kernels.zig`). Machine: 4-vCPU
+Xeon (Sapphire Rapids) VM, Linux; best of 15 (GEMM) / 301 (GEMV) runs. The VM
+is shared, so treat differences under ~20% as noise.
+
+Runtime kernel dispatch, `-Dtarget=x86_64-linux-gnu -Dcpu=baseline`, 4 threads:
+
+| Kernel | Before (scalar only) | After (picks `x86_64_v4`) | `-Dcpu=native` |
+|---|---|---|---|
+| GEMM f32 1500x384x1536 | 133 ms | ~13-16 ms | 18 ms |
+| GEMM bf16 200x1024x3072 | 97.7 ms | ~12 ms | 15.1 ms |
+| GEMM q8_0 200x1024x3072 | 128 ms | ~7 ms | 7.2 ms |
+| GEMM q4_0 200x1024x3072 | 157 ms | ~6.4 ms | 6.2 ms |
+
+Q4_0 GEMV 1x1024x4096 with the int8 path (`ZSTT_INT8=1`, default) vs the f32
+path (`ZSTT_INT8=0`), three runs each: 0.28-0.38 ms vs 0.37-0.49 ms on 1
+thread, 0.08-0.17 ms vs 0.23-0.25 ms on 4.
+
+## GPU offload (optional Metal/Vulkan backends)
 
 Standalone spike (`tools/gpu_spike`, tiled SGEMM via dynamically loaded libvulkan, Apple M5 Pro through MoltenVK): 1500x384x384 in 1.86 ms (238 GFLOPS), max err 9e-8 vs CPU reference.
 
@@ -33,14 +53,42 @@ Integrated as an optional dispatch path (large GEMMs only, CPU fallback, `--no-g
 | en 5.46 s full-padding | 0.61 s | 0.35 s |
 | 30 s sine, full length | 0.55 s | 0.27 s |
 
-GPU only wins when GEMM work is large enough to amortize device init, buffer uploads, and weight transposes. Windows/Linux use the same code path (dynamic loader; discrete GPU preferred over integrated); Windows GPU execution is compile-verified only, not yet run on Windows hardware.
+GPU only wins when GEMM work is large enough to amortize device init, buffer uploads, and weight transposes. Windows/Linux use the Vulkan code path (dynamic loader; discrete GPU preferred over integrated); Windows GPU execution is compile-verified only, not yet run on Windows hardware. On macOS, dispatch prefers the pure-Zig native Metal backend when available and falls back to Vulkan/MoltenVK or CPU. Beyond the operation-level f32/BF16 GEMM and BF16 GEMV coverage shared with Vulkan, Metal also has the whole-graph transformer paths described below; measurements in the older tables below are Vulkan/MoltenVK measurements unless explicitly labeled otherwise.
+
+Initial native Metal comparison on Apple M5 Pro (`ReleaseFast`, 4 threads, warm persistent processes, median inference time, JFK sample; model load and shader compilation excluded):
+
+| Model / weights | CPU `--no-gpu` | Vulkan/MoltenVK | native Metal |
+|---|---:|---:|---:|
+| Whisper tiny HF/f32 | 196.7 ms | 237.1 ms | 101.6 ms |
+| Cohere Transcribe 2.0 nano HF/BF16 | 1278.8 ms | 1108.2 ms | 1047.8 ms |
+| Qwen3-ASR-0.6B HF/BF16 | 5083.7 ms | 4401.9 ms | 4461.8 ms |
+
+All families now have graph-level Metal paths for their transformer stacks in f32, BF16 and F16 weights (Whisper encoder/decoder steps; Moonshine encoder/decoder steps including the streaming encoder frontend; Qwen3-ASR audio encoder, LLM prefill and decode steps; Cohere encoder/decoder steps; Nemotron FastConformer encoder plus RNNT LSTM/joint steps; Parakeet encoder and TDT steps; OmniASR encoder; Zipformer encoder stacks), with query-block tiled attention so long encodings stay in-graph. Quantized Q8_0/Q4_0/Q4_K weights accelerate at op level via dequantize-on-the-fly GEMM/GEMV kernels. The remaining gap to native ggml/Metal implementations is dominated by host-side frontend/control flow, synchronous boundaries outside those graphs, and the Zipformer subsampling/output assembly stages.
+
+Qwen3-ASR full-graph validation on `asr_en.wav` (same `ReleaseFast`, 4-thread host, exact Metal/CPU transcript match): a cold CLI transcription measured approximately 1.62 s with Metal versus 9.92 s with `--no-gpu`; five repeated transcriptions in one persistent `serve` process measured 4.24 s total with Metal versus 45.43 s total on CPU. These are end-to-end process measurements rather than the isolated warm medians in the table above, but they show the impact of covering the Conv2D frontend, audio encoder, LLM prefill and decoder steps.
+
+Fun-ASR-MLT validation on `asr_en.wav` exercises the new SenseVoice SAN-M/FSMN encoder graph as well as the Qwen decoder graphs. Five repeated transcriptions in one persistent `serve` process measured 4.46 s total with Metal versus 16.30 s with `--no-gpu`, with exact transcript equality. A cold single CLI transcription measured about 1.18 s with Metal versus about 3.20 s on CPU in the same environment.
+
+Cohere Transcribe 2.0 nano graph validation (BF16 HF weights, `asr_en.wav`, exact Metal/CPU transcript match): a cold CLI transcription measured 0.88 s wall with Metal versus 1.62 s with `--no-gpu`.
+
+Nemotron 3.5 ASR streaming-0.6b encoder-graph validation (`asr_en.wav` and `asr_zh.wav`, exact transcript match in both): three repeated transcriptions in one persistent `serve` process measured 2.89 s total with Metal versus 4.03 s with `--no-gpu` on the stock f32 HF weights, and 2.35 s versus 6.16 s on a BF16 zpack conversion of the same weights.
+
+Graph dtype coverage (all exact Metal/CPU transcript matches, `--debug` shows no graph fallbacks): Whisper large-v3-turbo now runs its graphs on its stock F16 weights (cold CLI 2.66 s wall vs 6.67 s when the graphs were bypassed at the dtype check), and every graph family also accepts f32 and F16/BF16 zpack conversions of the same weights. Moonshine streaming's encoder (embedder frontend + sliding-window attention) runs as a graph too; its cold CLI time on `asr_en.wav` is ~0.47 s. Quantized weights use dequantize-on-the-fly Metal GEMM/GEMV kernels at op level: Whisper Q8_0 GGUF measured 3.19 s wall vs 4.17 s CPU on `asr_en.wav` with an identical transcript. Use `tools/gpu_parity.py` to re-check parity and graph engagement per model.
 
 ## Cohere / Qwen timings (en sample, 4 threads, wall time)
 
 | Model | CPU (`--no-gpu`) | GPU auto |
 |---|---|---|
 | cohere-transcribe-2.0-nano | 0.94 s | 1.28 s |
+| cohere-transcribe-2.0 (native BF16 safetensors, 10.02 s en clip) | 3.94 s | — |
+| cohere-transcribe-2.0 (zstt Q8 GGUF, 10.02 s en clip) | 4.48 s | — |
 | Qwen3-ASR-0.6B | 3.28 s | 2.84 s |
+
+On the 10.02 s full-Cohere clip, `/usr/bin/time` reported 4.36 GiB maximum
+RSS for native BF16 (dominated by demand-mapped weight pages) and 129 MiB
+peak anonymous memory; the 2.8 GiB Q8 GGUF run reported 3.06 GiB maximum RSS
+and 100 MiB peak anonymous memory. zstt GGUF export currently emits F32 or
+Q8_0, not Q4.
 
 BF16/F16 weights are packed into blocked f32 panels per GEMM call
 (dispatch `packWeight`), eliminating repeated bf16->f32 conversion in the
@@ -123,6 +171,7 @@ tokenizer load measured at ~18 ms (not a bottleneck).
 
 - whisper-tiny: English transcript exact (auto and `--lang en`); encoder/decoder match independent NumPy references layer by layer. Frontend matches torchaudio slaney at 2.4e-05 max.
 - cohere-transcribe-2.0-nano: English and Chinese transcripts exact; generated ids match transformers reference.
+- cohere-transcribe-2.0 full: upstream's 28-sample/14-language verbatim suite matched transformers exactly for 27/28 clips with explicit language prompts and 26/28 with `--lang auto`. The explicit-language exception is upstream's known ambiguous English citation clip: zstt emits the same `Eroctive 2002.` transcript as the upstream NeMo reference rather than transformers' `(RockTiv, 2002)`. Auto-mode differences were punctuation/tokenization-only on one Arabic clip and one Japanese clip. Native BF16 and zstt Q8 GGUF both reproduced the 10.02 s English transcript exactly; `--mode clean` was smoke-validated against upstream's clean transcript on that clip.
 - Qwen3-ASR-0.6B: English and Chinese transcripts exact (auto and forced language).
 
 ## Model matrix: Moonshine / Zipformer / X-ASR (Apple M5 Pro, macOS, 4 threads)

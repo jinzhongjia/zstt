@@ -42,7 +42,7 @@ def write_safetensors(path, entries):
         f.write(data)
 
 
-def build_model(model_dir):
+def build_model(model_dir, n_mels=80):
     rng = random.Random(424242)
 
     def vals(n, scale):
@@ -62,7 +62,7 @@ def build_model(model_dir):
         bias(name.replace("weight", "bias"), n, out)
 
     e = []
-    e.append(("model.encoder.conv1.weight", [D, 80, 3], vals(D * 80 * 3, 0.1)))
+    e.append(("model.encoder.conv1.weight", [D, n_mels, 3], vals(D * n_mels * 3, 0.1)))
     bias("model.encoder.conv1.bias", D, e)
     e.append(("model.encoder.conv2.weight", [D, D, 3], vals(D * D * 3, 0.05)))
     bias("model.encoder.conv2.bias", D, e)
@@ -90,8 +90,10 @@ def build_model(model_dir):
     os.makedirs(model_dir, exist_ok=True)
     config = {
         "model_type": "whisper", "d_model": D, "encoder_layers": 1, "decoder_layers": 1,
-        "encoder_attention_heads": 2, "decoder_attention_heads": 2, "n_mels": 80,
+        "encoder_attention_heads": 2, "decoder_attention_heads": 2, "num_mel_bins": n_mels,
+        "encoder_ffn_dim": FF, "decoder_ffn_dim": FF,
         "vocab_size": VOCAB, "max_source_positions": 1500, "max_target_positions": 448,
+        "decoder_start_token_id": 256,
     }
     with open(os.path.join(model_dir, "config.json"), "w") as f:
         json.dump(config, f)
@@ -108,6 +110,15 @@ def build_model(model_dir):
     }
     with open(os.path.join(model_dir, "tokenizer.json"), "w", encoding="utf-8") as f:
         json.dump(tok, f, ensure_ascii=False)
+    generation = {
+        "eos_token_id": 260, "decoder_start_token_id": 256,
+        "task": "transcribe", "task_to_id": {"transcribe": 258, "translate": 258},
+        "no_timestamps_token_id": 259, "suppress_tokens": [], "begin_suppress_tokens": [],
+    }
+    with open(os.path.join(model_dir, "generation_config.json"), "w") as f:
+        json.dump(generation, f)
+    with open(os.path.join(model_dir, "preprocessor_config.json"), "w") as f:
+        json.dump({"feature_size": n_mels, "nb_max_frames": 3000, "n_fft": 400, "hop_length": 160}, f)
 
 
 def main():
@@ -117,6 +128,8 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         model_dir = os.path.join(td, "model")
         build_model(model_dir)
+        model128_dir = os.path.join(td, "model128")
+        build_model(model128_dir, n_mels=128)
         wav_path = os.path.join(td, "tone.wav")
         with wave.open(wav_path, "wb") as w:
             w.setnchannels(1)
@@ -126,6 +139,14 @@ def main():
                               for i in range(16000))
             w.writeframes(frames)
         outs = []
+        for label, mdir in [("80mel", model_dir), ("128mel", model128_dir)]:
+            proc = subprocess.run(
+                [exe, "transcribe", "--model", mdir, "--audio", wav_path,
+                 "--threads", "1", "--max-tokens", "2"],
+                capture_output=True, timeout=300)
+            if proc.returncode != 0:
+                raise SystemExit(f"{label} transcribe failed rc={proc.returncode}: {proc.stderr!r}")
+            print(f"{label} output={proc.stdout.strip()!r}")
         for threads in ["1", "4"]:
             proc = subprocess.run(
                 [exe, "transcribe", "--model", model_dir, "--audio", wav_path,
@@ -136,7 +157,7 @@ def main():
             outs.append(proc.stdout)
             print(f"threads={threads} output={proc.stdout.strip()!r}")
         assert outs[0] == outs[1], "thread determinism violated"
-    print("parity_whisper OK (toy weights: code path + determinism, not official-weight parity)")
+    print("parity_whisper OK (toy 80/128-mel generation-metadata paths + thread determinism)")
 
 
 if __name__ == "__main__":

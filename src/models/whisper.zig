@@ -4,6 +4,7 @@ const st = @import("../loader/safetensors.zig");
 const cfgmod = @import("../loader/config.zig");
 const melmod = @import("../frontend/mel.zig");
 const dispatch = @import("../kernels/dispatch.zig");
+const metal = @import("../platform/metal.zig");
 const common = @import("common.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
 
@@ -53,8 +54,11 @@ pub const WhisperModel = struct {
     embed: dt.TensorView,
     lm_head: ?dt.TensorView,
 
-    pub fn dFF(self: WhisperModel) usize {
+    pub fn encoderFF(self: WhisperModel) usize {
         return if (self.cfg.d_ff != 0) self.cfg.d_ff else @as(usize, self.cfg.d_model) * 4;
+    }
+    pub fn decoderFF(self: WhisperModel) usize {
+        return if (self.cfg.decoder_d_ff != 0) self.cfg.decoder_d_ff else self.encoderFF();
     }
 };
 
@@ -153,6 +157,67 @@ fn dumpStats(tag: []const u8, x: []const f32) void {
     common.dbgPrint("[dump] {s} n={d} mean={d:.6} absmax={d:.6} first4={d:.4},{d:.4},{d:.4},{d:.4}\n", .{ tag, x.len, sum / @as(f32, @floatFromInt(x.len)), mx, x[0], x[@min(1, x.len - 1)], x[@min(2, x.len - 1)], x[@min(3, x.len - 1)] });
 }
 
+fn f32Bytes(x: []const f32) []const u8 {
+    return std.mem.sliceAsBytes(x);
+}
+
+fn validAttnWeight(w: dt.TensorView, rows: usize, cols: usize, want: dt.DType) bool {
+    const esz: usize = switch (want) {
+        .f32 => 4,
+        .f16, .bf16 => 2,
+        else => return false,
+    };
+    return w.dtype == want and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * esz;
+}
+
+/// Graph weight kind: 0 = f32, 1 = bf16, 2 = f16 (all weights in a graph
+/// call must share one kind).
+fn graphWeightKind(w: dt.TensorView) ?struct { kind: u32, want: dt.DType } {
+    return switch (w.dtype) {
+        .f32 => .{ .kind = 0, .want = .f32 },
+        .bf16 => .{ .kind = 1, .want = .bf16 },
+        .f16 => .{ .kind = 2, .want = .f16 },
+        else => null,
+    };
+}
+
+fn tryMetalEncoder(self: *const WhisperModel, alloc: std.mem.Allocator, x: []f32, frames: usize, d: usize, ff: usize) bool {
+    if (!metal.supported or self.enc_layers.len == 0) { metal.logFallback("whisper.encoder", "unsupported"); return false; }
+    const heads: usize = self.cfg.encoder_heads;
+    if (heads == 0 or d % heads != 0) { metal.logFallback("whisper.encoder", "shape"); return false; }
+    const wk = graphWeightKind(self.enc_layers[0].self_attn.q_w) orelse {
+        metal.logFallback("whisper.encoder", "weight-dtype");
+        return false;
+    };
+    const glayers = alloc.alloc(metal.WhisperGraphLayer, self.enc_layers.len) catch return false;
+    for (self.enc_layers, 0..) |*layer, i| {
+        const a = layer.self_attn;
+        if (!validAttnWeight(a.q_w, d, d, wk.want) or !validAttnWeight(a.k_w, d, d, wk.want) or !validAttnWeight(a.v_w, d, d, wk.want) or !validAttnWeight(a.o_w, d, d, wk.want)) { metal.logFallback("whisper.encoder", "attn-weight"); return false; }
+        if (!validAttnWeight(layer.fc1_w, ff, d, wk.want) or !validAttnWeight(layer.fc2_w, d, ff, wk.want)) { metal.logFallback("whisper.encoder", "ffn-weight"); return false; }
+        glayers[i] = .{
+            .ln1_w = f32Bytes(layer.ln1_w),
+            .ln1_b = f32Bytes(layer.ln1_b),
+            .q_w = a.q_w.bytes,
+            .q_b = if (a.q_b) |v| f32Bytes(v) else &.{},
+            .k_w = a.k_w.bytes,
+            .k_b = if (a.k_b) |v| f32Bytes(v) else &.{},
+            .v_w = a.v_w.bytes,
+            .v_b = if (a.v_b) |v| f32Bytes(v) else &.{},
+            .o_w = a.o_w.bytes,
+            .o_b = if (a.o_b) |v| f32Bytes(v) else &.{},
+            .ln2_w = f32Bytes(layer.ln2_w),
+            .ln2_b = f32Bytes(layer.ln2_b),
+            .fc1_w = layer.fc1_w.bytes,
+            .fc1_b = f32Bytes(layer.fc1_b),
+            .fc2_w = layer.fc2_w.bytes,
+            .fc2_b = f32Bytes(layer.fc2_b),
+        };
+    }
+    const ok_enc = metal.whisperEncoderGraph(alloc, x, glayers, f32Bytes(self.enc_ln_w), f32Bytes(self.enc_ln_b), frames, d, heads, ff, wk.kind);
+    if (!ok_enc) metal.logFallback("whisper.encoder", "graph-failed");
+    return ok_enc;
+}
+
 fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, threads: u32, debug_dump: bool) LoadError!EncOut {
     const d: usize = self.cfg.d_model;
     const t_in = mel.frames;
@@ -196,10 +261,12 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
     const scores_h = try alloc.alloc(f32, t2 * t2);
     const out_h = try alloc.alloc(f32, t2 * (d / @max(self.cfg.encoder_heads, 1)));
     const vt = try alloc.alloc(f32, t2 * (d / @max(self.cfg.encoder_heads, 1)));
-    const ff = self.dFF();
+    const ff = self.encoderFF();
     const fbuf = try alloc.alloc(f32, t2 * ff);
     if (debug_dump) dumpStats("enc.conv+pos", x);
+    const metal_encoder_done = tryMetalEncoder(self, alloc, x, t2, d, ff);
     for (self.enc_layers, 0..) |*layer, li| {
+        if (metal_encoder_done) break;
         dispatch.layerNormRows(hbuf, x, layer.ln1_w, layer.ln1_b, 1e-5, d, threads);
         dispatch.matMulPar(hbuf, d, d, layer.self_attn.q_w, layer.self_attn.q_b, qbuf, threads);
         dispatch.matMulPar(hbuf, d, d, layer.self_attn.k_w, layer.self_attn.k_b, kbuf, threads);
@@ -215,15 +282,15 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
                         vpack[(h * t2 + t) * dh2 + j] = vbuf[t * d + h * dh2 + j];
                     }
                 }
-                const kh = kpack[h * t2 * dh2 ..][0..t2 * dh2];
+                const kh = kpack[h * t2 * dh2 ..][0 .. t2 * dh2];
                 const kview = dt.TensorView{ .bytes = std.mem.sliceAsBytes(kh), .dtype = .f32, .shape = .{ t2, dh2, 0, 0 }, .ndim = 2 };
-                dispatch.matMulPar(qpack[h * t2 * dh2 ..][0..t2 * dh2], dh2, t2, kview, null, scores_h, threads);
+                dispatch.matMulParDynamic(qpack[h * t2 * dh2 ..][0 .. t2 * dh2], dh2, t2, kview, null, scores_h, threads);
                 dispatch.softmaxRowsPar(scores_h, t2, threads);
                 for (0..t2) |t| {
                     for (0..dh2) |j| vt[j * t2 + t] = vpack[(h * t2 + t) * dh2 + j];
                 }
                 const vview = dt.TensorView{ .bytes = std.mem.sliceAsBytes(vt), .dtype = .f32, .shape = .{ dh2, t2, 0, 0 }, .ndim = 2 };
-                dispatch.matMulPar(scores_h, t2, dh2, vview, null, out_h, threads);
+                dispatch.matMulParDynamic(scores_h, t2, dh2, vview, null, out_h, threads);
                 for (0..t2) |t| {
                     for (0..dh2) |j| abuf[t * d + h * dh2 + j] = out_h[t * dh2 + j];
                 }
@@ -242,7 +309,7 @@ fn encode(self: *const WhisperModel, alloc: std.mem.Allocator, mel: melmod.Mel, 
             dumpStats(tag, x);
         }
     }
-    {
+    if (!metal_encoder_done) {
         const ln_out = try alloc.alloc(f32, t2 * d);
         dispatch.layerNormRows(ln_out, x, self.enc_ln_w, self.enc_ln_b, 1e-5, d, threads);
         @memcpy(x, ln_out);
@@ -256,8 +323,79 @@ const DecState = struct {
     self_v: []f32,
     cross_k: []f32,
     cross_v: []f32,
+    gpu: ?metal.DecoderBuffers = null,
     pos: usize = 0,
 };
+
+fn tryMetalDecoderStep(self: *const WhisperModel, alloc: std.mem.Allocator, stt: *DecState, enc: EncOut, x: []const f32, kk: []f32, vv: []f32, logits: []f32) bool {
+    if (!metal.supported or self.dec_layers.len == 0) { metal.logFallback("whisper.decoder", "unsupported"); return false; }
+    const d: usize = self.cfg.d_model;
+    const ff = self.decoderFF();
+    const heads: usize = self.cfg.decoder_heads;
+    const max_pos: usize = self.cfg.max_target_positions;
+    if (heads == 0 or d % heads != 0 or x.len != d or kk.len != d or vv.len != d) { metal.logFallback("whisper.decoder", "shape"); return false; }
+    const wk = graphWeightKind(self.dec_layers[0].self_attn.q_w) orelse {
+        metal.logFallback("whisper.decoder", "weight-dtype");
+        return false;
+    };
+    const glayers = alloc.alloc(metal.WhisperDecoderGraphLayer, self.dec_layers.len) catch return false;
+    for (self.dec_layers, 0..) |*layer, i| {
+        const a = layer.self_attn;
+        const ca = layer.cross_attn orelse { metal.logFallback("whisper.decoder", "no-cross-attn"); return false; };
+        if (!validAttnWeight(a.q_w, d, d, wk.want) or !validAttnWeight(a.k_w, d, d, wk.want) or !validAttnWeight(a.v_w, d, d, wk.want) or !validAttnWeight(a.o_w, d, d, wk.want)) { metal.logFallback("whisper.decoder", "attn-weight"); return false; }
+        if (!validAttnWeight(ca.q_w, d, d, wk.want) or !validAttnWeight(ca.o_w, d, d, wk.want)) { metal.logFallback("whisper.decoder", "cross-weight"); return false; }
+        if (!validAttnWeight(layer.fc1_w, ff, d, wk.want) or !validAttnWeight(layer.fc2_w, d, ff, wk.want)) { metal.logFallback("whisper.decoder", "ffn-weight"); return false; }
+        glayers[i] = .{
+            .ln1_w = f32Bytes(layer.ln1_w),
+            .ln1_b = f32Bytes(layer.ln1_b),
+            .q_w = a.q_w.bytes,
+            .q_b = if (a.q_b) |v| f32Bytes(v) else &.{},
+            .k_w = a.k_w.bytes,
+            .k_b = if (a.k_b) |v| f32Bytes(v) else &.{},
+            .v_w = a.v_w.bytes,
+            .v_b = if (a.v_b) |v| f32Bytes(v) else &.{},
+            .o_w = a.o_w.bytes,
+            .o_b = if (a.o_b) |v| f32Bytes(v) else &.{},
+            .ln_cross_w = f32Bytes(layer.ln_cross_w),
+            .ln_cross_b = f32Bytes(layer.ln_cross_b),
+            .cross_q_w = ca.q_w.bytes,
+            .cross_q_b = if (ca.q_b) |v| f32Bytes(v) else &.{},
+            .cross_o_w = ca.o_w.bytes,
+            .cross_o_b = if (ca.o_b) |v| f32Bytes(v) else &.{},
+            .ln2_w = f32Bytes(layer.ln2_w),
+            .ln2_b = f32Bytes(layer.ln2_b),
+            .fc1_w = layer.fc1_w.bytes,
+            .fc1_b = f32Bytes(layer.fc1_b),
+            .fc2_w = layer.fc2_w.bytes,
+            .fc2_b = f32Bytes(layer.fc2_b),
+        };
+    }
+    const head = self.lm_head orelse self.embed;
+    if (!validAttnWeight(head, logits.len, d, wk.want)) { metal.logFallback("whisper.decoder", "head-weight"); return false; }
+    const ok_dec = metal.whisperDecoderStepGraph(
+        alloc,
+        x,
+        glayers,
+        f32Bytes(self.dec_ln_w),
+        f32Bytes(self.dec_ln_b),
+        head.bytes,
+        stt.gpu orelse return false,
+        stt.self_k,
+        stt.self_v,
+        enc.len,
+        max_pos,
+        stt.pos,
+        d,
+        heads,
+        ff,
+        kk,
+        vv,
+        logits,
+        wk.kind,
+    );
+    if (!ok_dec) metal.logFallback("whisper.decoder", "graph-failed");
+    return ok_dec;
+}
 
 fn decStep(
     self: *const WhisperModel,
@@ -289,11 +427,13 @@ fn decStep(
     const att = try alloc.alloc(f32, d);
     const tmp = try alloc.alloc(f32, d);
     const scores = try alloc.alloc(f32, @max(@as(usize, self.cfg.max_target_positions), enc.len));
-    const ff = self.dFF();
+    const ff = self.decoderFF();
     const fbuf = try alloc.alloc(f32, ff);
     const layer_d = d;
     _ = layer_d;
+    const metal_decoder_done = tryMetalDecoderStep(self, alloc, stt, enc, x, kk, vv, logits);
     for (self.dec_layers, 0..) |*layer, li| {
+        if (metal_decoder_done) break;
         dispatch.layerNorm(h, x, layer.ln1_w, layer.ln1_b, 1e-5);
         common.linearCached(layer.self_attn.q_w, layer.self_attn.q_b, h, q, threads);
         common.linearCached(layer.self_attn.k_w, layer.self_attn.k_b, h, kk, threads);
@@ -301,16 +441,16 @@ fn decStep(
         @memcpy(stt.self_k[(li * self.cfg.max_target_positions + pos) * d ..][0..d], kk);
         @memcpy(stt.self_v[(li * self.cfg.max_target_positions + pos) * d ..][0..d], vv);
         const tk = pos + 1;
-        const sk = stt.self_k[li * self.cfg.max_target_positions * d ..][0..tk * d];
-        const sv = stt.self_v[li * self.cfg.max_target_positions * d ..][0..tk * d];
+        const sk = stt.self_k[li * self.cfg.max_target_positions * d ..][0 .. tk * d];
+        const sv = stt.self_v[li * self.cfg.max_target_positions * d ..][0 .. tk * d];
         common.attention(att, q, sk, sv, 1, tk, d, self.cfg.decoder_heads, true, pos, scores);
         common.linearCached(layer.self_attn.o_w, layer.self_attn.o_b, att, tmp, threads);
         dispatch.addInPlace(x, tmp);
         if (layer.cross_attn) |*ca| {
             dispatch.layerNorm(h, x, layer.ln_cross_w, layer.ln_cross_b, 1e-5);
             common.linearCached(ca.q_w, ca.q_b, h, q, threads);
-            const ck = stt.cross_k[li * enc.len * d ..][0..enc.len * d];
-            const cv = stt.cross_v[li * enc.len * d ..][0..enc.len * d];
+            const ck = stt.cross_k[li * enc.len * d ..][0 .. enc.len * d];
+            const cv = stt.cross_v[li * enc.len * d ..][0 .. enc.len * d];
             common.attention(att, q, ck, cv, 1, enc.len, d, self.cfg.decoder_heads, false, 0, scores);
             common.linearCached(ca.o_w, ca.o_b, att, tmp, threads);
             dispatch.addInPlace(x, tmp);
@@ -321,31 +461,54 @@ fn decStep(
         common.linearCached(layer.fc2_w, layer.fc2_b, fbuf, tmp, threads);
         dispatch.addInPlace(x, tmp);
     }
-    dispatch.layerNorm(x, x, self.dec_ln_w, self.dec_ln_b, 1e-5);
-    const head = self.lm_head orelse self.embed;
-    dispatch.matVec(head, x, null, logits, threads);
+    if (!metal_decoder_done) {
+        dispatch.layerNorm(x, x, self.dec_ln_w, self.dec_ln_b, 1e-5);
+        const head = self.lm_head orelse self.embed;
+        dispatch.matVec(head, x, null, logits, threads);
+    }
     stt.pos = pos + 1;
 }
 
-pub fn buildPrompt(tok: *tokenizer_mod.Tokenizer, lang: []const u8) LoadError![]const u32 {
+fn promptToken(tok: *tokenizer_mod.Tokenizer, configured: ?u32, fallback_name: []const u8) LoadError!u32 {
+    if (configured) |id| return id;
+    return tok.findSpecial(fallback_name);
+}
+
+pub fn buildPrompt(tok: *tokenizer_mod.Tokenizer, lang: []const u8, cfg: Cfg) LoadError![]const u32 {
     var lang_id: ?u32 = null;
     if (!std.mem.eql(u8, lang, "auto") and lang.len > 0) {
         var buf: [64]u8 = undefined;
         const name_str = std.fmt.bufPrint(&buf, "<|{s}|>", .{lang}) catch return error.MissingSpecialToken;
-        lang_id = tok.findSpecialOpt(name_str);
+        // HF raises for a language tag the checkpoint does not support;
+        // silently dropping the tag would change the decoder prompt instead.
+        lang_id = try tok.findSpecial(name_str);
     }
-    return buildPromptWithLang(tok, lang_id);
+    return buildPromptWithLang(tok, lang_id, cfg);
 }
 
-fn buildPromptWithLang(tok: *tokenizer_mod.Tokenizer, lang_id: ?u32) LoadError![]const u32 {
+fn buildPromptWithLang(tok: *tokenizer_mod.Tokenizer, lang_id: ?u32, cfg: Cfg) LoadError![]const u32 {
     const alloc = tok.alloc;
     var ids: std.ArrayList(u32) = .empty;
     errdefer ids.deinit(alloc);
-    try ids.append(alloc, try tok.findSpecial("<|startoftranscript|>"));
+    try ids.append(alloc, try promptToken(tok, cfg.decoder_start_token_id, "<|startoftranscript|>"));
     if (lang_id) |lid| try ids.append(alloc, lid);
-    try ids.append(alloc, try tok.findSpecial("<|transcribe|>"));
-    if (tok.findSpecialOpt("<|notimestamps|>")) |nt| try ids.append(alloc, nt);
+    try ids.append(alloc, try promptToken(tok, cfg.task_token_id, "<|transcribe|>"));
+    if (!cfg.return_timestamps) {
+        if (cfg.no_timestamps_token_id orelse tok.findSpecialOpt("<|notimestamps|>")) |nt| try ids.append(alloc, nt);
+    }
     return ids.toOwnedSlice(alloc) catch return error.OutOfMemory;
+}
+
+fn isLanguageTokenName(tok_name: []const u8) bool {
+    // Whisper uses two-letter tags for most languages but three-letter
+    // tags for a few (notably <|yue|> and <|haw|>). Control/task tokens
+    // are longer, so they are naturally excluded.
+    if (tok_name.len < 6 or tok_name.len > 7) return false;
+    if (tok_name[0] != '<' or tok_name[1] != '|' or tok_name[tok_name.len - 2] != '|' or tok_name[tok_name.len - 1] != '>') return false;
+    for (tok_name[2 .. tok_name.len - 2]) |c| {
+        if (!std.ascii.isAlphabetic(c) or !std.ascii.isLower(c)) return false;
+    }
+    return true;
 }
 
 fn detectLanguage(tok: *tokenizer_mod.Tokenizer, logits: []const f32) ?u32 {
@@ -354,9 +517,7 @@ fn detectLanguage(tok: *tokenizer_mod.Tokenizer, logits: []const f32) ?u32 {
     var it = tok.specials.iterator();
     while (it.next()) |e| {
         const tok_name = e.key_ptr.*;
-        if (tok_name.len != 6) continue;
-        if (tok_name[0] != '<' or tok_name[1] != '|' or tok_name[4] != '|' or tok_name[5] != '>') continue;
-        if (!std.ascii.isAlphabetic(tok_name[2]) or !std.ascii.isAlphabetic(tok_name[3])) continue;
+        if (!isLanguageTokenName(tok_name)) continue;
         const id = e.value_ptr.*;
         if (id >= logits.len) continue;
         if (logits[id] > best_v) {
@@ -384,24 +545,36 @@ pub fn transcribe(
         .cross_k = try alloc.alloc(f32, @as(usize, self.cfg.decoder_layers) * enc.len * d),
         .cross_v = try alloc.alloc(f32, @as(usize, self.cfg.decoder_layers) * enc.len * d),
     };
+    stt.gpu = metal.createDecoderBuffers(alloc, stt.cross_k.len * 4, stt.self_k.len * 4);
+    defer if (stt.gpu) |bufs| metal.releaseDecoderBuffers(bufs);
     for (self.dec_layers, 0..) |*layer, li| {
         const ca = layer.cross_attn orelse continue;
-        const ck_slice = stt.cross_k[li * enc.len * d ..][0..enc.len * d];
-        const cv_slice = stt.cross_v[li * enc.len * d ..][0..enc.len * d];
+        const ck_slice = stt.cross_k[li * enc.len * d ..][0 .. enc.len * d];
+        const cv_slice = stt.cross_v[li * enc.len * d ..][0 .. enc.len * d];
         dispatch.matMulPar(enc.data, d, d, ca.k_w, ca.k_b, ck_slice, params.threads);
         dispatch.matMulPar(enc.data, d, d, ca.v_w, ca.v_b, cv_slice, params.threads);
+    }
+    if (stt.gpu) |bufs| {
+        if (!metal.writeDecoderBuffer(bufs.cross_k, std.mem.sliceAsBytes(stt.cross_k)) or !metal.writeDecoderBuffer(bufs.cross_v, std.mem.sliceAsBytes(stt.cross_v))) stt.gpu = null;
     }
     const vocab: usize = self.cfg.vocab_size;
     const logits = try alloc.alloc(f32, vocab);
     var prompt: []const u32 = undefined;
     if (std.mem.eql(u8, lang, "auto") or lang.len == 0) {
-        try decStep(self, alloc, &stt, enc, try tok.findSpecial("<|startoftranscript|>"), logits, params.threads);
-        const detected = detectLanguage(tok, logits);
-        if (params.debug_dump) common.dbgPrint("[dump] detected lang id={?d}\n", .{detected});
-        stt.pos = 0;
-        prompt = try buildPromptWithLang(tok, detected);
+        if (self.cfg.default_language_token_id) |fixed_lang| {
+            // Monolingual language-pack checkpoints bake their language
+            // into generation_config; HF does not run detection for them.
+            prompt = try buildPromptWithLang(tok, fixed_lang, self.cfg);
+        } else {
+            const start_id = try promptToken(tok, self.cfg.decoder_start_token_id, "<|startoftranscript|>");
+            try decStep(self, alloc, &stt, enc, start_id, logits, params.threads);
+            const detected = detectLanguage(tok, logits);
+            if (params.debug_dump) common.dbgPrint("[dump] detected lang id={?d}\n", .{detected});
+            stt.pos = 0;
+            prompt = try buildPromptWithLang(tok, detected, self.cfg);
+        }
     } else {
-        prompt = try buildPrompt(tok, lang);
+        prompt = try buildPrompt(tok, lang, self.cfg);
     }
     var history: std.ArrayList(u32) = .empty;
     errdefer history.deinit(alloc);
@@ -456,4 +629,59 @@ pub fn transcribe(
         }
     }
     return out_ids.toOwnedSlice(alloc) catch return error.OutOfMemory;
+}
+
+fn testCfg() Cfg {
+    return .{
+        .d_model = 1280,
+        .encoder_layers = 32,
+        .decoder_layers = 32,
+        .encoder_heads = 20,
+        .decoder_heads = 20,
+        .n_mels = 128,
+        .vocab_size = 53474,
+    };
+}
+
+fn testTokenizer(alloc: std.mem.Allocator) !tokenizer_mod.Tokenizer {
+    return tokenizer_mod.loadTokenizerJson(alloc,
+        \\{"model":{"vocab":{"a":0},"merges":[]},"added_tokens":[
+        \\{"content":"<|en|>","id":50259,"special":true},
+        \\{"content":"<|yue|>","id":50358,"special":true},
+        \\{"content":"<|startoftranscript|>","id":50258,"special":true},
+        \\{"content":"<|transcribe|>","id":50360,"special":true},
+        \\{"content":"<|notimestamps|>","id":50364,"special":true}
+        \\]}
+    );
+}
+
+test "whisper prompt uses exact generation ids" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tok = try testTokenizer(alloc);
+    var cfg = testCfg();
+    cfg.decoder_start_token_id = 51866;
+    cfg.task_token_id = 51968;
+    cfg.no_timestamps_token_id = 51972;
+    const ids = try buildPromptWithLang(&tok, 51885, cfg);
+    try std.testing.expectEqualSlices(u32,&.{ 51866, 51885, 51968, 51972 },ids);
+    cfg.return_timestamps = true;
+    const ts_ids = try buildPromptWithLang(&tok, 51885, cfg);
+    try std.testing.expectEqualSlices(u32,&.{ 51866, 51885, 51968 },ts_ids);
+}
+
+test "whisper language detection accepts three letter tags" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tok = try testTokenizer(alloc);
+    const logits = try alloc.alloc(f32,50365);
+    @memset(logits,-100);
+    logits[50259]=1;
+    logits[50358]=2;
+    try std.testing.expectEqual(@as(?u32,50358),detectLanguage(&tok,logits));
+    try std.testing.expect(isLanguageTokenName("<|fi|>"));
+    try std.testing.expect(isLanguageTokenName("<|haw|>"));
+    try std.testing.expect(!isLanguageTokenName("<|transcribe|>"));
 }

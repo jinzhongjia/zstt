@@ -99,6 +99,230 @@ pub fn dotI8(a: []const i8, b: []const i8) i32 {
     return dotI8Vec(a, b);
 }
 
+// ---------------------------------------------------------------------------
+// int8 GEMV for q8_0/q4_0 weights.
+//
+// The activation vector is quantized once per GEMV into q8 blocks of 32
+// (scale = absmax / 127, values in [-127, 127]), then every weight block is
+// multiplied in int8 and only the per-block sum is scaled in f32. On x86 this
+// uses PMADDUBSW+PMADDWD (AVX2) or VPDPBUSD (AVX-VNNI / AVX512-VNNI); on Arm
+// it uses SDOT when the target has dotprod. Results differ from the f32 path
+// only by the activation rounding (relative error ~1e-3), as in llama.cpp.
+// ---------------------------------------------------------------------------
+
+const V32i8 = @Vector(32, i8);
+const V32u8 = @Vector(32, u8);
+const V8i32 = @Vector(8, i32);
+const V8f32 = @Vector(8, f32);
+
+// Zig's self-hosted x86 backend (the Debug default) has its own assembler,
+// which does not know the VNNI mnemonics; LLVM-only intrinsics need LLVM too.
+const use_llvm = builtin.zig_backend == .stage2_llvm;
+const x86_int8 = builtin.cpu.arch == .x86_64 and hasFeature("avx2");
+const x86_vnni256 = use_llvm and x86_int8 and (hasFeature("avxvnni") or (hasFeature("avx512vnni") and hasFeature("avx512vl")));
+const x86_vnni_evex = x86_vnni256 and hasFeature("avx512vnni") and hasFeature("avx512vl");
+const arm_sdot = use_llvm and builtin.cpu.arch == .aarch64 and hasFeature("dotprod");
+const native_f16_cvt = (builtin.cpu.arch == .x86_64 and hasFeature("f16c")) or builtin.cpu.arch == .aarch64;
+
+/// Whether this kernel build has a fast int8 dot product. Without one the
+/// f32 dequantizing GEMV is as fast or faster, so callers keep using it.
+pub const has_int8_dot: bool = x86_int8 or arm_sdot;
+
+// x86 int8 instructions go through inline asm rather than LLVM intrinsics:
+// these kernels are also compiled into higher-level variants of a baseline
+// build, and a 256-bit intrinsic call would be lowered with the baseline C
+// ABI (vectors passed in memory), which LLVM rejects.
+inline fn x86Psignb(a: V32i8, s: V32i8) V32i8 {
+    return asm ("vpsignb %[s], %[a], %[r]"
+        : [r] "=x" (-> V32i8),
+        : [a] "x" (a),
+          [s] "x" (s),
+    );
+}
+inline fn x86Maddubs(u: V32u8, s: V32i8) @Vector(16, i16) {
+    return asm ("vpmaddubsw %[s], %[u], %[r]"
+        : [r] "=x" (-> @Vector(16, i16)),
+        : [u] "x" (u),
+          [s] "x" (s),
+    );
+}
+inline fn x86Maddwd(a: @Vector(16, i16), b: @Vector(16, i16)) V8i32 {
+    return asm ("vpmaddwd %[b], %[a], %[r]"
+        : [r] "=x" (-> V8i32),
+        : [a] "x" (a),
+          [b] "x" (b),
+    );
+}
+inline fn x86Dpbusd(u: V32u8, s: V32i8) V8i32 {
+    return asm ((if (x86_vnni_evex) "" else "{vex} ") ++ "vpdpbusd %[s], %[u], %[r]"
+        : [r] "=x" (-> V8i32),
+        : [u] "x" (u),
+          [s] "x" (s),
+          [z] "0" (@as(V8i32, @splat(0))),
+    );
+}
+extern fn @"llvm.aarch64.neon.sdot.v4i32.v16i8"(acc: @Vector(4, i32), a: @Vector(16, i8), b: @Vector(16, i8)) @Vector(4, i32);
+
+/// Partial sums of the 32 products w[i] * x[i], spread over 8 lanes.
+/// `x` must stay in [-127, 127]; `w` may use the full i8 range.
+inline fn dotBlock32(w: V32i8, x: V32i8) V8i32 {
+    if (comptime x86_int8) {
+        // |w| as u8 times x carrying w's sign: exact, no i16 saturation
+        // because |w| <= 128 and |x| <= 127.
+        const aw: V32u8 = @bitCast(x86Psignb(w, w));
+        const sx = x86Psignb(x, w);
+        if (comptime x86_vnni256) return x86Dpbusd(aw, sx);
+        return x86Maddwd(x86Maddubs(aw, sx), @splat(1));
+    }
+    if (comptime arm_sdot) {
+        const w_lo: @Vector(16, i8) = @shuffle(i8, w, undefined, std.simd.iota(i32, 16));
+        const w_hi: @Vector(16, i8) = @shuffle(i8, w, undefined, std.simd.iota(i32, 16) + @as(@Vector(16, i32), @splat(16)));
+        const x_lo: @Vector(16, i8) = @shuffle(i8, x, undefined, std.simd.iota(i32, 16));
+        const x_hi: @Vector(16, i8) = @shuffle(i8, x, undefined, std.simd.iota(i32, 16) + @as(@Vector(16, i32), @splat(16)));
+        const lo = @"llvm.aarch64.neon.sdot.v4i32.v16i8"(@splat(0), w_lo, x_lo);
+        const hi = @"llvm.aarch64.neon.sdot.v4i32.v16i8"(@splat(0), w_hi, x_hi);
+        return std.simd.join(lo, hi);
+    }
+    const w32: @Vector(32, i32) = w;
+    const x32: @Vector(32, i32) = x;
+    const p = w32 * x32;
+    const a: @Vector(16, i32) = @shuffle(i32, p, undefined, std.simd.iota(i32, 16)) + @shuffle(i32, p, undefined, std.simd.iota(i32, 16) + @as(@Vector(16, i32), @splat(16)));
+    return @shuffle(i32, a, undefined, std.simd.iota(i32, 8)) + @shuffle(i32, a, undefined, std.simd.iota(i32, 8) + @as(@Vector(8, i32), @splat(8)));
+}
+
+/// Quantize `x` (length a multiple of 32) to q8 blocks: `q` gets the int8
+/// values and `scales` one f32 scale per 32 values.
+pub fn quantizeRowQ8(x: []const f32, q: []i8, scales: []f32) void {
+    const nb = x.len / 32;
+    const V = @Vector(32, f32);
+    for (0..nb) |b| {
+        const v: V = x[b * 32 ..][0..32].*;
+        const amax = @reduce(.Max, @abs(v));
+        const d = amax / 127.0;
+        scales[b] = d;
+        const inv: V = @splat(if (d == 0) 0 else 1.0 / d);
+        const r = @round(v * inv);
+        const qi: @Vector(32, i32) = @intFromFloat(r);
+        const qv: @Vector(32, i8) = @intCast(qi);
+        q[b * 32 ..][0..32].* = qv;
+    }
+}
+
+fn dotRowQ8_0Q8(row_bytes: []const u8, xq: []const i8, xs: []const f32) f32 {
+    const nb = xs.len;
+    var acc0: V8f32 = @splat(0);
+    var acc1: V8f32 = @splat(0);
+    var b: usize = 0;
+    while (b + 2 <= nb) : (b += 2) {
+        inline for (0..2) |u| {
+            const blk = row_bytes[(b + u) * 34 ..][0..34];
+            const d = blockScale(blk[0..2]) * xs[b + u];
+            const s = dotBlock32(@bitCast(blk[2..34].*), xq[(b + u) * 32 ..][0..32].*);
+            if (u == 0) {
+                acc0 = @mulAdd(V8f32, @floatFromInt(s), @splat(d), acc0);
+            } else {
+                acc1 = @mulAdd(V8f32, @floatFromInt(s), @splat(d), acc1);
+            }
+        }
+    }
+    if (b < nb) {
+        const blk = row_bytes[b * 34 ..][0..34];
+        const d = blockScale(blk[0..2]) * xs[b];
+        const s = dotBlock32(@bitCast(blk[2..34].*), xq[b * 32 ..][0..32].*);
+        acc0 = @mulAdd(V8f32, @floatFromInt(s), @splat(d), acc0);
+    }
+    return @reduce(.Add, acc0 + acc1);
+}
+
+/// f16 block scale; a single conversion instruction where the CPU has one
+/// (F16C on x86, always on aarch64).
+inline fn blockScale(p: *const [2]u8) f32 {
+    const bits = std.mem.readInt(u16, p, .little);
+    if (comptime native_f16_cvt) {
+        return @floatCast(@as(f16, @bitCast(bits)));
+    }
+    return f16ToF32Fast(bits);
+}
+
+inline fn unpackQ4_0(qs: *const [16]u8) V32i8 {
+    const raw: @Vector(16, u8) = qs.*;
+    const lo = raw & @as(@Vector(16, u8), @splat(0x0F));
+    const hi = raw >> @as(@Vector(16, u3), @splat(4));
+    const both: V32u8 = std.simd.join(lo, hi);
+    return @as(V32i8, @bitCast(both)) - @as(V32i8, @splat(8));
+}
+
+fn dotRowQ4_0Q8(row_bytes: []const u8, xq: []const i8, xs: []const f32) f32 {
+    const nb = xs.len;
+    var acc0: V8f32 = @splat(0);
+    var acc1: V8f32 = @splat(0);
+    var b: usize = 0;
+    while (b + 2 <= nb) : (b += 2) {
+        inline for (0..2) |u| {
+            const blk = row_bytes[(b + u) * 18 ..][0..18];
+            const d = blockScale(blk[0..2]) * xs[b + u];
+            const s = dotBlock32(unpackQ4_0(blk[2..18]), xq[(b + u) * 32 ..][0..32].*);
+            if (u == 0) {
+                acc0 = @mulAdd(V8f32, @floatFromInt(s), @splat(d), acc0);
+            } else {
+                acc1 = @mulAdd(V8f32, @floatFromInt(s), @splat(d), acc1);
+            }
+        }
+    }
+    if (b < nb) {
+        const blk = row_bytes[b * 18 ..][0..18];
+        const d = blockScale(blk[0..2]) * xs[b];
+        const s = dotBlock32(unpackQ4_0(blk[2..18]), xq[b * 32 ..][0..32].*);
+        acc0 = @mulAdd(V8f32, @floatFromInt(s), @splat(d), acc0);
+    }
+    return @reduce(.Add, acc0 + acc1);
+}
+
+/// One GEMV output row for a q8_0 or q4_0 weight against activations that
+/// `quantizeRowQ8` already quantized (`xs.len` = K / 32 blocks).
+pub fn matVecRowQ8Act(w: dt.TensorView, xq: []const i8, xs: []const f32, bias: ?[]const f32, out_row: *f32, row: usize) void {
+    const nb = xs.len;
+    const v = switch (w.dtype) {
+        .q8_0 => dotRowQ8_0Q8(w.bytes[row * nb * 34 ..][0 .. nb * 34], xq, xs),
+        .q4_0 => dotRowQ4_0Q8(w.bytes[row * nb * 18 ..][0 .. nb * 18], xq, xs),
+        else => unreachable,
+    };
+    out_row.* = v + if (bias) |bb| bb[row] else 0;
+}
+
+test "int8 q8_0/q4_0 GEMV rows match the f32 dequantized dot" {
+    var prng = std.Random.DefaultPrng.init(7);
+    const rnd = prng.random();
+    const k = 96;
+    var x: [k]f32 = undefined;
+    for (&x) |*e| e.* = rnd.float(f32) * 4 - 2;
+    var xq: [k]i8 = undefined;
+    var xs: [k / 32]f32 = undefined;
+    quantizeRowQ8(&x, &xq, &xs);
+    inline for (.{ dt.DType.q8_0, dt.DType.q4_0 }) |dtype| {
+        const bi = dtype.blockInfo().?;
+        var bytes: [(k / 32) * 34]u8 = undefined;
+        const wb = bytes[0 .. (k / 32) * bi.bytes];
+        rnd.bytes(wb);
+        for (0..k / 32) |b| std.mem.writeInt(u16, wb[b * bi.bytes ..][0..2], dt.f32ToF16(0.05), .little);
+        if (dtype == .q8_0) wb[2] = 0x80; // -128 must stay exact
+        var deq: [k]f32 = undefined;
+        for (0..k / 32) |b| {
+            if (dtype == .q8_0) dt.dequantQ8_0(wb[b * bi.bytes ..][0..bi.bytes], deq[b * 32 ..][0..32]) else dt.dequantQ4_0(wb[b * bi.bytes ..][0..bi.bytes], deq[b * 32 ..][0..32]);
+        }
+        var want: f32 = 0;
+        var mag: f32 = 0;
+        for (deq, x) |a, b| {
+            want += a * b;
+            mag += @abs(a * b);
+        }
+        const w = dt.TensorView{ .bytes = wb, .dtype = dtype, .shape = .{ 1, k, 0, 0 }, .ndim = 2 };
+        var got: f32 = undefined;
+        matVecRowQ8Act(w, &xq, &xs, null, &got, 0);
+        try std.testing.expectApproxEqAbs(want, got, mag * 5e-3);
+    }
+}
+
 /// Branch-light f16->f32 for q8 scales: identical results to dt.f16ToF32
 /// (normal/subnormal/inf/nan all covered; the rare exp==0/31 cases delegate).
 fn f16ToF32Fast(h: u16) f32 {
@@ -151,8 +375,63 @@ fn dotRowQ8Vec(w: dt.TensorView, row: usize, x: []const f32, k: usize) f32 {
     return @reduce(.Add, acc0 + acc1);
 }
 
+/// Vectorized dequantize of one q4_0 block (18 bytes -> 32 f32 values).
+/// Values are bit-identical to the scalar dt.dequantQ4_0 layout: low nibbles
+/// cover elements 0..15 and high nibbles cover elements 16..31.
+fn dequantQ4Vec(block: []const u8, out: []f32) void {
+    const V = @Vector(16, f32);
+    const VI = @Vector(16, i32);
+    const VU8 = @Vector(16, u8);
+    const scale: f32 = f16ToF32Fast(std.mem.readInt(u16, block[0..2], .little));
+    const sv: V = @splat(scale);
+    const raw: VU8 = @bitCast(block[2..][0..16].*);
+    const lo_u = raw & @as(VU8, @splat(0x0F));
+    const hi_u = raw >> @as(VU8, @splat(4));
+    const eight: VI = @splat(8);
+    const lo_i: VI = @as(VI, @intCast(lo_u)) - eight;
+    const hi_i: VI = @as(VI, @intCast(hi_u)) - eight;
+    out[0..16].* = @as(V, @floatFromInt(lo_i)) * sv;
+    out[16..32].* = @as(V, @floatFromInt(hi_i)) * sv;
+}
+
+/// Fused dequant+FMA dot for one q4_0 weight row. q4_0 stores the low
+/// nibbles for elements 0..15 and the high nibbles for elements 16..31 in
+/// each 16-byte payload, so the two halves are accumulated independently.
+fn dotRowQ4Vec(w: dt.TensorView, row: usize, x: []const f32, k: usize) f32 {
+    const V = @Vector(16, f32);
+    const VI = @Vector(16, i32);
+    const VU8 = @Vector(16, u8);
+    var acc0: V = @splat(0);
+    var acc1: V = @splat(0);
+    const blocks_per_row = k / 32;
+    const row_bytes = blocks_per_row * 18;
+    const base = row * row_bytes;
+    const nib_mask: VU8 = @splat(0x0F);
+    const shift4: VU8 = @splat(4);
+    const eight: VI = @splat(8);
+    for (0..blocks_per_row) |bidx| {
+        const blk = w.bytes[base + bidx * 18 ..][0..18];
+        const scale: f32 = f16ToF32Fast(std.mem.readInt(u16, blk[0..2], .little));
+        const sv: V = @splat(scale);
+        const raw: VU8 = @bitCast(blk[2..][0..16].*);
+        const lo_u = raw & nib_mask;
+        const hi_u = raw >> shift4;
+        const lo_i: VI = @as(VI, @intCast(lo_u)) - eight;
+        const hi_i: VI = @as(VI, @intCast(hi_u)) - eight;
+        const lo_f = @as(V, @floatFromInt(lo_i)) * sv;
+        const hi_f = @as(V, @floatFromInt(hi_i)) * sv;
+        const xb = bidx * 32;
+        const xlo: V = x[xb..][0..16].*;
+        const xhi: V = x[xb + 16 ..][0..16].*;
+        acc0 = @mulAdd(V, xlo, lo_f, acc0);
+        acc1 = @mulAdd(V, xhi, hi_f, acc1);
+    }
+    return @reduce(.Add, acc0 + acc1);
+}
+
 fn dotRowQuantImpl(comptime vec: bool, w: dt.TensorView, row: usize, x: []const f32, k: usize) f32 {
     if (vec and w.dtype == .q8_0) return dotRowQ8Vec(w, row, x, k);
+    if (vec and w.dtype == .q4_0) return dotRowQ4Vec(w, row, x, k);
     var acc: f32 = 0;
     var buf: [256]f32 = undefined;
     const bi = w.dtype.blockInfo() orelse unreachable;
@@ -603,7 +882,7 @@ pub fn matMulBlockQ4_0(a: []const f32, k: usize, n: usize, w: dt.TensorView, bia
             const dst = scratch[jc * k ..][0..k];
             const base = (c + jc) * blocks_per_row * 18;
             for (0..blocks_per_row) |bidx| {
-                dt.dequantQ4_0(w.bytes[base + bidx * 18 ..][0..18], dst[bidx * 32 ..][0..32]);
+                dequantQ4Vec(w.bytes[base + bidx * 18 ..][0..18], dst[bidx * 32 ..][0..32]);
             }
         }
         const wf: []align(1) const f32 = @ptrCast(scratch);
@@ -1265,6 +1544,20 @@ test "q8 panel matmul matches scalar reference on subranges" {
 
 test "q4 panel matmul matches scalar reference" {
     const alloc = std.testing.allocator;
+    // dequantQ4Vec must be bit-identical to the scalar reference, including
+    // negative and subnormal scales.
+    {
+        var blk: [18]u8 = undefined;
+        for (0..16) |i| blk[2 + i] = @intCast(((i * 5 + 3) & 0x0F) | (((i * 11 + 7) & 0x0F) << 4));
+        inline for ([_]u16{ 0x3C00, 0xBC00, 0x0001 }) |scale_bits| {
+            std.mem.writeInt(u16, blk[0..2], scale_bits, .little);
+            var fast: [32]f32 = undefined;
+            var slow: [32]f32 = undefined;
+            dequantQ4Vec(blk[0..], fast[0..]);
+            dt.dequantQ4_0(blk[0..], slow[0..]);
+            try std.testing.expectEqualSlices(f32, slow[0..], fast[0..]);
+        }
+    }
     const rows = 9;
     const k = 64;
     const n = 7;
@@ -1304,6 +1597,14 @@ test "q4 panel matmul matches scalar reference" {
                 try std.testing.expectEqual(@as(f32, 9e9), got[idx]);
             }
         }
+    }
+    // Single-row decode uses the fused q4 GEMV path rather than panels.
+    for (0..n) |c| {
+        var fast: f32 = 0;
+        var slow: f32 = 0;
+        matVecRowVec(w, a[0..k], bias, &fast, c);
+        matVecRowScalar(w, a[0..k], bias, &slow, c);
+        try std.testing.expectApproxEqAbs(slow, fast, 1e-4);
     }
 }
 

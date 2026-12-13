@@ -469,7 +469,22 @@ test "toy moonshine streaming batch equals chunked stream" {
     const toy = try buildToyMoonshineStreaming(alloc);
     const samples = try sineSamples(alloc);
     var eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1, .max_new_tokens = 16 });
-    const batch_text = try zstt.engine.transcribe(&eng, samples, 16000, "auto");
+    // This toy fits moonshine.zig's layout, so engine.transcribe runs the
+    // offline Moonshine path. The stream must match the streaming module's
+    // own batch transcription, run with the parameters the stream uses.
+    const model = &(eng.moonshine_streaming_model orelse return error.UnsupportedFormat);
+    const batch_ids = try zstt.moonshine_streaming.transcribe(model, alloc, samples, .{
+        .max_new_tokens = 16,
+        .eos_ids = eng.config.eos_ids,
+        .suppress_ids = eng.config.suppress_ids,
+        .begin_suppress_ids = eng.config.begin_suppress_ids,
+        .no_repeat_ngram = eng.config.no_repeat_ngram,
+        .repetition_penalty = eng.options.repetition_penalty,
+        .threads = 1,
+    });
+    var tok = eng.tokenizer;
+    tok.alloc = alloc;
+    const batch_text = std.mem.trim(u8, try zstt.engine.decodeSkippingSpecials(alloc, &tok, batch_ids), " \t\r\n");
 
     var stream: ?*zstt.engine.CStream = null;
     try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamCreate(&eng, &stream));
@@ -676,11 +691,13 @@ test "zipformer preset inference from tensor shapes" {
     try std.testing.expectEqual(@as(u32, 4), cfg.zipformer.pos_head_dim);
     try std.testing.expectEqual(@as(u32, 12), cfg.zipformer.value_head_dim);
     try std.testing.expectEqual(@as(u32, 48), cfg.zipformer.pos_dim);
-    try std.testing.expectEqual(@as(u32, 32), cfg.zipformer.chunk_frames);
+    // chunk_frames=0 is the dynamic-full sentinel (whole sequence one chunk).
+    try std.testing.expectEqual(@as(u32, 0), cfg.zipformer.chunk_frames);
     try std.testing.expectEqual(@as(u32, 256), cfg.zipformer.left_context_frames);
     try std.testing.expectEqual(@as(u32, 1000), cfg.zipformer.vocab_size);
     try std.testing.expect(cfg.zipformer.is_ctc);
     try std.testing.expect(!cfg.zipformer.use_model_avg);
+    try std.testing.expect(cfg.zipformer.use_whisper_features);
 }
 
 test "c abi from memory" {
@@ -764,7 +781,11 @@ test "zpack toy model conversion, strict parse and transcription" {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/model.safetensors", .data = toy.weights });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/tokenizer.json", .data = toy.tokenizer });
 
-    try zstt.engine.packPath(io, alloc, dir, out_path, .q4_0);
+    try zstt.engine.packPathWithOptions(io, alloc, dir, out_path, .{
+        .mode = .q4_0,
+        .keep_q8 = &.{"*.fc2.weight"},
+        .keep_f32 = &.{"model.encoder.layers.*.fc2.weight"},
+    });
     var eng = try zstt.engine.loadFromPath(io, alloc, out_path, .{ .threads = 1, .max_new_tokens = 8 });
     const samples = try sineSamples(alloc);
     _ = try zstt.engine.transcribe(&eng, samples, 16000, "auto");
@@ -776,6 +797,10 @@ test "zpack toy model conversion, strict parse and transcription" {
     try std.testing.expect(zstt.zpack.verifyPayloads(&parsed));
     try std.testing.expect(parsed.blob("config.json") != null);
     try std.testing.expect(parsed.blob("tokenizer.json") != null);
+    const enc_fc2 = table.get("model.encoder.layers.0.fc2.weight") orelse return error.MissingTensor;
+    const dec_fc2 = table.get("model.decoder.layers.0.fc2.weight") orelse return error.MissingTensor;
+    try std.testing.expectEqual(zstt.dtype.DType.f32, enc_fc2.dtype);
+    try std.testing.expectEqual(zstt.dtype.DType.q8_0, dec_fc2.dtype);
 
     const bad_magic = try alloc.dupe(u8, packed_bytes);
     bad_magic[0] ^= 1;

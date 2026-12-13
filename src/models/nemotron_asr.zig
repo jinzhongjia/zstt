@@ -4,6 +4,7 @@ const st = @import("../loader/safetensors.zig");
 const cfgmod = @import("../loader/config.zig");
 const melmod = @import("../frontend/mel.zig");
 const dispatch = @import("../kernels/dispatch.zig");
+const metal = @import("../platform/metal.zig");
 const common = @import("common.zig");
 
 const LoadError = dt.LoadError;
@@ -251,6 +252,115 @@ pub fn load(alloc: std.mem.Allocator, table_in: st.TensorTable, cfg: Cfg) LoadEr
     };
 }
 
+fn validGraphWeight(w: dt.TensorView, rows: usize, cols: usize, want: dt.DType) bool {
+    const esz: usize = switch (want) {
+        .f32 => 4,
+        .f16, .bf16 => 2,
+        else => return false,
+    };
+    return w.dtype == want and w.ndim >= 2 and w.dim(0) == rows and w.dim(1) == cols and w.bytes.len == rows * cols * esz;
+}
+
+/// Graph weight kind: 0 = f32, 1 = bf16, 2 = f16.
+fn graphWeightKind(w: dt.TensorView) ?struct { kind: u32, want: dt.DType } {
+    return switch (w.dtype) {
+        .f32 => .{ .kind = 0, .want = .f32 },
+        .bf16 => .{ .kind = 1, .want = .bf16 },
+        .f16 => .{ .kind = 2, .want = .f16 },
+        else => null,
+    };
+}
+
+fn f32BytesN(x: []const f32) []const u8 {
+    return std.mem.sliceAsBytes(x);
+}
+
+fn optF32BytesN(x: ?[]const f32) []const u8 {
+    return if (x) |v| std.mem.sliceAsBytes(v) else &.{};
+}
+
+fn tryMetalNemotronEncode(self: *const NemotronModel, alloc: std.mem.Allocator, x: []const f32, pe: []const f32, tokens: usize, out: []f32) bool {
+    if (!metal.supported or self.layers.len == 0 or tokens == 0) { metal.logFallback("nemotron.encoder", "unsupported"); return false; }
+    const cfg = self.cfg;
+    const d: usize = cfg.d_model;
+    const heads: usize = cfg.encoder_heads;
+    if (d == 0 or heads == 0 or d % heads != 0) { metal.logFallback("nemotron.encoder", "shape"); return false; }
+    const ff = self.layers[0].ff1_w1.dim(0);
+    if (ff == 0) { metal.logFallback("nemotron.encoder", "ff"); return false; }
+    const chunk: usize = @as(usize, cfg.default_lookahead) + 1;
+    if (chunk == 0) { metal.logFallback("nemotron.encoder", "chunk"); return false; }
+    const left_chunks: usize = if (cfg.sliding_window > 0) (cfg.sliding_window - 1) / chunk else 0;
+    const wk = graphWeightKind(self.layers[0].ff1_w1) orelse {
+        metal.logFallback("nemotron.encoder", "weight-dtype");
+        return false;
+    };
+    const glayers = alloc.alloc(metal.NemotronEncoderGraphLayer, self.layers.len) catch return false;
+    for (self.layers, 0..) |*layer, i| {
+        if (layer.ff1_w1.dim(0) != ff or layer.ff2_w1.dim(0) != ff) { metal.logFallback("nemotron.encoder", "ff-shape"); return false; }
+        if (!validGraphWeight(layer.ff1_w1, ff, d, wk.want) or !validGraphWeight(layer.ff1_w2, d, ff, wk.want)) { metal.logFallback("nemotron.encoder", "ff1-weight"); return false; }
+        if (!validGraphWeight(layer.ff2_w1, ff, d, wk.want) or !validGraphWeight(layer.ff2_w2, d, ff, wk.want)) { metal.logFallback("nemotron.encoder", "ff2-weight"); return false; }
+        if (!validGraphWeight(layer.q_w, d, d, wk.want) or !validGraphWeight(layer.k_w, d, d, wk.want) or !validGraphWeight(layer.v_w, d, d, wk.want) or !validGraphWeight(layer.o_w, d, d, wk.want) or !validGraphWeight(layer.relk_w, d, d, wk.want)) { metal.logFallback("nemotron.encoder", "attn-weight"); return false; }
+        if (!validGraphWeight(layer.conv_pw1_w, 2 * d, d, wk.want) or !validGraphWeight(layer.conv_pw2_w, d, d, wk.want)) { metal.logFallback("nemotron.encoder", "conv-weight"); return false; }
+        if (layer.bias_u.len != d or layer.bias_v.len != d or layer.conv_dw_w.len != d * cfg.conv_kernel) { metal.logFallback("nemotron.encoder", "bias-shape"); return false; }
+        glayers[i] = .{
+            .norm_ff1_w = f32BytesN(layer.norm_ff1_w),
+            .norm_ff1_b = f32BytesN(layer.norm_ff1_b),
+            .ff1_w1 = layer.ff1_w1.bytes,
+            .ff1_b1 = optF32BytesN(layer.ff1_b1),
+            .ff1_w2 = layer.ff1_w2.bytes,
+            .ff1_b2 = optF32BytesN(layer.ff1_b2),
+            .norm_att_w = f32BytesN(layer.norm_att_w),
+            .norm_att_b = f32BytesN(layer.norm_att_b),
+            .q_w = layer.q_w.bytes,
+            .q_b = optF32BytesN(layer.q_b),
+            .k_w = layer.k_w.bytes,
+            .k_b = optF32BytesN(layer.k_b),
+            .v_w = layer.v_w.bytes,
+            .v_b = optF32BytesN(layer.v_b),
+            .o_w = layer.o_w.bytes,
+            .o_b = optF32BytesN(layer.o_b),
+            .relk_w = layer.relk_w.bytes,
+            .bias_u = f32BytesN(layer.bias_u),
+            .bias_v = f32BytesN(layer.bias_v),
+            .norm_conv_w = f32BytesN(layer.norm_conv_w),
+            .norm_conv_b = f32BytesN(layer.norm_conv_b),
+            .conv_pw1_w = layer.conv_pw1_w.bytes,
+            .conv_dw_w = f32BytesN(layer.conv_dw_w),
+            .conv_dw_b = &.{},
+            .conv_norm_w = f32BytesN(layer.conv_norm_w),
+            .conv_norm_b = f32BytesN(layer.conv_norm_b),
+            .conv_pw2_w = layer.conv_pw2_w.bytes,
+            .norm_ff2_w = f32BytesN(layer.norm_ff2_w),
+            .norm_ff2_b = f32BytesN(layer.norm_ff2_b),
+            .ff2_w1 = layer.ff2_w1.bytes,
+            .ff2_b1 = optF32BytesN(layer.ff2_b1),
+            .ff2_w2 = layer.ff2_w2.bytes,
+            .ff2_b2 = optF32BytesN(layer.ff2_b2),
+            .norm_out_w = f32BytesN(layer.norm_out_w),
+            .norm_out_b = f32BytesN(layer.norm_out_b),
+        };
+    }
+    const ok_ne = metal.nemotronEncoderGraph(
+        alloc,
+        x,
+        pe,
+        glayers,
+        tokens,
+        d,
+        heads,
+        ff,
+        cfg.conv_kernel,
+        chunk,
+        left_chunks,
+        wk.kind,
+        true,
+        cfg.conv_kernel - 1,
+        out,
+    );
+    if (!ok_ne) metal.logFallback("nemotron.encoder", "graph-failed");
+    return ok_ne;
+}
+
 fn ffBlock(alloc: std.mem.Allocator, w1: dt.TensorView, b1: ?[]const f32, w2: dt.TensorView, b2: ?[]const f32, h: []const f32, tokens: usize, d: usize, threads: u32) LoadError![]const f32 {
     const ff: usize = w1.dim(0);
     const mid = try alloc.alloc(f32, tokens * ff);
@@ -335,6 +445,9 @@ fn encode(self: *const NemotronModel, alloc: std.mem.Allocator, mel: melmod.Mel,
     const heads: usize = cfg.encoder_heads;
     const dh: usize = d / heads;
     const pe = try relativePositions(alloc, t_len, d);
+    const metal_out = try alloc.alloc(f32, t_len * d);
+    const used_metal = tryMetalNemotronEncode(self, alloc, x, pe, t_len, metal_out);
+    if (used_metal) @memcpy(x, metal_out);
     const chunk: usize = @as(usize, cfg.default_lookahead) + 1;
     const left_chunks: usize = if (cfg.sliding_window > 0) (cfg.sliding_window - 1) / @max(chunk, 1) else 0;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dh)));
@@ -345,7 +458,7 @@ fn encode(self: *const NemotronModel, alloc: std.mem.Allocator, mel: melmod.Mel,
     const abuf = try alloc.alloc(f32, t_len * d);
     const tmp = try alloc.alloc(f32, t_len * d);
     const scores = try alloc.alloc(f32, t_len);
-    for (self.layers, 0..) |*layer, li| {
+    if (!used_metal) for (self.layers, 0..) |*layer, li| {
         dispatch.layerNormRows(hbuf, x, layer.norm_ff1_w, layer.norm_ff1_b, 1e-5, d, threads);
         const ff1 = try ffBlock(alloc, layer.ff1_w1, layer.ff1_b1, layer.ff1_w2, layer.ff1_b2, hbuf, t_len, d, threads);
         dispatch.addScaled(x, ff1[0 .. t_len * d], 0.5);
@@ -426,7 +539,7 @@ fn encode(self: *const NemotronModel, alloc: std.mem.Allocator, mel: melmod.Mel,
             const tag = std.fmt.bufPrint(&tag_buf, "enc.layer{d}", .{li}) catch "enc.layer?";
             dumpStats(tag, x);
         }
-    }
+    };
     if (debug_dump) dumpStats("enc.final", x);
     return .{ .data = x, .len = t_len };
 }
@@ -436,10 +549,34 @@ const RnntState = struct {
     c: []f32,
     layers: usize,
     hidden: usize,
+    lstm_metal_ok: bool = true,
 };
 
 fn sigmoid(v: f32) f32 {
     return 1.0 / (1.0 + @exp(-v));
+}
+
+fn tryMetalLstmStep(self: *const NemotronModel, alloc: std.mem.Allocator, stt: *RnntState, input: []const f32, out: []f32) bool {
+    if (!metal.supported or self.lstm_layers.len == 0) { metal.logFallback("nemotron.lstm", "unsupported"); return false; }
+    const hd: usize = self.cfg.decoder_hidden;
+    const wk = graphWeightKind(self.dec_proj_w) orelse {
+        metal.logFallback("nemotron.lstm", "weight-dtype");
+        return false;
+    };
+    if (!validGraphWeight(self.dec_proj_w, hd, hd, wk.want)) { metal.logFallback("nemotron.lstm", "proj-weight"); return false; }
+    const glayers = alloc.alloc(metal.NemotronLstmGraphLayer, self.lstm_layers.len) catch return false;
+    for (self.lstm_layers, 0..) |*layer, i| {
+        if (!validGraphWeight(layer.w_ih, 4 * hd, hd, wk.want) or !validGraphWeight(layer.w_hh, 4 * hd, hd, wk.want)) { metal.logFallback("nemotron.lstm", "lstm-weight"); return false; }
+        glayers[i] = .{
+            .w_ih = layer.w_ih.bytes,
+            .b_ih = f32BytesN(layer.b_ih),
+            .w_hh = layer.w_hh.bytes,
+            .b_hh = f32BytesN(layer.b_hh),
+        };
+    }
+    const ok = metal.nemotronLstmStepGraph(alloc, input, glayers, self.dec_proj_w.bytes, f32BytesN(self.dec_proj_b), stt.h, stt.c, hd, wk.kind, out);
+    if (!ok) metal.logFallback("nemotron.lstm", "graph-failed");
+    return ok;
 }
 
 fn lstmStep(
@@ -452,6 +589,11 @@ fn lstmStep(
     const hd: usize = self.cfg.decoder_hidden;
     const input = try alloc.alloc(f32, hd);
     dispatch.copyRow(input, self.embed, token);
+    if (stt.lstm_metal_ok) {
+        const projected = try alloc.alloc(f32, hd);
+        if (tryMetalLstmStep(self, alloc, stt, input, projected)) return projected;
+        stt.lstm_metal_ok = false;
+    }
     var out_h: []const f32 = input;
     const gates = try alloc.alloc(f32, 4 * hd);
     const tmp_in = try alloc.alloc(f32, hd);
@@ -524,6 +666,20 @@ pub fn transcribe(
     var ids: std.ArrayList(u32) = .empty;
     errdefer ids.deinit(alloc);
     const vocab: usize = cfg.vocab_size;
+    var use_joint_metal = false;
+    var joint_wkind: u32 = 0;
+    if (metal.supported) {
+        if (graphWeightKind(self.joint_w)) |wk| {
+            if (validGraphWeight(self.joint_w, vocab, dh, wk.want)) {
+                use_joint_metal = true;
+                joint_wkind = wk.kind;
+            } else {
+                metal.logFallback("nemotron.joint", "weight-shape");
+            }
+        } else {
+            metal.logFallback("nemotron.joint", "weight-dtype");
+        }
+    }
     const logits = try alloc.alloc(f32, vocab);
     const joint_in = try alloc.alloc(f32, dh);
     for (0..enc.len) |t| {
@@ -533,7 +689,15 @@ pub fn transcribe(
                 const s = enc640[t * dh + j] + dec[j];
                 joint_in[j] = if (s > 0) s else 0;
             }
-            dispatch.matVec(self.joint_w, joint_in, self.joint_b, logits, threads);
+            if (use_joint_metal) {
+                if (!metal.nemotronJointGraph(alloc, enc640[t * dh ..][0..dh], dec, self.joint_w.bytes, f32BytesN(self.joint_b), dh, joint_wkind, logits)) {
+                    use_joint_metal = false;
+                    metal.logFallback("nemotron.joint", "graph-failed");
+                    dispatch.matVec(self.joint_w, joint_in, self.joint_b, logits, threads);
+                }
+            } else {
+                dispatch.matVec(self.joint_w, joint_in, self.joint_b, logits, threads);
+            }
             var best: u32 = 0;
             var best_v: f32 = logits[0];
             for (logits[1..], 1..) |v, vi| {

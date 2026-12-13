@@ -66,8 +66,9 @@ matrices are read in their source dtype by the kernels.
   Whisper: 80/128 mel, reflect-start padding, pad/trim to 3000 frames
   (default, matches HF) or actual frames only (`--trim-padding`; faster but
   the decoder often repeats itself once the encoder output ends early).
-  Audio longer than 30 s is split at low-energy points into <= 30 s chunks
-  in both modes and decoded in parallel.
+  Audio longer than 30 s is decoded in independent non-overlapping 30 s
+  windows. This bounded fallback is not HF's timestamp-aware long-form
+  algorithm and may split a word at a window boundary.
   Qwen3-ASR: 128 mel, reflect padding, drop last frame, no 3000 pad.
   Cohere: Kaldi-style — 0.97 preemphasis, symmetric Hann(400) in 512 FFT,
   `ln(mel+2^-24)`, per-bin mean/variance normalization over time.
@@ -80,11 +81,22 @@ matrices are read in their source dtype by the kernels.
 
 ## Kernels and dispatch
 
-One `kernels.zig` compiled by `build.zig` as scalar and SIMD object files;
-the module contains scalar and vector implementations. `dispatch` picks by
-runtime CPU features (CPUID+XGETBV on x86_64, feature bitsets on aarch64,
-simd128 compile-time on wasm), cached after first detection. When touching
-that inline assembly, follow `docs/INLINE_ASM.md`. Parallel rows
+`kernels.zig` holds scalar and vector implementations. `build.zig` compiles
+it once for the build's own target and again, as separate modules in the
+same binary, for higher CPU levels the target does not already guarantee:
+`x86_64_v3`, `x86_64_v3_vnni` (with `-Denable-avxvnni`) and `x86_64_v4` on
+x86_64, `aarch64_dotprod` on aarch64. `dispatch` picks the best set the CPU
+supports (CPUID+XGETBV on x86_64, HWCAP/known-Apple on aarch64, simd128
+compile-time on wasm), cached after first detection, so a baseline release
+binary still runs AVX2/AVX-512 kernels. `ZSTT_KERNELS=<name>` (a variant
+name, or anything else for the build's own set) forces a choice for
+testing; it needs libc. When touching that inline assembly, follow
+`docs/INLINE_ASM.md`.
+
+Q4_0 GEMV quantizes the activation to 8 bits per block of 32 and multiplies
+int8 x int4 directly (VNNI `vpdpbusd`, AVX2 `vpmaddubsw`, Arm `sdot`), the
+same trade-off llama.cpp makes. Q8_0 keeps the exact f32 path, where int8
+measured no faster. `ZSTT_INT8=0` turns the int8 path off. Parallel rows
 are claimed from a shared atomic counter in blocks (the calling thread
 participates, so hybrid CPUs self-balance): each output element is
 computed by exactly one task with a fixed reduction order, so results are
@@ -92,10 +104,55 @@ thread-count invariant. F32/BF16 GEMMs use a 4x2 register-blocked kernel
 with 8 accumulators; softmax/GELU/SiLU use a vector polynomial exp.
 
 `matMulPar` (batched GEMM used by encoder projections and attention scores)
-optionally offloads large f32 GEMMs to Vulkan (`-Denable-vulkan`, default
-on): dynamically loaded `libvulkan`, best device wins (discrete >
+optionally offloads large f32/BF16 GEMMs to GPU. On macOS the preferred
+backend is native Metal (`-Denable-metal`, default on). The host-side backend
+is pure Zig: it dynamically loads `libobjc`, Foundation and Metal, calls the
+Objective-C runtime directly, and embeds MSL compute shaders that are compiled
+by Metal at runtime. There is no Swift, Objective-C or C++ shim. BF16 and
+f32 weights are cached in their original layout in shared Metal buffers keyed
+by their host weight addresses. Ephemeral attention operands are copied per
+call into per-size scratch buffers rather than being mistaken for persistent
+weights; activation/output buffers are reused by size.
+
+Vulkan (`-Denable-vulkan`, default on) remains the fallback/cross-platform
+backend: dynamically loaded `libvulkan`, best device wins (discrete >
 integrated), host-visible buffers with per-size cache, CPU fallback on any
-failure, `--no-gpu` disables. On Linux the offload is only compiled into
+failure. `--no-gpu` disables both GPU backends. Outside the graph paths below,
+both backends use synchronous operation-level offload, so small operations can
+still be dominated by host copies and command completion latency.
+
+Whisper encoder transformers and decoder token steps have graph-level
+Metal paths. Moonshine encoder transformers and decoder token steps use
+the same model: fused QKV/RoPE/attention/FFN/residual/logits kernels,
+GPU-resident self-KV and explicit per-transcription KV buffers. (The
+streaming Moonshine variant's whole encoder — embedder frontend and
+sliding-window attention — also runs as one graph.) Qwen3-ASR and
+Fun-ASR's Qwen decoder additionally have graph paths for the audio
+transformer encoder/projection, causal LLM prefill and each decoder token
+step. Those graphs cover RMSNorm, Q/K RMSNorm, NeoX RoPE, GQA, SwiGLU, KV-cache
+writes and logits; the expensive stride-2 Conv2D frontend stages also have a
+native Metal primitive. All graph paths accept f32, BF16 and F16 weights
+(selected by a per-call weight kind); quantized weights (Q8_0/Q4_0) instead
+use dequantize-on-the-fly GEMM/GEMV kernels at op level. With `--debug`,
+graph wrappers report CPU fallbacks (`[gpu] <tag>: CPU fallback (<reason>)`)
+so missing acceleration is visible instead of silent. SenseVoice/Fun-ASR audio encoding has a SAN-M graph
+covering fused QKV projection, full attention, FSMN depthwise convolution,
+ReLU FFNs, residuals, intermediate norms and final encoder norms. Cohere's
+BF16 encoder transformer and decoder token steps have graph paths covering
+fused projections, RoPE/GQA attention, cross-attention, SwiGLU, residuals and
+logits. Nemotron's streaming FastConformer encoder has a graph path (f32 or
+BF16 weights) covering the SwiGLU FFN blocks, chunk-masked relative-position
+attention with learned bias_u/bias_v, the GLU convolution module and final
+norm; its RNNT prediction/joint step also runs as Metal graphs (prompt
+assembly stays host-side). Zipformer's encoder stacks each run as a Metal
+graph (relative-position attention weights, nonlinear + self attentions,
+fused causal/chunkwise conv modules); subsampling, downsampling and output
+assembly stay host-side. This is graph-level transformer offload rather than a
+literal single command buffer for the entire model: mel extraction, token
+control/sampling, prompt/embedding assembly and some convolution input/output
+copies remain host-side. The CPU implementation remains the fallback for
+quantized weights, missing Metal support or incompatible shapes. On Linux the Vulkan
+offload is only compiled into
 dynamically linked libc builds (`*-linux-gnu`); musl static and non-libc
 builds are CPU-only, since Zig's built-in ELF loader cannot resolve
 `libvulkan`'s libc imports. See `docs/BENCHMARKS.md`.
@@ -104,11 +161,27 @@ builds are CPU-only, since Zig's built-in ELF loader cannot resolve
 
 - **Whisper**: conv frontend, learned pos embedding (sinusoidal fallback),
   pre-LN encoder, KV-cached decoder with precomputed cross-KV, greedy with
-  suppress-token and repetition handling, auto language detection.
+  suppress-token and repetition handling. Layer counts, widths, head counts,
+  vocabulary size, FFN widths, positional-table sizes and 80/128-mel inputs
+  come from config rather than tiny-model constants. `generation_config.json`
+  supplies EOS/suppress/begin-suppress lists plus decoder-start, language,
+  task, no-timestamp and timestamp-mode IDs. Mainstream multilingual
+  checkpoints use language detection when `auto`; monolingual packs that bake
+  `language`/`task` into generation config use those IDs directly. Both
+  `tokenizer.json` and Whisper's `vocab.json`/`merges.txt`/
+  `tokenizer_config.json`/`added_tokens.json` layout are supported; BuzzASR's
+  duplicate low-ID placeholder/high-ID active special tokens resolve to the
+  high IDs, and timestamp added tokens remain decodable non-special tokens.
 - **Cohere v2**: Conv2D subsampling (SiLU, channel-major flatten), FastConformer
   encoder (Macaron FFN x0.5, QK-norm + NeoX RoPE, GLU depthwise conv with
-  folded BatchNorm), GQA decoder with encoder bridge, `verbatim` prompt.
-  Long audio is split at low-energy points near 35 s (processor-compatible).
+  folded BatchNorm), GQA decoder with encoder bridge, language prompt plus
+  `verbatim` or `clean` mode. Empty/`auto` language maps to upstream's
+  `<|unklang|>` prompt. Long audio is split at low-energy points near 35 s
+  (processor-compatible). The auxiliary CTC/alignment-head tensors in the
+  checkpoint are ignored: word timestamps and forced alignment are not part
+  of the current public text-only API. GGUF export is Q8_0/F32 only; generic
+  Q4 GGUF tensor decoding exists but there is currently no zstt Q4 exporter
+  or validated Cohere Q4 artifact.
 - **Qwen3-ASR**: per-100-frame Conv2D chunks (480ch, GELU), per-chunk
   sinusoidal positions (sin first half, cos second half), 104-token window
   attention, `ln_post/proj1/proj2`, Qwen3 LLM with Q/K RMSNorm + NeoX RoPE,
@@ -137,25 +210,31 @@ builds are CPU-only, since Zig's built-in ELF loader cannot resolve
   interleaved RoPE (GPT-J pair layout), then a KV-cached decoder with
   causal self-attention, cross-attention and a gated SiLU MLP
   (`fc1` 2× wide, first half up / second half gate). Greedy decoding from
-  `<s>` to `</s>`; the LM head is tied to the token embedding.
-- **Moonshine Streaming / v2 (`moonshine_streaming`)**: 5 ms non-overlapping
-  raw-waveform frames at 16 kHz, per-frame CMVN, learned `asinh` compression,
-  linear projection + SiLU and two causal stride-2 convs (kernel 5) produce a
-  50 Hz encoder sequence. The encoder has no positional encoding; each layer
-  uses its configured asymmetric sliding attention window and GELU MLP.
-  Upstream encoder norms use unit-offset gamma, folded to ordinary LayerNorm
-  gains at load. The decoder adds learned absolute encoder positions in the
-  adapter, projects width when needed, and uses causal partial interleaved
-  RoPE plus a gated SiLU MLP. Batch inference implements the single-utterance
-  padding mask for the trailing partial frame. The streaming session is a
-  truly incremental pipeline: frontend frame carry-over and causal-conv rings,
-  per-layer K/V/input rings sized from the configured attention windows, and
-  absolute-position adapter/cross-K/V rows appended once. Frames become
-  decodable only after their cumulative right context arrives; finalize flushes
-  the tail. `zstt_stream_partial` intentionally redecodes from BOS because new
-  cross-attention memory can revise a prior hypothesis. The implementation
-  supports explicit head widths and grouped-query projections rather than
-  assuming `heads * head_dim == hidden_size`.
+  `<s>` to `</s>`; the LM head is tied to the token embedding. The streaming
+  variant (`moonshine_streaming`, e.g. moonshine-streaming-tiny) uses a
+  different frontend — 5 ms waveform frames with per-frame CMVN, asinh
+  compression, a linear layer and two stride-2 causal convs — plus gamma+1
+  LayerNorms, per-layer sliding-window encoder attention without RoPE, and
+  a learned encoder pos_emb added before cross-attention; its decoder
+  (partial RoPE, gated MLP) matches the layout above.
+  The incremental C streaming API (`zstt_stream_*`, `moonshine_streaming.zig`)
+  runs a separate session over the same safetensors weights: frontend frame
+  carry-over and causal-conv rings, per-layer K/V/input rings sized from the
+  configured attention windows, and absolute-position adapter/cross-K/V rows
+  appended once. Frames become decodable only after their cumulative right
+  context arrives; finalize flushes the tail. `zstt_stream_partial`
+  intentionally redecodes from BOS because new cross-attention memory can
+  revise a prior hypothesis. Offline transcription and GGUF/zpack export keep
+  using the Moonshine path above.
+- **Parakeet-TDT**: NeMo FastConformer encoder (dw-striding subsampling,
+  full relative-position attention, BatchNorm folded into the depthwise conv
+  weights at load) reused through the Nemotron encoder graph with the conv
+  LayerNorm skipped, plus TDT duration decoding over the RNNT LSTM/joint
+  graphs. **OmniASR-CTC**: wav2vec2-style strided conv frontend with
+  per-stage LayerNorm+GELU, grouped positional conv embedding, 24 pre-norm
+  transformer layers (Metal graph, query-block tiled attention) and greedy
+  CTC decoding; its tokenizer is Unigram (array vocabularies in
+  `tokenizer.json` are supported by the loader).
 - **Zipformer (icefall/k2)**: 80-dim Kaldi fbank (Povey window, per-frame DC
   removal + preemphasis, snip-edges=false with edge-repeating reflection) →
   Conv2dSubsampling (SwooshR, ConvNeXt with a streaming left pad, BiasNorm) →
@@ -220,7 +299,7 @@ ownership to the caller (`zstt_free_text`).
   directory and its oracle wav files.
 - `tools/parity_*.py`: stdlib-only checks (mel, loader, toy whisper, config).
 - Real-weight parity verified against transformers references for
-  whisper-tiny, cohere-transcribe-2.0-nano, Qwen3-ASR-0.6B,
+  whisper-tiny, whisper-large-v3-turbo, BuzzASR-finnish (large-v3 architecture), cohere-transcribe-2.0-nano, Qwen3-ASR-0.6B,
   nemotron-3.5-asr-streaming-0.6b (encoder/enc640/joint logits and en/zh
   transcripts match `Nemotron3_5AsrForRNNT` to float precision), and
   SenseVoiceSmall (en/zh/ja/ko/yue transcripts reproduce the FunASR
