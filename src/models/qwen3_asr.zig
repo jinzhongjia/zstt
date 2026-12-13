@@ -1246,6 +1246,8 @@ test "encodeAudio convolves tail chunks at full batch chunk width" {
         .proj1_b = null,
         .proj2_w = matrix2,
         .proj2_b = null,
+        .rope_cos = &.{},
+        .rope_sin = &.{},
         .llm_layers = empty_llm_layers[0..],
         .llm_final_w = ln_w[0..],
         .embed = matrix2,
