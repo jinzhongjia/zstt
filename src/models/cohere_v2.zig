@@ -641,8 +641,9 @@ pub fn transcribe(
     const kv_heads: usize = cfg.decoder_kv_heads;
     const head_dim: usize = cfg.head_dim;
     const vocab: usize = if (cfg.vocab_size != 0) cfg.vocab_size else self.embed.dim(0);
-    const prompt = try buildPrompt(tok, lang, "verbatim");
-    const max_pos: usize = 4096;
+    if (!std.mem.eql(u8, params.cohere_mode, "verbatim") and !std.mem.eql(u8, params.cohere_mode, "clean")) return error.InvalidConfig;
+    const prompt = try buildPrompt(tok, lang, params.cohere_mode);
+    const max_pos: usize = if (cfg.max_position_embeddings != 0) cfg.max_position_embeddings else 4096;
     const bridged = try alloc.alloc(f32, enc.len * text_d);
     dispatch.matMulPar(enc.data, cfg.d_model, text_d, self.bridge_w, null, bridged, params.threads);
     const self_k = try alloc.alloc(f32, @as(usize, cfg.decoder_layers) * max_pos * kv_heads * head_dim);

@@ -41,6 +41,7 @@ pub const CohereCfg = struct {
     enc_eps: f64 = 1e-6,
     dec_eps: f64 = 1e-6,
     conv_kernel: u32 = 9,
+    max_position_embeddings: u32 = 4096,
     subsample_channels: u32 = 256,
     subsample_kernel: u32 = 3,
     subsample_stride: u32 = 2,
@@ -399,6 +400,7 @@ pub fn parseConfigValue(alloc: std.mem.Allocator, root: json.Value) LoadError!Mo
                 .subsample_stride = try uintAny(ac, &.{"subsampling_conv_stride"}, 2),
                 .n_mels = try uintAny(ac, &.{"num_mel_bins"}, 128),
                 .vocab_size = try uintAny(tc, &.{"vocab_size"}, try uintField(root, "vocab_size", 0)),
+                .max_position_embeddings = try uintAny(tc, &.{"max_position_embeddings"}, 4096),
                 .rope_theta = rope_theta_enc,
             };
             if (cfg.cohere.head_dim == 0 and cfg.cohere.decoder_heads != 0 and cfg.cohere.dec_d_model != 0) {
