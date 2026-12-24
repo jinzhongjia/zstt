@@ -47,7 +47,10 @@ void zstt_free_text(char* text);
  * far. Audio is split into segments of at most 30 s at the quietest point of
  * the last 10 s, as offline transcription does; once a segment is cut its text
  * is committed and later partial results no longer revise it. Stream length
- * is not limited, and each partial costs at most one segment's decode.
+ * is not limited, and each partial costs at most one segment's decode. The
+ * stream buffers up to 35 s before cutting (offline's minimum-tail rule needs
+ * the total length), and a cut re-encodes the segment inside that feed or
+ * finalize call, so that call takes longer than its neighbours.
  * zstt_stream_create returns ZSTT_ERR_UNSUPPORTED_FORMAT for engines loaded
  * from GGUF/zpack. Feeding a finalized stream returns
  * ZSTT_ERR_INVALID_ARGUMENT. If feed or finalize fails, the stream is no

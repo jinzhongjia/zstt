@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Generate Unicode 16 category and NFC tables from official UCD files.
+"""Generate Unicode 17 category and NFC tables from official UCD files.
 
-Usage: python3 tools/generate_unicode_tables.py /path/to/ucd16
+Usage: python3 tools/generate_unicode_tables.py /path/to/ucd17
 """
 import sys
 from pathlib import Path
@@ -64,7 +64,7 @@ def write_category_tables(cats, out: Path):
     letters = [cp for cp, cat in cats.items() if cat.startswith("L")]
     numbers = [cp for cp, cat in cats.items() if cat.startswith("N")]
     with out.open("w") as f:
-        f.write("// Unicode 16.0 general-category range tables used by the byte-level BPE\n")
+        f.write("// Unicode 17.0 general-category range tables used by the byte-level BPE\n")
         f.write("// pre-tokenizer. Generated from the official Unicode Character Database by\n")
         f.write("// tools/generate_unicode_tables.py. Ranges are inclusive and sorted.\n")
         for name, cps in (("letter", letters), ("number", numbers)):
@@ -83,7 +83,7 @@ def write_nfc_tables(ccc, decomp, compositions, out: Path):
     centries = sorted(((a << 21) | b, cp) for (a, b), cp in compositions.items())
     ccc_entries = sorted((cp, v) for cp, v in ccc.items() if v)
     with out.open("w") as f:
-        f.write("// Unicode 16.0 canonical normalization tables. Generated from the official\n")
+        f.write("// Unicode 17.0 canonical normalization tables. Generated from the official\n")
         f.write("// Unicode Character Database by tools/generate_unicode_tables.py.\n")
         f.write("pub const DecompEntry = struct { cp: u21, offset: u32, len: u8 };\n")
         f.write("pub const ComposeEntry = struct { key: u64, cp: u21 };\n")

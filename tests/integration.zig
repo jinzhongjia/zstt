@@ -551,11 +551,20 @@ fn longStreamSamples(alloc: std.mem.Allocator, n: usize) ![]f32 {
 }
 
 test "toy moonshine stream over 30 s segments like offline" {
+    try expectToyStreamMatchesOffline(47 * 16000 + 31, true);
+}
+
+test "toy moonshine stream applies offline minimum-tail rule at 32 s" {
+    // Offline cuts 32 s inside 17-27 s so no tail under 5 s remains.
+    try expectToyStreamMatchesOffline(32 * 16000 + 11, false);
+}
+
+fn expectToyStreamMatchesOffline(total: usize, midstream_cut: bool) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
     const toy = try buildToyMoonshineStreamingSized(alloc, 80, 2048);
-    const samples = try longStreamSamples(alloc, 47 * 16000 + 31);
+    const samples = try longStreamSamples(alloc, total);
     var eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1, .max_new_tokens = 16 });
     const offline = try zstt.engine.transcribe(&eng, samples, 16000, "auto");
 
@@ -568,15 +577,15 @@ test "toy moonshine stream over 30 s segments like offline" {
         const take = @min(@as(usize, 16000 * 3 + 7), samples.len - pos);
         try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamFeed(stream, samples.ptr + pos, take, 16000));
         pos += take;
-        // One segment's memory at most: 30 s of 20 ms encoder rows.
-        try std.testing.expect(stream.?.session.memory_len <= 1500);
+        // One buffered segment's memory at most: 35 s of 20 ms encoder rows.
+        try std.testing.expect(stream.?.session.memory_len <= 1750);
         if (feeds % 4 == 0) {
             var part: ?[*:0]u8 = null;
             try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamPartial(stream, &part));
             zstt.engine.cFreeText(part);
         }
     }
-    try std.testing.expect(stream.?.committed.items.len > 0 or stream.?.seg_len < samples.len);
+    if (midstream_cut) try std.testing.expect(stream.?.committed.items.len > 0 or stream.?.seg_len < samples.len);
     var out: ?[*:0]u8 = null;
     try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamFinalize(stream, &out));
     defer zstt.engine.cFreeText(out);

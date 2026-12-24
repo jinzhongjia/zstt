@@ -3326,9 +3326,14 @@ fn allocCText(text: []const u8) ?[*:0]u8 {
     return @ptrCast(buf[c_text_header..].ptr);
 }
 
-/// Longest stretch of audio one stream segment holds, matching the offline
-/// 30 s Moonshine segmentation in `transcribeInternal`.
-const stream_seg_max: usize = 30 * 16000;
+/// Offline Moonshine segment length (`transcribeInternal`).
+const stream_seg_len: usize = 30 * 16000;
+/// Offline never leaves a final piece shorter than `stream_min_tail` after a
+/// cut, which depends on the total length. The stream therefore buffers
+/// `stream_seg_len + stream_min_tail` before cutting mid-stream (the rule
+/// cannot bind then) and applies the rule at finalize.
+const stream_min_tail: usize = stream_seg_len / 6;
+const stream_seg_max: usize = stream_seg_len + stream_min_tail;
 
 /// Incremental C stream over the Moonshine Streaming encoder session.
 ///
@@ -3405,29 +3410,18 @@ fn cStreamAppendText(cs: *CStream, out: *std.ArrayList(u8), alloc: std.mem.Alloc
     out.appendSlice(alloc, t) catch return error.OutOfMemory;
 }
 
-/// Offline cut point for a full segment buffer (`splitSegments` with
-/// start = 0): the quietest 100 ms window in the last third, latest on ties.
-fn cStreamCutPoint(buf: []const f32) usize {
-    const end = buf.len;
-    const search_start = @max(@as(usize, 1), end -| end / 3);
-    var best = end;
-    var best_rms: f32 = std.math.inf(f32);
-    var pos = search_start;
-    while (pos + 1600 <= end) : (pos += 1600) {
-        var ss: f32 = 0;
-        for (buf[pos .. pos + 1600]) |v| ss += v * v;
-        const rms = @sqrt(ss / 1600.0);
-        if (rms <= best_rms) {
-            best_rms = rms;
-            best = pos;
-        }
-    }
-    return @max(best, 1);
+/// Offline cut point for a segment buffer of known length: the first range
+/// end of `splitSegments`, so the min-tail rule matches offline.
+fn cStreamCutPoint(buf: []const f32) LoadError!usize {
+    const alloc = std.heap.page_allocator;
+    const ranges = splitSegments(alloc, buf, stream_seg_len, stream_seg_len / 3, stream_min_tail) catch return error.OutOfMemory;
+    defer alloc.free(ranges);
+    return ranges[0].end;
 }
 
 /// Commit the text of `seg_buf[0..cut]` and restart the encoder on the rest.
 fn cStreamCutSegment(cs: *CStream) LoadError!void {
-    const cut = cStreamCutPoint(cs.seg_buf[0..cs.seg_len]);
+    const cut = try cStreamCutPoint(cs.seg_buf[0..cs.seg_len]);
     try cStreamNewSession(cs);
     try moonshine_streaming.streamFeed(cs.session, cs.seg_buf[0..cut]);
     try moonshine_streaming.streamFinalizeEncoder(cs.session);
@@ -3533,10 +3527,18 @@ pub fn cStreamFeed(stream: ?*CStream, samples_opt: ?[*]const f32, sample_count: 
 fn cStreamDecodeText(cs: *CStream, final: bool, out_text_opt: ?*?[*:0]u8) i32 {
     const out_text = out_text_opt orelse return 1;
     if (cs.failed) return 1;
-    if (final) moonshine_streaming.streamFinalizeEncoder(cs.session) catch |e| {
-        cs.failed = true;
-        return errCode(e);
-    };
+    if (final) {
+        // A buffer past 30 s still needs the offline cut (with its min-tail
+        // rule, now that the total length is known).
+        if (cs.seg_len > stream_seg_len and !cs.session.finalized) cStreamCutSegment(cs) catch |e| {
+            cs.failed = true;
+            return errCode(e);
+        };
+        moonshine_streaming.streamFinalizeEncoder(cs.session) catch |e| {
+            cs.failed = true;
+            return errCode(e);
+        };
+    }
     const ids = cStreamDecodeIds(cs) catch |er| return errCode(er);
     var decode_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer decode_arena.deinit();

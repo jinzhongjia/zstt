@@ -230,6 +230,9 @@ builds are CPU-only, since Zig's built-in ELF loader cannot resolve
   at most 30 s at the quietest 0.1 s window of the last 10 s: the cut segment
   is re-encoded, finalized and decoded once, its text is committed, and a new
   session starts on the remainder, so per-call cost and memory stay bounded.
+  The buffer holds up to 35 s (30 s plus offline's 5 s minimum tail) before a
+  mid-stream cut, and finalize applies the minimum-tail rule once the total is
+  known, so cut points match offline; a cut makes that call slower.
   Offline transcription and GGUF/zpack export keep using the Moonshine path
   above.
 - **Parakeet-TDT**: NeMo FastConformer encoder (dw-striding subsampling,
