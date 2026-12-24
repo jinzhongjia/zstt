@@ -7,6 +7,8 @@ pub const LoadError = dt.LoadError;
 
 pub const DecodeParams = struct {
     max_new_tokens: u32 = 224,
+    max_length: u32 = 0,
+    max_new_tokens_explicit: bool = false,
     hotword_seqs: []const []const u32 = &.{},
     hotword_boost: f32 = 0,
     eos_ids: []const u32 = &.{},
@@ -19,6 +21,17 @@ pub const DecodeParams = struct {
     debug_dump: bool = false,
     io: ?std.Io = null,
 };
+
+/// Number of new tokens a decoder may generate after a prompt of `prompt_len`.
+/// An explicit max_new_tokens wins; otherwise generation_config `max_length`
+/// (prompt + new tokens) further caps the configured max_new_tokens.
+pub fn generationNewTokenCap(params: DecodeParams, prompt_len: usize) usize {
+    const configured_new: usize = params.max_new_tokens;
+    if (params.max_new_tokens_explicit or params.max_length == 0) return configured_new;
+    const total: usize = params.max_length;
+    if (total <= prompt_len) return 0;
+    return @min(configured_new, total - prompt_len);
+}
 
 pub fn applySuppress(logits: []f32, params: DecodeParams, first_step: bool) void {
     for (params.suppress_ids) |s| {
@@ -500,6 +513,16 @@ test "attention matches scalar reference for specialized and generic head dims" 
             }
         }
     }
+}
+
+test "generationNewTokenCap honours max_length unless max_new_tokens is explicit" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 224), generationNewTokenCap(.{}, 4));
+    try t.expectEqual(@as(usize, 444), generationNewTokenCap(.{ .max_new_tokens = 500, .max_length = 448 }, 4));
+    try t.expectEqual(@as(usize, 100), generationNewTokenCap(.{ .max_new_tokens = 100, .max_length = 448 }, 4));
+    try t.expectEqual(@as(usize, 500), generationNewTokenCap(.{ .max_new_tokens = 500, .max_length = 448, .max_new_tokens_explicit = true }, 4));
+    try t.expectEqual(@as(usize, 0), generationNewTokenCap(.{ .max_length = 4 }, 4));
+    try t.expectEqual(@as(usize, 0), generationNewTokenCap(.{ .max_length = 3 }, 4));
 }
 
 test "argmaxPenalty with penalty" {
