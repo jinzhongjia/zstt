@@ -831,6 +831,8 @@ pub fn parseGenerationLists(alloc: std.mem.Allocator, src: []const u8) LoadError
         out.max_new_tokens_explicit = true;
     };
     if (root.get("max_length")) |v| if (v.asInt()) |x| if (x > 0) {
+        // Cap at i32 max: the value round-trips through a signed GGUF INT32 meta.
+        if (x > std.math.maxInt(i32)) return error.InvalidConfig;
         out.max_length = @intCast(x);
     };
     if (root.get("no_repeat_ngram_size")) |v| if (v.asInt()) |x| if (x >= 0) {
@@ -1057,6 +1059,8 @@ test "whisper large-v3 family and generation metadata parsing" {
     try std.testing.expectEqual(@as(u32, 64), gl2.max_new_tokens);
     try std.testing.expectEqual(@as(u32, 200), gl2.max_length);
     try std.testing.expect(gl2.max_new_tokens_explicit);
+
+    try std.testing.expectError(error.InvalidConfig, parseGenerationLists(a, "{\"max_length\":4294967295}"));
 }
 
 test "no_repeat_ngram parsing" {

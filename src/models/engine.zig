@@ -869,7 +869,7 @@ fn applyGgufGenMetas(alloc: std.mem.Allocator, parsed: *gguf.Parsed, cfg: *cfgmo
         cfg.max_new_tokens = @intCast(v);
         cfg.max_new_tokens_explicit = (ggufInt(parsed, "zstt.max_new_tokens_explicit") orelse 1) != 0;
     };
-    if (ggufInt(parsed, "zstt.max_length")) |v| if (v > 0) {
+    if (ggufInt(parsed, "zstt.max_length")) |v| if (v > 0 and v <= std.math.maxInt(i32)) {
         cfg.max_length = @intCast(v);
     };
 }
