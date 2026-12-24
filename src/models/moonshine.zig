@@ -1287,21 +1287,41 @@ pub fn transcribe(
     samples: []const f32,
     params: common.DecodeParams,
 ) LoadError![]const u32 {
-    const cfg = self.cfg;
-    const d: usize = cfg.d_model;
-    const max_pos: usize = cfg.max_position_embeddings;
     const nowNs = struct {
         fn f(io: std.Io) i128 {
             return std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
         }
     }.f;
-    var t_prev: i128 = if (params.debug_dump and params.io != null) nowNs(params.io.?) else 0;
+    const t_prev: i128 = if (params.debug_dump and params.io != null) nowNs(params.io.?) else 0;
     const enc = try encode(self, alloc, samples, params.threads);
     if (params.debug_dump and params.io != null) {
         const tn = nowNs(params.io.?);
         common.dbgPrint("[timing] moonshine encode {d:.2}ms ({d} frames)\n", .{ @as(f64, @floatFromInt(tn - t_prev)) / 1e6, enc.len });
-        t_prev = tn;
+        return decodeEnc(self, alloc, enc, params, tn);
     }
+    return decodeEnc(self, alloc, enc, params, t_prev);
+}
+
+/// Greedy-decode from encoder output (`enc.data` is [enc.len][d_model], after
+/// the streaming variant's pos_emb). Shared by offline `transcribe` and the
+/// incremental stream session so both run the identical decoder.
+pub fn decodeEnc(
+    self: *const MoonshineModel,
+    alloc: std.mem.Allocator,
+    enc: EncOut,
+    params: common.DecodeParams,
+    t_prev_in: i128,
+) LoadError![]const u32 {
+    const cfg = self.cfg;
+    const d: usize = cfg.d_model;
+    const max_pos: usize = cfg.max_position_embeddings;
+    const t_prev = t_prev_in;
+    const nowNs = struct {
+        fn f(io: std.Io) i128 {
+            return std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
+        }
+    }.f;
+    if (enc.len == 0) return &.{};
 
     var stt = DecState{
         .self_k = alloc.alloc(f32, @as(usize, cfg.decoder_layers) * max_pos * d) catch return error.OutOfMemory,

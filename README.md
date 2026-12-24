@@ -17,7 +17,7 @@
 - **Nemotron 3.5 ASR** — validated with `nemotron-3.5-asr-streaming-0.6b`; streaming FastConformer-RNNT architecture with language prompting.
 - **SenseVoiceSmall** — SAN-M encoder + CTC; validated on English, Chinese, Japanese, Korean, and Cantonese.
 - **Fun-ASR-Nano-2512** — SenseVoice encoder/adaptor + Qwen3-0.6B decoder; hotwords can be used as prompt context.
-- **Moonshine** — validated with tiny and base checkpoints; raw-waveform convolutional frontend.
+- **Moonshine** — validated with tiny and base checkpoints; raw-waveform convolutional frontend. The streaming-tiny variant also has an incremental C API (`zstt_stream_*`, see `include/zstt.h`); GGUF/zpack engines and other layouts report `ZSTT_ERR_UNSUPPORTED_FORMAT`.
 - **Zipformer / X-ASR** — icefall/k2 Zipformer2 CTC and RNNT transducer checkpoints, including X-ASR ONNX deployment graphs; decode-time hotword boosting. Use the token table that matches each checkpoint.
 
 Real-weight validation compares transcripts (and, where available, intermediate tensors) against transformers, FunASR-family, or sherpa-onnx references. See [docs/DESIGN.md](docs/DESIGN.md) for model-specific implementation notes.

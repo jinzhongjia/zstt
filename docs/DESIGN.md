@@ -217,6 +217,14 @@ builds are CPU-only, since Zig's built-in ELF loader cannot resolve
   LayerNorms, per-layer sliding-window encoder attention without RoPE, and
   a learned encoder pos_emb added before cross-attention; its decoder
   (partial RoPE, gated MLP) matches the layout above.
+  The incremental C stream (`zstt_stream_*`, `moonshine_stream.zig`) keeps
+  only encoder state per segment: causal-conv rings and per-layer
+  sliding-window q/k/v ring buffers, emitting final-norm + pos_emb rows. A
+  partial re-runs the offline decoder (`moonshine.decodeEnc`) over those rows
+  in a scratch arena, so decoder results equal offline for the same audio.
+  Segmentation matches offline (`splitSegments` at 30 s with the minimum-tail
+  rule, 35 s buffered before a mid-stream cut). Layouts the shared model
+  cannot describe (distinct encoder/decoder widths, GQA) are unsupported.
 - **Parakeet-TDT**: NeMo FastConformer encoder (dw-striding subsampling,
   full relative-position attention, BatchNorm folded into the depthwise conv
   weights at load) reused through the Nemotron encoder graph with the conv
