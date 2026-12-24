@@ -21,6 +21,7 @@ const omniasr = @import("omniasr.zig");
 const sensevoice = @import("sensevoice.zig");
 const funasr_nano = @import("funasr_nano.zig");
 const moonshine = @import("moonshine.zig");
+const moonshine_stream = @import("moonshine_stream.zig");
 const zipformer = @import("zipformer.zig");
 const xasr_onnx = @import("xasr_onnx.zig");
 const torchzip = @import("../loader/torchzip.zig");
@@ -69,6 +70,9 @@ pub const Engine = struct {
     zipformer_model: ?zipformer.ZipformerModel = null,
     xasr_onnx_model: ?xasr_onnx.XasrOnnx = null,
     options: Options = .{},
+    /// Loaded from GGUF or zpack (no safetensors config); the C stream API
+    /// refuses these.
+    packed_source: bool = false,
     last_text: ?[]u8 = null,
     lang_mode: []const u8 = "verbatim",
 };
@@ -608,6 +612,7 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
             .tokenizer = tok,
             .mapped = try mapped.toOwnedSlice(alloc),
             .options = options,
+            .packed_source = true,
         };
         if (cfg.family == .xasr_onnx) {
             const is_ctc = cfg.xasr_onnx.is_ctc;
@@ -652,6 +657,7 @@ pub fn loadFromPath(io: std.Io, alloc: std.mem.Allocator, path: []const u8, opti
             .tokenizer = tok,
             .mapped = try mapped.toOwnedSlice(alloc),
             .options = options,
+            .packed_source = true,
         };
         try loadModelStructs(&eng);
         return eng;
@@ -1510,7 +1516,7 @@ fn decodeParamsFor(self: *Engine, alloc: std.mem.Allocator, tok: *tokenizer_mod.
     return params;
 }
 
-fn decodeSkippingSpecials(alloc: std.mem.Allocator, tok: *tokenizer_mod.Tokenizer, ids: []const u32) LoadError![]u8 {
+pub fn decodeSkippingSpecials(alloc: std.mem.Allocator, tok: *tokenizer_mod.Tokenizer, ids: []const u32) LoadError![]u8 {
     var kept: std.ArrayList(u32) = .empty;
     defer kept.deinit(alloc);
     for (ids) |id| {
@@ -1573,7 +1579,10 @@ fn transcribeInternal(self: *Engine, result_alloc: std.mem.Allocator, samples_in
     };
     if (seg_len) |sl| {
         const search_span: usize = if (self.config.family == .cohere_asr_v2) 5 * 16000 else sl / 3;
-        const ranges = try splitSegments(alloc, samples, sl, search_span);
+        // Moonshine avoids a tiny trailing chunk after the last cut; the C
+        // stream applies the same rule (`stream_min_tail`).
+        const min_tail: usize = if (self.config.family == .moonshine) stream_min_tail else 0;
+        const ranges = try splitSegments(alloc, samples, sl, search_span, min_tail);
         return transcribeChunksParallel(self, alloc, result_alloc, samples, ranges, lang);
     }
     const text = try transcribeSegment(self, alloc, samples, lang, alloc, 0);
@@ -1582,13 +1591,19 @@ fn transcribeInternal(self: *Engine, result_alloc: std.mem.Allocator, samples_in
 
 const Range = struct { start: usize, end: usize };
 
-fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize, search_span: usize) ![]Range {
+fn splitSegments(alloc: std.mem.Allocator, samples: []const f32, max_len: usize, search_span: usize, min_tail: usize) ![]Range {
     var ranges: std.ArrayList(Range) = .empty;
     defer ranges.deinit(alloc);
     var start: usize = 0;
     while (start < samples.len) {
         var end = @min(start + max_len, samples.len);
         if (end < samples.len) {
+            // Do not leave a final piece shorter than `min_tail`: move the
+            // cut early enough that the remainder can stand on its own.
+            if (min_tail != 0 and samples.len - end < min_tail and samples.len > min_tail) {
+                const latest_allowed = samples.len - min_tail;
+                if (latest_allowed > start) end = @min(end, latest_allowed);
+            }
             const search_start = @max(start + 1, end -| search_span);
             var best = end;
             var best_rms: f32 = std.math.inf(f32);
@@ -3258,6 +3273,207 @@ fn allocCText(text: []const u8) ?[*:0]u8 {
     return @ptrCast(buf[c_text_header..].ptr);
 }
 
+/// Offline Moonshine segment length (`transcribeInternal`).
+const stream_seg_len: usize = 30 * 16000;
+/// Offline never leaves a final piece shorter than `stream_min_tail` after a
+/// cut, which depends on the total length. The stream therefore buffers
+/// `stream_seg_len + stream_min_tail` before cutting mid-stream (the rule
+/// cannot bind then) and applies the rule at finalize.
+const stream_min_tail: usize = stream_seg_len / 6;
+const stream_seg_max: usize = stream_seg_len + stream_min_tail;
+
+/// Incremental C stream over the Moonshine Streaming encoder session.
+///
+/// Audio is split into segments of at most 30 s at the quietest point of the
+/// last 10 s, as offline transcription does. Each segment runs on its own
+/// encoder session, so decoder memory and redecode cost stay bounded by one
+/// segment however long the stream runs. When a segment is cut, its text is
+/// committed and later partial results no longer revise it.
+pub const CStream = struct {
+    eng: *Engine,
+    model: *const moonshine.MoonshineModel,
+    /// Owns the current segment's encoder session; reset at every cut.
+    seg_arena: std.heap.ArenaAllocator,
+    /// Per-decode scratch (decoder state, tokenizer output); reset after use.
+    scratch: std.heap.ArenaAllocator,
+    session: *moonshine_stream.Session,
+    /// Raw samples of the current segment, for re-encoding at a cut.
+    seg_buf: []f32,
+    seg_len: usize = 0,
+    /// Text of finished segments; grows with the stream.
+    committed: std.ArrayList(u8) = .empty,
+    /// Decode cache: `cached_text` is the hypothesis for the session's
+    /// memory when it held `cached_mem` rows.
+    cached_text: std.ArrayList(u8) = .empty,
+    cached_mem: ?usize = null,
+    /// Set when feed or finalize failed partway; the session state may no
+    /// longer match the audio fed so far, so every later call is refused.
+    failed: bool = false,
+};
+
+fn cStreamNewSession(cs: *CStream) LoadError!void {
+    _ = cs.seg_arena.reset(.retain_capacity);
+    cs.cached_mem = null;
+    cs.session = try moonshine_stream.create(cs.model, cs.seg_arena.allocator(), 1);
+}
+
+/// Greedy-decode the current segment (cached while no encoder rows were
+/// added) and return its trimmed text. Valid until the next call.
+fn cStreamPiece(cs: *CStream) LoadError![]const u8 {
+    const mem = cs.session.memory_len;
+    if (cs.cached_mem) |cm| {
+        if (cm == mem) return cs.cached_text.items;
+    }
+    defer _ = cs.scratch.reset(.retain_capacity);
+    const alloc = cs.scratch.allocator();
+    var tok = cs.eng.tokenizer;
+    tok.alloc = alloc;
+    const params = decodeParamsFor(cs.eng, alloc, &tok);
+    const ids = try moonshine.decodeEnc(cs.model, alloc, cs.session.encOut(), params, 0);
+    const raw = try decodeSkippingSpecials(alloc, &tok, ids);
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    cs.cached_text.clearRetainingCapacity();
+    cs.cached_text.appendSlice(std.heap.page_allocator, t) catch return error.OutOfMemory;
+    cs.cached_mem = mem;
+    return cs.cached_text.items;
+}
+
+/// Append `piece` the way offline joins segment texts.
+fn cStreamJoin(out: *std.ArrayList(u8), alloc: std.mem.Allocator, piece: []const u8) LoadError!void {
+    if (piece.len == 0) return;
+    if (out.items.len > 0 and needsAsciiJoinSpace(out.items, piece)) out.append(alloc, ' ') catch return error.OutOfMemory;
+    out.appendSlice(alloc, piece) catch return error.OutOfMemory;
+}
+
+/// Offline cut point for a segment buffer of known length: the first range
+/// end of `splitSegments`, so the min-tail rule matches offline.
+fn cStreamCutPoint(buf: []const f32) LoadError!usize {
+    const alloc = std.heap.page_allocator;
+    const ranges = splitSegments(alloc, buf, stream_seg_len, stream_seg_len / 3, stream_min_tail) catch return error.OutOfMemory;
+    defer alloc.free(ranges);
+    return ranges[0].end;
+}
+
+/// Commit the text of `seg_buf[0..cut]` and restart the encoder on the rest.
+fn cStreamCutSegment(cs: *CStream) LoadError!void {
+    const cut = try cStreamCutPoint(cs.seg_buf[0..cs.seg_len]);
+    try cStreamNewSession(cs);
+    try moonshine_stream.feed(cs.session, cs.seg_buf[0..cut]);
+    try moonshine_stream.finalize(cs.session);
+    try cStreamJoin(&cs.committed, std.heap.page_allocator, try cStreamPiece(cs));
+    const rest = cs.seg_len - cut;
+    std.mem.copyForwards(f32, cs.seg_buf[0..rest], cs.seg_buf[cut..cs.seg_len]);
+    cs.seg_len = rest;
+    try cStreamNewSession(cs);
+    try moonshine_stream.feed(cs.session, cs.seg_buf[0..rest]);
+}
+
+/// Returns 0 on success, 1 invalid argument, 3 unsupported format (GGUF/zpack
+/// engines, non-Moonshine-Streaming models and layouts moonshine.zig's
+/// streaming session cannot describe), 6 out of memory.
+pub fn cStreamCreate(eng: ?*CEngine, out_stream_opt: ?*?*CStream) i32 {
+    const e = eng orelse return 1;
+    const out_stream = out_stream_opt orelse return 1;
+    if (e.config.family != .moonshine or e.packed_source) return 3;
+    const model = &(e.moonshine_model orelse return 3);
+    if (!moonshine_stream.supported(model)) return 3;
+    const cs = std.heap.page_allocator.create(CStream) catch return 6;
+    const seg_buf = std.heap.page_allocator.alloc(f32, stream_seg_max) catch {
+        std.heap.page_allocator.destroy(cs);
+        return 6;
+    };
+    cs.* = .{
+        .eng = e,
+        .model = model,
+        .seg_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+        .scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+        .session = undefined,
+        .seg_buf = seg_buf,
+    };
+    cStreamNewSession(cs) catch |er| {
+        cStreamFree(cs);
+        return errCode(er);
+    };
+    out_stream.* = cs;
+    return 0;
+}
+
+fn cStreamFree(cs: *CStream) void {
+    cs.seg_arena.deinit();
+    cs.scratch.deinit();
+    cs.committed.deinit(std.heap.page_allocator);
+    cs.cached_text.deinit(std.heap.page_allocator);
+    std.heap.page_allocator.free(cs.seg_buf);
+    std.heap.page_allocator.destroy(cs);
+}
+
+pub fn cStreamDestroy(stream: ?*CStream) void {
+    const cs = stream orelse return;
+    cStreamFree(cs);
+}
+
+fn cStreamFeedSlice(cs: *CStream, samples: []const f32) LoadError!void {
+    var off: usize = 0;
+    while (off < samples.len) {
+        // Cut only once audio continues past a full buffer, so a stream of
+        // exactly 35 s stays one buffered segment until finalize.
+        if (cs.seg_len == cs.seg_buf.len) try cStreamCutSegment(cs);
+        const n = @min(cs.seg_buf.len - cs.seg_len, samples.len - off);
+        @memcpy(cs.seg_buf[cs.seg_len..][0..n], samples[off..][0..n]);
+        try moonshine_stream.feed(cs.session, samples[off..][0..n]);
+        cs.seg_len += n;
+        off += n;
+    }
+}
+
+pub fn cStreamFeed(stream: ?*CStream, samples_opt: ?[*]const f32, sample_count: usize, sample_rate: u32) i32 {
+    const cs = stream orelse return 1;
+    if (cs.failed) return 1;
+    if (sample_rate != 16000) return 3;
+    if (sample_count != 0 and samples_opt == null) return 1;
+    if (cs.session.finalized) return 1;
+    const samples = if (sample_count == 0) &[_]f32{} else samples_opt.?[0..sample_count];
+    cStreamFeedSlice(cs, samples) catch |e| {
+        cs.failed = true;
+        return errCode(e);
+    };
+    return 0;
+}
+
+fn cStreamDecodeText(cs: *CStream, final: bool, out_text_opt: ?*?[*:0]u8) i32 {
+    const out_text = out_text_opt orelse return 1;
+    if (cs.failed) return 1;
+    if (final and !cs.session.finalized) {
+        // A buffer past 30 s still needs the offline cut (with its min-tail
+        // rule, now that the total length is known).
+        if (cs.seg_len > stream_seg_len) cStreamCutSegment(cs) catch |e| {
+            cs.failed = true;
+            return errCode(e);
+        };
+        moonshine_stream.finalize(cs.session) catch |e| {
+            cs.failed = true;
+            return errCode(e);
+        };
+    }
+    const piece = cStreamPiece(cs) catch |er| return errCode(er);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.heap.page_allocator);
+    text.appendSlice(std.heap.page_allocator, cs.committed.items) catch return 6;
+    cStreamJoin(&text, std.heap.page_allocator, piece) catch return 6;
+    out_text.* = allocCText(std.mem.trim(u8, text.items, " \t\r\n")) orelse return 6;
+    return 0;
+}
+
+pub fn cStreamPartial(stream: ?*CStream, out_text: ?*?[*:0]u8) i32 {
+    const cs = stream orelse return 1;
+    return cStreamDecodeText(cs, false, out_text);
+}
+
+pub fn cStreamFinalize(stream: ?*CStream, out_text: ?*?[*:0]u8) i32 {
+    const cs = stream orelse return 1;
+    return cStreamDecodeText(cs, true, out_text);
+}
+
 pub fn cFreeText(text: ?[*:0]u8) void {
     const t = text orelse return;
     const base: [*]align(@alignOf(usize)) u8 = @alignCast(@as([*]u8, @ptrCast(t)) - c_text_header);
@@ -3341,7 +3557,7 @@ test "splitSegments cuts long audio inside silence gaps" {
         const in_gap = (i % (speech + gap)) >= speech;
         v.* = if (in_gap) 0 else 0.5 * @sin(@as(f32, @floatFromInt(i)) * 0.3);
     }
-    const ranges = try splitSegments(a, samples, 30 * sr, 10 * sr);
+    const ranges = try splitSegments(a, samples, 30 * sr, 10 * sr, 0);
     defer a.free(ranges);
     try std.testing.expect(ranges.len >= 3);
     try std.testing.expectEqual(@as(usize, total), ranges[ranges.len - 1].end);

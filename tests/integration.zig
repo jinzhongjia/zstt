@@ -513,6 +513,211 @@ test "toy moonshine streaming uses untied proj_out as LM head when present" {
     try std.testing.expect(m2.lm_head.bytes.ptr == m2.embed.bytes.ptr);
 }
 
+fn streamAll(eng: *zstt.engine.Engine, samples: []const f32, chunk: usize, partial_every: usize) ![]u8 {
+    var stream: ?*zstt.engine.CStream = null;
+    try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamCreate(eng, &stream));
+    defer zstt.engine.cStreamDestroy(stream);
+    var pos: usize = 0;
+    var feeds: usize = 0;
+    while (pos < samples.len) : (feeds += 1) {
+        const take = @min(chunk, samples.len - pos);
+        try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamFeed(stream, samples.ptr + pos, take, 16000));
+        pos += take;
+        if (partial_every != 0 and feeds % partial_every == 0) {
+            var part: ?[*:0]u8 = null;
+            try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamPartial(stream, &part));
+            zstt.engine.cFreeText(part);
+        }
+    }
+    var out: ?[*:0]u8 = null;
+    try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamFinalize(stream, &out));
+    defer zstt.engine.cFreeText(out);
+    return std.testing.allocator.dupe(u8, std.mem.span(out.?));
+}
+
+test "toy moonshine streaming batch equals chunked stream" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyMoonshineStreaming(alloc, true);
+    // 1996 full 8-sample frames plus 5 samples: the partial 1997th frame is
+    // masked and still reaches both strided convolutions.
+    const samples = (try sineSamples(alloc))[0 .. 1996 * 8 + 5];
+    var eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1, .max_new_tokens = 16 });
+    const offline = try zstt.engine.transcribe(&eng, samples, 16000, "auto");
+    try std.testing.expect(offline.len > 0);
+    const text = try streamAll(&eng, samples, 313, 3);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(offline, text);
+
+    // The incremental encoder must also match the batch encoder row for row.
+    const m = &(eng.moonshine_model orelse return error.UnsupportedFormat);
+    const batch = try zstt.moonshine.encodeStreaming(m, alloc, samples, 1);
+    const sess = try zstt.moonshine_stream.create(m, alloc, 1);
+    var pos: usize = 0;
+    while (pos < samples.len) : (pos += 7) try zstt.moonshine_stream.feed(sess, samples[pos..@min(pos + 7, samples.len)]);
+    try zstt.moonshine_stream.finalize(sess);
+    const inc = sess.encOut();
+    try std.testing.expectEqual(batch.len, inc.len);
+    for (batch.data, inc.data) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-4);
+}
+
+test "toy moonshine streaming result is independent of chunk size" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyMoonshineStreaming(alloc, true);
+    const samples = (try sineSamples(alloc))[0 .. 1500 * 8 + 3];
+    var eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1, .max_new_tokens = 16 });
+    const whole = try streamAll(&eng, samples, samples.len, 0);
+    defer std.testing.allocator.free(whole);
+    for ([_]usize{ 1, 7, 8, 159, 1000 }) |chunk| {
+        const t = try streamAll(&eng, samples, chunk, if (chunk < 100) 997 else 1);
+        defer std.testing.allocator.free(t);
+        try std.testing.expectEqualStrings(whole, t);
+    }
+}
+
+fn longStreamSamples(alloc: std.mem.Allocator, n: usize) ![]f32 {
+    const s = try alloc.alloc(f32, n);
+    var rng: u32 = 12345;
+    for (s, 0..) |*v, i| {
+        rng = rng *% 1664525 +% 1013904223;
+        const noise = @as(f32, @floatFromInt(rng >> 9)) / @as(f32, 1 << 23) - 0.5;
+        const t = @as(f32, @floatFromInt(i)) / 16000.0;
+        // Quiet stretch around 25 s so the 30 s cut has a clear best point.
+        const gain: f32 = if (t > 24.8 and t < 25.4) 0.01 else 0.4;
+        v.* = gain * (noise + 0.5 * @sin(2.0 * std.math.pi * 220.0 * t));
+    }
+    return s;
+}
+
+fn expectToyStreamMatchesOffline(total: usize, midstream_cut: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyMoonshineStreamingSized(alloc, 80, 2048, true);
+    const samples = try longStreamSamples(alloc, total);
+    var eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1, .max_new_tokens = 16 });
+    const offline = try zstt.engine.transcribe(&eng, samples, 16000, "auto");
+    try std.testing.expect(offline.len > 0);
+
+    var stream: ?*zstt.engine.CStream = null;
+    try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamCreate(&eng, &stream));
+    defer zstt.engine.cStreamDestroy(stream);
+    var pos: usize = 0;
+    var feeds: usize = 0;
+    while (pos < samples.len) : (feeds += 1) {
+        const take = @min(@as(usize, 16000 * 3 + 7), samples.len - pos);
+        try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamFeed(stream, samples.ptr + pos, take, 16000));
+        pos += take;
+        // One buffered segment's memory at most: 35 s of 20 ms encoder rows.
+        try std.testing.expect(stream.?.session.memory_len <= 1750);
+        if (feeds % 4 == 0) {
+            var part: ?[*:0]u8 = null;
+            try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamPartial(stream, &part));
+            zstt.engine.cFreeText(part);
+        }
+    }
+    // Offline cuts mid-stream only past the 35 s buffer; below that the cut
+    // happens at finalize.
+    if (midstream_cut) try std.testing.expect(stream.?.seg_len < samples.len);
+    var out: ?[*:0]u8 = null;
+    try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamFinalize(stream, &out));
+    defer zstt.engine.cFreeText(out);
+    try std.testing.expectEqualStrings(offline, std.mem.span(out.?));
+    // A finalized stream takes no more audio, and finalize stays repeatable.
+    try std.testing.expectEqual(@as(i32, 1), zstt.engine.cStreamFeed(stream, samples.ptr, 160, 16000));
+    var again: ?[*:0]u8 = null;
+    try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamFinalize(stream, &again));
+    defer zstt.engine.cFreeText(again);
+    try std.testing.expectEqualStrings(offline, std.mem.span(again.?));
+}
+
+test "toy moonshine stream over 30 s segments like offline" {
+    try expectToyStreamMatchesOffline(47 * 16000 + 31, true);
+}
+
+test "toy moonshine stream applies offline minimum-tail rule at 32 s" {
+    // Offline cuts 32 s inside 17-27 s so no tail under 5 s remains.
+    try expectToyStreamMatchesOffline(32 * 16000 + 11, false);
+}
+
+test "toy moonshine stream enters failed state after an error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // Only 16 encoder positions: feeding past them fails inside the session.
+    const toy = try buildToyMoonshineStreamingSized(alloc, 8, 16, true);
+    const samples = try sineSamples(alloc);
+    var eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1, .max_new_tokens = 16 });
+    var stream: ?*zstt.engine.CStream = null;
+    try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamCreate(&eng, &stream));
+    defer zstt.engine.cStreamDestroy(stream);
+    try std.testing.expect(zstt.engine.cStreamFeed(stream, samples.ptr, samples.len, 16000) != 0);
+    try std.testing.expect(stream.?.failed);
+    try std.testing.expectEqual(@as(i32, 1), zstt.engine.cStreamFeed(stream, samples.ptr, 0, 16000));
+    try std.testing.expectEqual(@as(i32, 1), zstt.engine.cStreamFeed(stream, samples.ptr, 160, 16000));
+    var out: ?[*:0]u8 = null;
+    try std.testing.expectEqual(@as(i32, 1), zstt.engine.cStreamPartial(stream, &out));
+    try std.testing.expectEqual(@as(i32, 1), zstt.engine.cStreamFinalize(stream, &out));
+    try std.testing.expect(out == null);
+}
+
+test "toy moonshine stream create rejects unsupported engines and arguments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var stream: ?*zstt.engine.CStream = null;
+    // Non-streaming Moonshine and other families are unsupported (3).
+    const plain = try buildToyMoonshine(alloc);
+    var e1 = try zstt.engine.loadFromMemory(alloc, plain.config, plain.weights, plain.tokenizer, .{ .threads = 1 });
+    try std.testing.expectEqual(@as(i32, 3), zstt.engine.cStreamCreate(&e1, &stream));
+    const wh = try buildToyWhisper(alloc);
+    var e2 = try zstt.engine.loadFromMemory(alloc, wh.config, wh.weights, wh.tokenizer, .{ .threads = 1 });
+    try std.testing.expectEqual(@as(i32, 3), zstt.engine.cStreamCreate(&e2, &stream));
+    try std.testing.expect(stream == null);
+    // GGUF/zpack-loaded engines are refused even for a streaming model.
+    const toy = try buildToyMoonshineStreaming(alloc, true);
+    var e3 = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1 });
+    e3.packed_source = true;
+    try std.testing.expectEqual(@as(i32, 3), zstt.engine.cStreamCreate(&e3, &stream));
+    e3.packed_source = false;
+    try std.testing.expectEqual(@as(i32, 1), zstt.engine.cStreamCreate(null, &stream));
+    try std.testing.expectEqual(@as(i32, 1), zstt.engine.cStreamCreate(&e3, null));
+    try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamCreate(&e3, &stream));
+    defer zstt.engine.cStreamDestroy(stream);
+    const s = try sineSamples(alloc);
+    try std.testing.expectEqual(@as(i32, 3), zstt.engine.cStreamFeed(stream, s.ptr, s.len, 8000));
+    try std.testing.expect(!stream.?.failed);
+}
+
+test "toy moonshine stream partials do not grow memory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyMoonshineStreaming(alloc, true);
+    const samples = try sineSamples(alloc);
+    var eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1, .max_new_tokens = 16 });
+    var stream: ?*zstt.engine.CStream = null;
+    try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamCreate(&eng, &stream));
+    defer zstt.engine.cStreamDestroy(stream);
+    const cs = stream.?;
+    try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamFeed(stream, samples.ptr, samples.len, 16000));
+    var out: ?[*:0]u8 = null;
+    try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamPartial(stream, &out));
+    zstt.engine.cFreeText(out);
+    const seg_cap = cs.seg_arena.queryCapacity();
+    const scratch_cap = cs.scratch.queryCapacity();
+    for (0..40) |_| {
+        cs.cached_mem = null; // force a full re-decode
+        try std.testing.expectEqual(@as(i32, 0), zstt.engine.cStreamPartial(stream, &out));
+        zstt.engine.cFreeText(out);
+    }
+    try std.testing.expectEqual(seg_cap, cs.seg_arena.queryCapacity());
+    try std.testing.expectEqual(scratch_cap, cs.scratch.queryCapacity());
+}
+
 fn buildToyZipformer(alloc: std.mem.Allocator) !ToyBundle {
     var entries: std.ArrayList(zstt.safetensors.TestEntry) = .empty;
     defer entries.deinit(alloc);
