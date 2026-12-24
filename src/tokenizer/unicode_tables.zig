@@ -1,7 +1,6 @@
-// Unicode general-category range tables used by the byte-level BPE
-// pre-tokenizer. Generated from Python unicodedata (Unicode 17.0.0).
-// Ranges are inclusive and sorted; lookup is binary search.
-
+// Unicode 17.0 general-category range tables used by the byte-level BPE
+// pre-tokenizer. Generated from the official Unicode Character Database by
+// tools/generate_unicode_tables.py. Ranges are inclusive and sorted.
 pub const letter_ranges = [_]struct { lo: u21, hi: u21 }{
     .{ .lo = 0x41, .hi = 0x5a },
     .{ .lo = 0x61, .hi = 0x7a },
