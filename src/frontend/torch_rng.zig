@@ -55,7 +55,9 @@ const Mt19937 = struct {
     }
 
     fn random64(self: *Mt19937) u64 {
-        return (@as(u64, self.random()) << 32) | self.random();
+        const hi: u64 = self.random();
+        const lo: u64 = self.random();
+        return (hi << 32) | lo;
     }
 
     fn uniformF32(self: *Mt19937) f32 {
