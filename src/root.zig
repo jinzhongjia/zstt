@@ -21,6 +21,7 @@ pub const dtype = @import("loader/dtype.zig");
 pub const wav = @import("frontend/wav.zig");
 pub const fft = @import("frontend/fft.zig");
 pub const mel = @import("frontend/mel.zig");
+pub const torch_rng = @import("frontend/torch_rng.zig");
 pub const tokenizer_mod = @import("tokenizer/tokenizer.zig");
 pub const platform = @import("platform/platform.zig");
 

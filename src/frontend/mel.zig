@@ -1,5 +1,6 @@
 const std = @import("std");
 const fft = @import("fft.zig");
+const torch_rng = @import("torch_rng.zig");
 
 pub const PadMode = enum { zero, reflect_start, reflect_both };
 
@@ -25,6 +26,7 @@ pub const Params = struct {
     snip_edges: bool = false,
     remove_dc_frame: bool = false,
     input_scale: f32 = 1.0,
+    dither: f32 = 0,
 };
 
 pub const LogKind = enum { log10, ln, ln_clamp };
@@ -180,15 +182,22 @@ pub fn computeLogMel(alloc: std.mem.Allocator, samples: []const f32, p: Params) 
     const win_len: usize = win_len0;
     var src_samples = samples;
     var emphasized: ?[]f32 = null;
-    if (p.input_scale != 1.0 or (p.preemphasis != 0 and !p.remove_dc_frame)) {
+    if (p.input_scale != 1.0 or p.dither != 0 or (p.preemphasis != 0 and !p.remove_dc_frame)) {
         const buf = try alloc.alloc(f32, samples.len);
         emphasized = buf;
+        // Use the preprocessing buffer itself for the seeded noise sequence,
+        // then overwrite it in-place with the dithered/pre-emphasized signal.
+        if (p.dither != 0 and samples.len != 0) torch_rng.torchRandn(buf, samples.len);
+        var prev_base: f32 = 0;
         for (samples, 0..) |v, i| {
-            var scaled = v * p.input_scale;
+            var base = v * p.input_scale;
+            if (p.dither != 0) base += p.dither * buf[i];
+            var scaled = base;
             if (p.preemphasis != 0 and !p.remove_dc_frame) {
-                scaled = if (i == 0) scaled else scaled - p.preemphasis * samples[i - 1] * p.input_scale;
+                scaled = if (i == 0) scaled else scaled - p.preemphasis * prev_base;
             }
             buf[i] = scaled;
+            prev_base = base;
         }
         src_samples = buf;
     }
@@ -511,4 +520,39 @@ test "povey window" {
     }
     try std.testing.expect(differs);
     for (povey.data, both.data) |v, b| try std.testing.expectApproxEqAbs(v, b, 1e-6);
+}
+
+test "dither is deterministic and perturbs output; preemphasis honors input_scale" {
+    const a = std.testing.allocator;
+    const samples = try a.alloc(f32, 4000);
+    defer a.free(samples);
+    for (samples, 0..) |*s, i| s.* = 0.25 * @sin(2.0 * std.math.pi * 300.0 * @as(f32, @floatFromInt(i)) / 16000.0);
+    const base: Params = .{ .n_mels = 40, .preemphasis = 0.97, .normalize = false, .log_kind = .ln };
+    var dp = base;
+    dp.dither = 1e-3;
+    const plain = try computeLogMel(a, samples, base);
+    defer a.free(plain.data);
+    const d1 = try computeLogMel(a, samples, dp);
+    defer a.free(d1.data);
+    const d2 = try computeLogMel(a, samples, dp);
+    defer a.free(d2.data);
+    try std.testing.expectEqualSlices(f32, d1.data, d2.data);
+    var differs = false;
+    for (plain.data, d1.data) |x, y| {
+        if (x != y) differs = true;
+    }
+    try std.testing.expect(differs);
+    // Pre-emphasis with input_scale must match the hand-computed reference.
+    var sp = base;
+    sp.input_scale = 2.0;
+    const scaled = try computeLogMel(a, samples, sp);
+    defer a.free(scaled.data);
+    const pre = try a.alloc(f32, samples.len);
+    defer a.free(pre);
+    for (samples, 0..) |v, i| pre[i] = if (i == 0) v * 2.0 else v * 2.0 - 0.97 * (samples[i - 1] * 2.0);
+    var rp = base;
+    rp.preemphasis = 0;
+    const ref = try computeLogMel(a, pre, rp);
+    defer a.free(ref.data);
+    for (scaled.data, ref.data) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-4);
 }
