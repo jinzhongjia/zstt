@@ -421,6 +421,98 @@ test "toy moonshine end-to-end + determinism" {
     try std.testing.expectEqualStrings(t1, t4);
 }
 
+fn buildToyMoonshineStreaming(alloc: std.mem.Allocator, with_proj_out: bool) !ToyBundle {
+    return buildToyMoonshineStreamingSized(alloc, 8, 1024, with_proj_out);
+}
+
+/// `fl` samples per frame (frame_ms = fl / 16) and `maxpos` adapter positions.
+fn buildToyMoonshineStreamingSized(alloc: std.mem.Allocator, fl: usize, maxpos: usize, with_proj_out: bool) !ToyBundle {
+    var entries: std.ArrayList(zstt.safetensors.TestEntry) = .empty;
+    defer entries.deinit(alloc);
+    var seed: u32 = 99221;
+    const d: usize = 16;
+    const ff: usize = 32;
+    const vocab: usize = 261;
+    try toyLin(&entries, alloc, "model.encoder.embedder.linear.weight", d, fl, &seed);
+    try toyVec(&entries, alloc, "model.encoder.embedder.comp.log_k", 1, &seed, false);
+    try toyAdd(&entries, alloc, "model.encoder.embedder.conv1.weight", &.{ 2 * d, d, 5 }, 2 * d * d * 5, &seed, 0.03);
+    try toyVec(&entries, alloc, "model.encoder.embedder.conv1.bias", 2 * d, &seed, false);
+    try toyAdd(&entries, alloc, "model.encoder.embedder.conv2.weight", &.{ d, 2 * d, 5 }, d * 2 * d * 5, &seed, 0.03);
+    try toyVec(&entries, alloc, "model.encoder.embedder.conv2.bias", d, &seed, false);
+    const ep = "model.encoder.layers.0.";
+    inline for (.{ "q_proj", "k_proj", "v_proj", "o_proj" }) |pn| {
+        try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}self_attn.{s}.weight", .{ ep, pn }), d, d, &seed);
+    }
+    // Streaming encoder norms use the upstream unit-offset parameterization;
+    // values near zero therefore mean near-identity gains.
+    try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}input_layernorm.gamma", .{ep}), d, &seed, false);
+    try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}post_attention_layernorm.gamma", .{ep}), d, &seed, false);
+    try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc1.weight", .{ep}), ff, d, &seed);
+    try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc1.bias", .{ep}), ff, &seed, false);
+    try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc2.weight", .{ep}), d, ff, &seed);
+    try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc2.bias", .{ep}), d, &seed, false);
+    try toyVec(&entries, alloc, "model.encoder.final_norm.gamma", d, &seed, false);
+    const dp = "model.decoder.layers.0.";
+    inline for (.{ "self_attn", "encoder_attn" }) |att| {
+        inline for (.{ "q_proj", "k_proj", "v_proj", "o_proj" }) |pn| {
+            try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}{s}.{s}.weight", .{ dp, att, pn }), d, d, &seed);
+        }
+    }
+    inline for (.{ "input_layernorm", "post_attention_layernorm", "final_layernorm" }) |nm| {
+        try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}{s}.weight", .{ dp, nm }), d, &seed, true);
+    }
+    try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc1.weight", .{dp}), 2 * ff, d, &seed);
+    try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc1.bias", .{dp}), 2 * ff, &seed, false);
+    try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc2.weight", .{dp}), d, ff, &seed);
+    try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}mlp.fc2.bias", .{dp}), d, &seed, false);
+    try toyVec(&entries, alloc, "model.decoder.norm.weight", d, &seed, true);
+    try toyLin(&entries, alloc, "model.decoder.embed_tokens.weight", vocab, d, &seed);
+    if (with_proj_out) try toyLin(&entries, alloc, "proj_out.weight", vocab, d, &seed);
+    try toyAdd(&entries, alloc, "model.decoder.pos_emb.weight", &.{ maxpos, d }, maxpos * d, &seed, 0.01);
+    return .{
+        .config = try std.fmt.allocPrint(alloc,
+            \\{{"model_type":"moonshine_streaming","hidden_size":16,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,"intermediate_size":32,"vocab_size":261,"max_position_embeddings":{d},"rope_parameters":{{"rope_type":"default","rope_theta":10000,"partial_rotary_factor":0.5}},"bos_token_id":1,"eos_token_id":2,"pad_token_id":0,"tie_word_embeddings":false,"encoder_config":{{"hidden_size":16,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,"intermediate_size":32,"sample_rate":16000,"frame_ms":{d:.1},"sliding_windows":[[3,2]]}}}}
+        , .{ maxpos, @as(f64, @floatFromInt(fl)) / 16.0 }),
+        .weights = try zstt.safetensors.writeSafetensorsForTest(alloc, entries.items),
+        .tokenizer = try toyTokenizer(alloc, 5),
+    };
+}
+
+test "toy moonshine streaming encoder masks the trailing partial frame" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyMoonshineStreaming(alloc, true);
+    const sine = try sineSamples(alloc);
+    var eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1, .max_new_tokens = 16 });
+    const m = &(eng.moonshine_model orelse return error.UnsupportedFormat);
+    // A masked partial frame contributes a zero embedding, exactly like a
+    // frame of digital silence, so both inputs must give the same encoder
+    // output, including the last rows that the partial frame reaches.
+    const partial = sine[0 .. 1996 * 8 + 5];
+    const silent = try alloc.alloc(f32, 1997 * 8);
+    @memcpy(silent[0 .. 1996 * 8], sine[0 .. 1996 * 8]);
+    @memset(silent[1996 * 8 ..], 0);
+    const a = try zstt.moonshine.encodeStreaming(m, alloc, partial, 1);
+    const b = try zstt.moonshine.encodeStreaming(m, alloc, silent, 1);
+    try std.testing.expectEqual(a.len, b.len);
+    for (a.data, b.data) |x, y| try std.testing.expectApproxEqAbs(y, x, 1e-5);
+}
+
+test "toy moonshine streaming uses untied proj_out as LM head when present" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const untied = try buildToyMoonshineStreaming(alloc, true);
+    var e1 = try zstt.engine.loadFromMemory(alloc, untied.config, untied.weights, untied.tokenizer, .{ .threads = 1, .max_new_tokens = 16 });
+    const m1 = &(e1.moonshine_model orelse return error.UnsupportedFormat);
+    try std.testing.expect(m1.lm_head.bytes.ptr != m1.embed.bytes.ptr);
+    const tied = try buildToyMoonshineStreaming(alloc, false);
+    var e2 = try zstt.engine.loadFromMemory(alloc, tied.config, tied.weights, tied.tokenizer, .{ .threads = 1, .max_new_tokens = 16 });
+    const m2 = &(e2.moonshine_model orelse return error.UnsupportedFormat);
+    try std.testing.expect(m2.lm_head.bytes.ptr == m2.embed.bytes.ptr);
+}
+
 fn buildToyZipformer(alloc: std.mem.Allocator) !ToyBundle {
     var entries: std.ArrayList(zstt.safetensors.TestEntry) = .empty;
     defer entries.deinit(alloc);

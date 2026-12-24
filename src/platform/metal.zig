@@ -4204,6 +4204,12 @@ pub fn moonshineStreamingEncoderGraph(
     graphFrameCmvn(enc, g, scratch, fxoff, frames, fl, comp_k);
     graphGemm(enc, g, scratch, fxoff, linb, hoff, frames, fl, d);
     graphSilu(enc, g, scratch, hoff, frames * d);
+    // Mask the trailing partial frame's embedding like the HF input padding
+    // mask (x += -1 * x zeroes the row in place).
+    if (samples.len < frames * fl) {
+        const last = hoff + (frames - 1) * d * 4;
+        graphAddScaled(enc, g, scratch, last, last, d, -1.0);
+    }
     graphTransposeTc(enc, g, scratch, hoff, ctoff, frames, d);
     graphConv1dCausal(enc, g, scratch, ctoff, c1w, c1b, c1off, coloff, convtmpoff, d, 2 * d, frames, 5, 2, 4, t1);
     graphSilu(enc, g, scratch, c1off, 2 * d * t1);
