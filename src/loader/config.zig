@@ -264,6 +264,8 @@ pub const ModelConfig = struct {
     suppress_ids: []const u32 = &.{},
     begin_suppress_ids: []const u32 = &.{},
     max_new_tokens: u32 = 224,
+    max_length: u32 = 0,
+    max_new_tokens_explicit: bool = false,
     no_repeat_ngram: u32 = 0,
     num_beams_note: u32 = 1,
 };
@@ -761,6 +763,8 @@ pub const GenerationLists = struct {
     suppress: []const u32 = &.{},
     begin_suppress: []const u32 = &.{},
     max_new_tokens: u32 = 0,
+    max_length: u32 = 0,
+    max_new_tokens_explicit: bool = false,
     no_repeat_ngram: ?u32 = null,
     decoder_start_token_id: ?u32 = null,
     default_language_token_id: ?u32 = null,
@@ -824,6 +828,10 @@ pub fn parseGenerationLists(alloc: std.mem.Allocator, src: []const u8) LoadError
     out.begin_suppress = try intListField(alloc, root, "begin_suppress_tokens");
     if (root.get("max_new_tokens")) |v| if (v.asInt()) |x| if (x > 0) {
         out.max_new_tokens = @intCast(x);
+        out.max_new_tokens_explicit = true;
+    };
+    if (root.get("max_length")) |v| if (v.asInt()) |x| if (x > 0) {
+        out.max_length = @intCast(x);
     };
     if (root.get("no_repeat_ngram_size")) |v| if (v.asInt()) |x| if (x >= 0) {
         out.no_repeat_ngram = @intCast(x);
@@ -1042,6 +1050,13 @@ test "whisper large-v3 family and generation metadata parsing" {
     try std.testing.expectEqual(@as(?u32,51885),gl.default_language_token_id);
     try std.testing.expectEqual(@as(?u32,51968),gl.task_token_id);
     try std.testing.expectEqual(@as(?u32,51972),gl.no_timestamps_token_id);
+    try std.testing.expectEqual(@as(u32, 448), gl.max_length);
+    try std.testing.expect(!gl.max_new_tokens_explicit);
+
+    const gl2 = try parseGenerationLists(a, "{\"max_new_tokens\":64,\"max_length\":200}");
+    try std.testing.expectEqual(@as(u32, 64), gl2.max_new_tokens);
+    try std.testing.expectEqual(@as(u32, 200), gl2.max_length);
+    try std.testing.expect(gl2.max_new_tokens_explicit);
 }
 
 test "no_repeat_ngram parsing" {
