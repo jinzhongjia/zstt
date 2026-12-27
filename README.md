@@ -15,6 +15,8 @@
 - **Cohere Transcribe 2.0** — validated with the full 2B `cohere-transcribe-2.0` and `cohere-transcribe-2.0-nano`; native safetensors and zstt Q8 GGUF, explicit or automatic language prompting, and verbatim/clean transcript modes. Word timestamps/forced alignment are not currently exposed.
 - **Qwen3-ASR** — validated with `Qwen3-ASR-0.6B`.
 - **Nemotron 3.5 ASR** — validated with `nemotron-3.5-asr-streaming-0.6b`; streaming FastConformer-RNNT architecture with language prompting.
+- **Parakeet-TDT** — NVIDIA NeMo FastConformer encoder with TDT (token-and-duration transducer) decoding. Loaded from safetensors or GGUF. `tools/parity_parakeet.py` checks config and frontend only; transcript parity against real weights is not recorded.
+- **OmniASR-CTC** — wav2vec2-style raw-waveform frontend with a pre-norm transformer encoder and greedy CTC decoding (Unigram tokenizer). Loaded from safetensors or GGUF. `tools/parity_omniasr.py` compares against a transformers reference; transcript parity against real weights is not recorded.
 - **SenseVoiceSmall** — SAN-M encoder + CTC; validated on English, Chinese, Japanese, Korean, and Cantonese.
 - **Fun-ASR-Nano-2512** — SenseVoice encoder/adaptor + Qwen3-0.6B decoder; hotwords can be used as prompt context.
 - **Moonshine** — validated with tiny and base checkpoints; raw-waveform convolutional frontend. The streaming-tiny variant also has an incremental C API (`zstt_stream_*`, see `include/zstt.h`); GGUF/zpack engines and other layouts report `ZSTT_ERR_UNSUPPORTED_FORMAT`.
@@ -101,7 +103,7 @@ Use the standard `-Dtarget` and `-Doptimize` options for cross-compilation and o
 
 ## C ABI
 
-The public header is [include/zstt.h](include/zstt.h). Examples are available for [C](examples/c/smoke.c), [Python ctypes](examples/python/ctypes_smoke.py), [Go cgo](examples/go/main.go), and [Rust](examples/rust/README.md).
+The public header is [include/zstt.h](include/zstt.h). Examples are available for [C](examples/c/smoke.c), [C streaming](examples/c/stream.c), [Python ctypes](examples/python/ctypes_smoke.py), [Go cgo](examples/go/main.go), and [Rust](examples/rust/README.md).
 
 ```c
 zstt_engine* eng = NULL;
@@ -113,6 +115,27 @@ zstt_transcribe_pcm(eng, samples, n, 16000, &text); /* caller owns text */
 zstt_free_text(text);
 zstt_engine_destroy(eng);
 ```
+
+### Streaming
+
+Incremental transcription (`zstt_stream_create`, `zstt_stream_feed_pcm`, `zstt_stream_partial`, `zstt_stream_finalize`) is available for Moonshine Streaming (tiny) only; other models return `ZSTT_ERR_UNSUPPORTED_FORMAT`. Input must be 16 kHz mono float PCM. See [examples/c/stream.c](examples/c/stream.c):
+
+```c
+zstt_stream* st = NULL;
+zstt_stream_create(eng, &st);                    /* eng: Moonshine Streaming engine */
+zstt_stream_feed_pcm(st, chunk, n, 16000);       /* repeat as audio arrives */
+char* partial = NULL;
+zstt_stream_partial(st, &partial);               /* text so far; caller frees */
+zstt_free_text(partial);
+char* text = NULL;
+zstt_stream_finalize(st, &text);                 /* final text; caller frees */
+zstt_free_text(text);
+zstt_stream_destroy(st);                         /* destroy before the engine */
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE).
 
 ## Documentation
 
