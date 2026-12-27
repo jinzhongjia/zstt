@@ -13,6 +13,7 @@ const melmod = @import("../frontend/mel.zig");
 const dispatch = @import("../kernels/dispatch.zig");
 const common = @import("common.zig");
 const whisper = @import("whisper.zig");
+const wa = @import("whisper_align.zig");
 const cohere = @import("cohere_v2.zig");
 const qwen = @import("qwen3_asr.zig");
 const nemotron = @import("nemotron_asr.zig");
@@ -147,6 +148,7 @@ fn applyGenerationLists(cfg: *cfgmod.ModelConfig, gl: cfgmod.GenerationLists) vo
         if (gl.task_token_id) |v| cfg.whisper.task_token_id = v;
         if (gl.no_timestamps_token_id) |v| cfg.whisper.no_timestamps_token_id = v;
         if (gl.return_timestamps) |v| cfg.whisper.return_timestamps = v;
+        cfg.whisper.alignment_heads = gl.alignment_heads;
     }
 }
 
@@ -1576,6 +1578,19 @@ pub fn transcribeAlloc(self: *Engine, result_alloc: std.mem.Allocator, samples_i
     };
 }
 
+/// Maximum chunk length (in samples at the model rate) the family decodes
+/// in one pass; null when `n` samples fit in a single pass.
+fn segmentLimit(self: *Engine, n: usize) ?usize {
+    if (self.config.family == .cohere_asr_v2 and n > 35 * 16000) return 35 * 16000;
+    if (self.config.family == .whisper and n > 480000) return 480000;
+    if (self.config.family == .sensevoice and n > 30 * 16000) return 30 * 16000;
+    if (self.config.family == .fun_asr_nano and n > 30 * 16000) return 30 * 16000;
+    if (self.config.family == .nemotron_asr and n > 240 * 16000) return 240 * 16000;
+    if (self.config.family == .moonshine and n > 30 * 16000) return 30 * 16000;
+    if (self.config.family == .zipformer and n > 30 * 16000) return 30 * 16000;
+    return null;
+}
+
 fn transcribeInternal(self: *Engine, result_alloc: std.mem.Allocator, samples_in: []const f32, sample_rate: u32, lang: []const u8) ![]const u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -1588,16 +1603,7 @@ fn transcribeInternal(self: *Engine, result_alloc: std.mem.Allocator, samples_in
     if (srate != 16000) {
         samples = try wav.resample(alloc, samples, 16000, srate);
     }
-    const seg_len: ?usize = blk: {
-        if (self.config.family == .cohere_asr_v2 and samples.len > 35 * 16000) break :blk 35 * 16000;
-        if (self.config.family == .whisper and samples.len > 480000) break :blk 480000;
-        if (self.config.family == .sensevoice and samples.len > 30 * 16000) break :blk 30 * 16000;
-        if (self.config.family == .fun_asr_nano and samples.len > 30 * 16000) break :blk 30 * 16000;
-        if (self.config.family == .nemotron_asr and samples.len > 240 * 16000) break :blk 240 * 16000;
-        if (self.config.family == .moonshine and samples.len > 30 * 16000) break :blk 30 * 16000;
-        if (self.config.family == .zipformer and samples.len > 30 * 16000) break :blk 30 * 16000;
-        break :blk null;
-    };
+    const seg_len = segmentLimit(self, samples.len);
     if (seg_len) |sl| {
         const search_span: usize = if (self.config.family == .cohere_asr_v2) 5 * 16000 else sl / 3;
         // Moonshine avoids a tiny trailing chunk after the last cut; the C
@@ -1608,6 +1614,168 @@ fn transcribeInternal(self: *Engine, result_alloc: std.mem.Allocator, samples_in
     }
     const text = try transcribeSegment(self, alloc, samples, lang, alloc, 0);
     return try result_alloc.dupe(u8, text);
+}
+
+// ---------------------------------------------------------------------------
+// Timestamped transcription (segments for every chunked family, words for
+// Whisper). Chunks are decoded independently and their times are shifted by
+// the chunk start, so the result is one monotonic timeline.
+// ---------------------------------------------------------------------------
+
+pub const Timed = struct {
+    text: []const u8,
+    /// One entry per decoded chunk (a single entry for short audio).
+    segments: []const wa.Segment,
+    /// Word-level timings; empty unless requested and supported (Whisper).
+    words: []const wa.Word,
+};
+
+const TimedPiece = struct {
+    text: []const u8 = "",
+    words: []const wa.Word = &.{},
+};
+
+/// Decode one token list into units that are valid UTF-8 on their own
+/// (byte-level BPE can split a character across tokens).
+fn tokenUnits(alloc: std.mem.Allocator, tok: *tokenizer_mod.Tokenizer, ids: []const u32) ![]wa.Unit {
+    var units: std.ArrayList(wa.Unit) = .empty;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < ids.len) : (i += 1) {
+        if (tok.isSpecial(ids[i])) {
+            try units.append(alloc, .{ .text = "", .n_tokens = 1 });
+            start = i + 1;
+            continue;
+        }
+        const text = try tok.decode(ids[start .. i + 1]);
+        const incomplete = std.mem.indexOf(u8, text, "\xEF\xBF\xBD") != null and i + 1 < ids.len;
+        if (incomplete) continue;
+        try units.append(alloc, .{ .text = text, .n_tokens = @intCast(i + 1 - start) });
+        start = i + 1;
+    }
+    if (start < ids.len) try units.append(alloc, .{ .text = "", .n_tokens = @intCast(ids.len - start) });
+    return units.toOwnedSlice(alloc);
+}
+
+fn transcribeSegmentTimed(self: *Engine, alloc: std.mem.Allocator, samples: []const f32, lang: []const u8, inner_threads: u32, offset: f32, want_words: bool) !TimedPiece {
+    if (!want_words or self.config.family != .whisper) {
+        return .{ .text = try transcribeSegment(self, alloc, samples, lang, alloc, inner_threads) };
+    }
+    var tok = self.tokenizer;
+    tok.alloc = alloc;
+    var params = decodeParamsFor(self, alloc, &tok);
+    if (inner_threads != 0) params.threads = inner_threads;
+    const m = &(self.whisper_model orelse return error.UnsupportedFormat);
+    const mel = try melmod.computeLogMel(alloc, samples, melParamsFor(self));
+    const hop: usize = @max(self.config.frontend.hop, 1);
+    const al = try whisper.transcribeAligned(m, alloc, mel, samples.len / hop, &tok, lang, params);
+    const text = try trimText(alloc, try decodeSkippingSpecials(alloc, &tok, al.ids));
+    if (al.rows == 0 or al.ids.len == 0) return .{ .text = text };
+    const units = try tokenUnits(alloc, &tok, al.ids);
+    const spans = try wa.groupWords(alloc, units);
+    const starts = try wa.rowStartTimes(alloc, al.att, al.heads, al.rows, al.cols);
+    const words = try wa.timedWords(alloc, spans, starts, offset);
+    // Drop words that carry no text (only special tokens).
+    var kept: std.ArrayList(wa.Word) = .empty;
+    for (words) |w| if (w.text.len > 0) try kept.append(alloc, w);
+    return .{ .text = text, .words = kept.items };
+}
+
+const TimedCtx = struct {
+    eng: *Engine,
+    samples: []const f32,
+    ranges: []const Range,
+    lang: []const u8,
+    inner_threads: u32,
+    want_words: bool,
+    sample_rate: usize,
+    results: []TimedPiece,
+    errs: []?LoadError,
+    arenas: []*std.heap.ArenaAllocator,
+
+    fn run(ctx: *TimedCtx, idx: usize) void {
+        const r = ctx.ranges[idx];
+        const offset: f32 = @as(f32, @floatFromInt(r.start)) / @as(f32, @floatFromInt(ctx.sample_rate));
+        ctx.results[idx] = transcribeSegmentTimed(ctx.eng, ctx.arenas[idx].allocator(), ctx.samples[r.start..r.end], ctx.lang, ctx.inner_threads, offset, ctx.want_words) catch |e| {
+            ctx.errs[idx] = e;
+            return;
+        };
+    }
+};
+
+/// Transcribe with timestamps. All returned slices are allocated with
+/// `result_alloc` (use an arena; there is no per-field free).
+pub fn transcribeTimedAlloc(self: *Engine, result_alloc: std.mem.Allocator, samples_in: []const f32, sample_rate: u32, lang: []const u8, want_words: bool) !Timed {
+    if (want_words and self.config.family != .whisper) return error.UnsupportedFormat;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var samples = samples_in;
+    if (sample_rate != 16000) samples = try wav.resample(alloc, samples_in, sample_rate, 16000);
+    const srate: u32 = @intCast(self.config.frontend.sample_rate);
+    if (srate != 16000) samples = try wav.resample(alloc, samples, 16000, srate);
+    var ranges: []Range = undefined;
+    if (segmentLimit(self, samples.len)) |sl| {
+        const search_span: usize = if (self.config.family == .cohere_asr_v2) 5 * 16000 else sl / 3;
+        const min_tail: usize = if (self.config.family == .moonshine) stream_min_tail else 0;
+        ranges = try splitSegments(alloc, samples, sl, search_span, min_tail);
+    } else {
+        ranges = try alloc.alloc(Range, 1);
+        ranges[0] = .{ .start = 0, .end = samples.len };
+    }
+    const total = totalThreads(self);
+    const workers: u32 = @intCast(@max(@as(usize, 1), @min(ranges.len, total)));
+    const results = try alloc.alloc(TimedPiece, ranges.len);
+    const errs = try alloc.alloc(?LoadError, ranges.len);
+    const arenas = try alloc.alloc(*std.heap.ArenaAllocator, ranges.len);
+    for (0..ranges.len) |i| {
+        const ap = try alloc.create(std.heap.ArenaAllocator);
+        ap.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        arenas[i] = ap;
+        results[i] = .{};
+        errs[i] = null;
+    }
+    defer for (arenas) |ap| ap.deinit();
+    var ctx = TimedCtx{
+        .eng = self,
+        .samples = samples,
+        .ranges = ranges,
+        .lang = lang,
+        .inner_threads = @max(1, total / workers),
+        .want_words = want_words,
+        .sample_rate = srate,
+        .results = results,
+        .errs = errs,
+        .arenas = arenas,
+    };
+    pool.parRows(TimedCtx, &ctx, ranges.len, workers, TimedCtx.run);
+    for (errs) |e| if (e) |err| return err;
+
+    var text: std.ArrayList(u8) = .empty;
+    var segs: std.ArrayList(wa.Segment) = .empty;
+    var chunk_words = try alloc.alloc([]const wa.Word, ranges.len);
+    for (results, ranges, 0..) |piece, r, i| {
+        const t = std.mem.trim(u8, piece.text, " \t\r\n");
+        chunk_words[i] = piece.words;
+        if (t.len == 0) continue;
+        if (text.items.len > 0 and needsAsciiJoinSpace(text.items, t)) try text.append(result_alloc, ' ');
+        try text.appendSlice(result_alloc, t);
+        var s0 = @as(f32, @floatFromInt(r.start)) / @as(f32, @floatFromInt(srate));
+        var s1 = @as(f32, @floatFromInt(r.end)) / @as(f32, @floatFromInt(srate));
+        if (piece.words.len > 0) {
+            s0 = piece.words[0].start;
+            s1 = piece.words[piece.words.len - 1].end;
+        }
+        try segs.append(result_alloc, .{ .text = try result_alloc.dupe(u8, t), .start = s0, .end = s1 });
+    }
+    const merged = try wa.concatWords(alloc, chunk_words);
+    const out_words = try result_alloc.alloc(wa.Word, merged.len);
+    for (merged, 0..) |w, i| out_words[i] = .{ .text = try result_alloc.dupe(u8, w.text), .start = w.start, .end = w.end };
+    return .{
+        .text = try text.toOwnedSlice(result_alloc),
+        .segments = try segs.toOwnedSlice(result_alloc),
+        .words = out_words,
+    };
 }
 
 const Range = struct { start: usize, end: usize };
@@ -3588,4 +3756,46 @@ test "splitSegments cuts long audio inside silence gaps" {
         try std.testing.expect(r.end - r.start <= 30 * sr);
         try std.testing.expect((r.end % (speech + gap)) >= speech);
     }
+}
+
+test "splitSegments cuts long audio at the quietest point and covers every sample" {
+    const a = std.testing.allocator;
+    const n: usize = 70 * 16000;
+    const samples = try a.alloc(f32, n);
+    defer a.free(samples);
+    for (samples, 0..) |*v, i| v.* = if (i % 2 == 0) 0.3 else -0.3;
+    // quiet gaps inside the search window of the first two 30 s chunks
+    @memset(samples[25 * 16000 ..][0..8000], 0);
+    @memset(samples[52 * 16000 ..][0..8000], 0);
+    const ranges = try splitSegments(a, samples, 30 * 16000, 10 * 16000, 0);
+    defer a.free(ranges);
+    try std.testing.expectEqual(@as(usize, 3), ranges.len);
+    try std.testing.expectEqual(@as(usize, 0), ranges[0].start);
+    try std.testing.expectEqual(n, ranges[ranges.len - 1].end);
+    for (ranges, 0..) |r, i| {
+        try std.testing.expect(r.end > r.start);
+        try std.testing.expect(r.end - r.start <= 30 * 16000);
+        if (i > 0) try std.testing.expectEqual(ranges[i - 1].end, r.start);
+    }
+    // the cut lands inside the silent gap, not mid-speech
+    try std.testing.expect(ranges[0].end >= 25 * 16000 and ranges[0].end <= 25 * 16000 + 8000);
+}
+
+test "chunk offsets turn per-chunk word times into one timeline" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const ranges = [_]Range{ .{ .start = 0, .end = 25 * 16000 }, .{ .start = 25 * 16000, .end = 46 * 16000 } };
+    const spans = [_]wa.WordSpan{.{ .text = "hi", .tok_start = 0, .tok_end = 1 }};
+    const starts = [_]f32{ 0.5, 1.0 };
+    var chunks: [2][]const wa.Word = undefined;
+    for (ranges, 0..) |r, i| {
+        const off = @as(f32, @floatFromInt(r.start)) / 16000.0;
+        chunks[i] = try wa.timedWords(aa, &spans, &starts, off);
+    }
+    const all = try wa.concatWords(aa, &chunks);
+    try std.testing.expectEqual(@as(usize, 2), all.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 25.5), all[1].start, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 26.0), all[1].end, 1e-4);
 }

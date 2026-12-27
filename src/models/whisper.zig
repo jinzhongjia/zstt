@@ -325,6 +325,66 @@ const DecState = struct {
     cross_v: []f32,
     gpu: ?metal.DecoderBuffers = null,
     pos: usize = 0,
+    capture: ?*Capture = null,
+};
+
+/// Records cross-attention weights of the alignment heads for each decoder
+/// step at or after `first_pos` (used for word timestamps).
+const Capture = struct {
+    heads: []const [2]u32,
+    cols: usize,
+    first_pos: usize = std.math.maxInt(usize),
+    buf: std.ArrayList(f32) = .empty,
+
+    fn record(self: *Capture, alloc: std.mem.Allocator, pos: usize, layer: usize, q: []const f32, ck: []const f32, enc_len: usize, d: usize, n_heads: usize, scores: []f32) void {
+        if (pos < self.first_pos) return;
+        const row = pos - self.first_pos;
+        const need = (row + 1) * self.heads.len * self.cols;
+        if (self.buf.items.len < need) self.buf.resize(alloc, need) catch return;
+        const dh = d / n_heads;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dh)));
+        for (self.heads, 0..) |lh, hi| {
+            if (lh[0] != layer or lh[1] >= n_heads) continue;
+            const h: usize = lh[1];
+            const sc = scores[0..enc_len];
+            const qh = q[h * dh ..][0..dh];
+            for (0..enc_len) |t| sc[t] = dispatch.dotF32(qh, ck[t * d + h * dh ..][0..dh]) * scale;
+            dispatch.softmaxInPlace(sc);
+            const n = @min(self.cols, enc_len);
+            const dst = self.buf.items[(row * self.heads.len + hi) * self.cols ..][0..self.cols];
+            @memcpy(dst[0..n], sc[0..n]);
+            if (n < self.cols) @memset(dst[n..], 0);
+        }
+    }
+};
+
+/// Heads used when generation_config has no `alignment_heads`: all heads of
+/// the last half of the decoder layers (openai/whisper default), capped at
+/// 16 heads (taken from the last layers) to bound memory.
+fn defaultAlignmentHeads(alloc: std.mem.Allocator, cfg: Cfg) LoadError![]const [2]u32 {
+    var list: std.ArrayList([2]u32) = .empty;
+    errdefer list.deinit(alloc);
+    const first_layer = cfg.decoder_layers / 2;
+    var l: u32 = cfg.decoder_layers;
+    while (l > first_layer and list.items.len < 16) {
+        l -= 1;
+        var h: u32 = 0;
+        while (h < cfg.decoder_heads and list.items.len < 16) : (h += 1) {
+            list.append(alloc, .{ l, h }) catch return error.OutOfMemory;
+        }
+    }
+    return list.toOwnedSlice(alloc) catch return error.OutOfMemory;
+}
+
+/// Decoded tokens plus the cross-attention of the alignment heads laid out as
+/// [heads][rows][cols]. rows = text tokens + 1 (row r predicts token r; the
+/// last row predicts EOT); cols = valid encoder frames (20 ms each).
+pub const Aligned = struct {
+    ids: []const u32,
+    att: []f32,
+    heads: usize,
+    rows: usize,
+    cols: usize,
 };
 
 fn tryMetalDecoderStep(self: *const WhisperModel, alloc: std.mem.Allocator, stt: *DecState, enc: EncOut, x: []const f32, kk: []f32, vv: []f32, logits: []f32) bool {
@@ -431,7 +491,7 @@ fn decStep(
     const fbuf = try alloc.alloc(f32, ff);
     const layer_d = d;
     _ = layer_d;
-    const metal_decoder_done = tryMetalDecoderStep(self, alloc, stt, enc, x, kk, vv, logits);
+    const metal_decoder_done = stt.capture == null and tryMetalDecoderStep(self, alloc, stt, enc, x, kk, vv, logits);
     for (self.dec_layers, 0..) |*layer, li| {
         if (metal_decoder_done) break;
         dispatch.layerNorm(h, x, layer.ln1_w, layer.ln1_b, 1e-5);
@@ -452,6 +512,7 @@ fn decStep(
             const ck = stt.cross_k[li * enc.len * d ..][0 .. enc.len * d];
             const cv = stt.cross_v[li * enc.len * d ..][0 .. enc.len * d];
             common.attention(att, q, ck, cv, 1, enc.len, d, self.cfg.decoder_heads, false, 0, scores);
+            if (stt.capture) |cap| cap.record(alloc, pos, li, q, ck, enc.len, d, self.cfg.decoder_heads, scores);
             common.linearCached(ca.o_w, ca.o_b, att, tmp, threads);
             dispatch.addInPlace(x, tmp);
         }
@@ -536,6 +597,51 @@ pub fn transcribe(
     lang: []const u8,
     params: common.DecodeParams,
 ) LoadError![]const u32 {
+    return transcribeImpl(self, alloc, mel, tok, lang, params, null);
+}
+
+/// Like `transcribe`, but also captures the alignment heads' cross-attention.
+/// `valid_frames` is the number of real (unpadded) mel frames of this chunk.
+pub fn transcribeAligned(
+    self: *const WhisperModel,
+    alloc: std.mem.Allocator,
+    mel: melmod.Mel,
+    valid_frames: usize,
+    tok: *tokenizer_mod.Tokenizer,
+    lang: []const u8,
+    params: common.DecodeParams,
+) LoadError!Aligned {
+    var heads: []const [2]u32 = if (self.cfg.alignment_heads.len > 0) self.cfg.alignment_heads else try defaultAlignmentHeads(alloc, self.cfg);
+    // Ignore heads that do not exist in this decoder (a stale or foreign
+    // generation_config); unrecorded rows would otherwise stay uninitialised.
+    var valid: std.ArrayList([2]u32) = .empty;
+    for (heads) |h| {
+        if (h[0] < self.cfg.decoder_layers and h[1] < self.cfg.decoder_heads) valid.append(alloc, h) catch return error.OutOfMemory;
+    }
+    heads = valid.items;
+    const cols = @max(@as(usize, 1), @min(valid_frames / 2, mel.frames / 2));
+    var cap = Capture{ .heads = heads, .cols = cols };
+    const ids = try transcribeImpl(self, alloc, mel, tok, lang, params, &cap);
+    const rows = if (heads.len == 0 or cap.buf.items.len == 0) 0 else cap.buf.items.len / (heads.len * cols);
+    const att = try alloc.alloc(f32, heads.len * rows * cols);
+    for (0..heads.len) |h| {
+        for (0..rows) |r| {
+            @memcpy(att[(h * rows + r) * cols ..][0..cols], cap.buf.items[(r * heads.len + h) * cols ..][0..cols]);
+        }
+    }
+    cap.buf.deinit(alloc);
+    return .{ .ids = ids, .att = att, .heads = heads.len, .rows = rows, .cols = cols };
+}
+
+fn transcribeImpl(
+    self: *const WhisperModel,
+    alloc: std.mem.Allocator,
+    mel: melmod.Mel,
+    tok: *tokenizer_mod.Tokenizer,
+    lang: []const u8,
+    params: common.DecodeParams,
+    capture: ?*Capture,
+) LoadError![]const u32 {
     const enc = try encode(self, alloc, mel, params.threads, params.debug_dump);
     const d: usize = self.cfg.d_model;
     const max_pos: usize = self.cfg.max_target_positions;
@@ -545,7 +651,8 @@ pub fn transcribe(
         .cross_k = try alloc.alloc(f32, @as(usize, self.cfg.decoder_layers) * enc.len * d),
         .cross_v = try alloc.alloc(f32, @as(usize, self.cfg.decoder_layers) * enc.len * d),
     };
-    stt.gpu = metal.createDecoderBuffers(alloc, stt.cross_k.len * 4, stt.self_k.len * 4);
+    stt.capture = capture;
+    stt.gpu = if (capture != null) null else metal.createDecoderBuffers(alloc, stt.cross_k.len * 4, stt.self_k.len * 4);
     defer if (stt.gpu) |bufs| metal.releaseDecoderBuffers(bufs);
     for (self.dec_layers, 0..) |*layer, li| {
         const ca = layer.cross_attn orelse continue;
@@ -576,6 +683,7 @@ pub fn transcribe(
     } else {
         prompt = try buildPrompt(tok, lang, self.cfg);
     }
+    if (capture) |c| c.first_pos = prompt.len - 1;
     var history: std.ArrayList(u32) = .empty;
     errdefer history.deinit(alloc);
     try history.appendSlice(alloc, prompt);
