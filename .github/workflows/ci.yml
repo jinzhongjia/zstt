@@ -55,6 +55,8 @@ jobs:
         run: |
           cc -Iinclude examples/c/smoke.c -Lzig-out/lib -lzstt -Wl,-rpath,$PWD/zig-out/lib -o /tmp/zstt_c_smoke
           /tmp/zstt_c_smoke
+          cc -Wall -Wextra -Iinclude examples/c/stream.c -Lzig-out/lib -lzstt -Wl,-rpath,$PWD/zig-out/lib -o /tmp/zstt_c_stream
+          ! /tmp/zstt_c_stream /nonexistent /dev/null
 
   windows-test:
     runs-on: windows-latest
