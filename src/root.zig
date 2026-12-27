@@ -9,6 +9,7 @@ pub const dispatch = @import("kernels/dispatch.zig");
 pub const engine = @import("models/engine.zig");
 pub const funasr_nano = @import("models/funasr_nano.zig");
 pub const moonshine = @import("models/moonshine.zig");
+pub const whisper_align = @import("models/whisper_align.zig");
 pub const moonshine_stream = @import("models/moonshine_stream.zig");
 pub const safetensors = @import("loader/safetensors.zig");
 pub const torchzip = @import("loader/torchzip.zig");

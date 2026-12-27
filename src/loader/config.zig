@@ -31,6 +31,9 @@ pub const WhisperCfg = struct {
     task_token_id: ?u32 = null,
     no_timestamps_token_id: ?u32 = null,
     return_timestamps: bool = false,
+    /// (decoder layer, head) pairs whose cross-attention tracks time
+    /// (generation_config `alignment_heads`); empty = derive a default.
+    alignment_heads: []const [2]u32 = &.{},
 };
 
 pub const CohereCfg = struct {
@@ -771,6 +774,7 @@ pub const GenerationLists = struct {
     task_token_id: ?u32 = null,
     no_timestamps_token_id: ?u32 = null,
     return_timestamps: ?bool = null,
+    alignment_heads: []const [2]u32 = &.{},
 };
 
 fn intListField(alloc: std.mem.Allocator, root: json.Value, key: []const u8) LoadError![]const u32 {
@@ -817,6 +821,21 @@ fn mappedGenerationId(alloc: std.mem.Allocator, root: json.Value, scalar_key: []
     return optionalTokenId(id_v.*);
 }
 
+fn alignmentHeadsField(alloc: std.mem.Allocator, root: json.Value) LoadError![]const [2]u32 {
+    const v = root.get("alignment_heads") orelse return &.{};
+    if (v.* != .array) return &.{};
+    var list: std.ArrayList([2]u32) = .empty;
+    errdefer list.deinit(alloc);
+    for (v.array) |e| {
+        if (e != .array or e.array.len != 2) continue;
+        const l = e.array[0].asInt() orelse continue;
+        const h = e.array[1].asInt() orelse continue;
+        if (l < 0 or h < 0 or l > 4096 or h > 4096) continue;
+        list.append(alloc, .{ @intCast(l), @intCast(h) }) catch return error.OutOfMemory;
+    }
+    return list.toOwnedSlice(alloc) catch return error.OutOfMemory;
+}
+
 pub fn parseGenerationLists(alloc: std.mem.Allocator, src: []const u8) LoadError!GenerationLists {
     const root = json.parse(alloc, src) catch |e| switch (e) {
         error.InvalidJson => return error.InvalidHeader,
@@ -841,6 +860,7 @@ pub fn parseGenerationLists(alloc: std.mem.Allocator, src: []const u8) LoadError
     if (root.get("decoder_start_token_id")) |v| out.decoder_start_token_id = optionalTokenId(v.*);
     if (root.get("no_timestamps_token_id")) |v| out.no_timestamps_token_id = optionalTokenId(v.*);
     if (root.get("return_timestamps")) |v| out.return_timestamps = v.asBool();
+    out.alignment_heads = try alignmentHeadsField(alloc, root);
     out.default_language_token_id = try mappedGenerationId(alloc, root, "language", "lang_to_id", true);
     out.task_token_id = try mappedGenerationId(alloc, root, "task", "task_to_id", false);
     return out;
@@ -1176,4 +1196,15 @@ test "fun_asr_nano yaml parsing" {
     try std.testing.expectEqual(@as(u32, 512), y.frontend.n_fft);
     try std.testing.expectEqual(@as(u32, 160), y.frontend.hop);
     try std.testing.expectEqual(@as(u32, 80), y.frontend.n_mels);
+}
+
+test "generation config alignment_heads are parsed and bad entries skipped" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gl = try parseGenerationLists(arena.allocator(),
+        \\{"alignment_heads": [[2, 4], [3, 11], [1], [-1, 2]], "eos_token_id": 50257}
+    );
+    try std.testing.expectEqual(@as(usize, 2), gl.alignment_heads.len);
+    try std.testing.expectEqual(@as(u32, 3), gl.alignment_heads[1][0]);
+    try std.testing.expectEqual(@as(u32, 11), gl.alignment_heads[1][1]);
 }

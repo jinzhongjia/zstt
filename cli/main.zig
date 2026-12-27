@@ -45,7 +45,7 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\zstt - pure-Zig offline speech-to-text (Whisper / Cohere Transcribe 2.0 / Qwen3-ASR / Nemotron 3.5 ASR / SenseVoice / Moonshine / Zipformer)
         \\
         \\Usage:
-        \\  zstt transcribe --model <HF-dir|.gguf|.zpack|ONNX-dir> --audio <wav> [--lang auto|xx] [--mode verbatim|clean] [--threads N] [--max-tokens N]
+        \\  zstt transcribe --model <HF-dir|.gguf|.zpack|ONNX-dir> --audio <wav> [--lang auto|xx] [--mode verbatim|clean] [--threads N] [--max-tokens N] [--timestamps] [--word-timestamps]
         \\                     [--hotword <text>]... [--hotword-boost N]
         \\  zstt <wav> --model <dir>            same (subcommand optional)
         \\  zstt inspect --model <HF-dir|.gguf|.zpack> [--verify]
@@ -85,6 +85,8 @@ const Opts = struct {
     full_padding: bool = false,
     trim_padding: bool = false,
     no_gpu: bool = false,
+    timestamps: bool = false,
+    word_timestamps: bool = false,
     hotwords: std.ArrayList([]const u8) = .empty,
     hotword_boost: f32 = 2.0,
     positional: std.ArrayList([]const u8) = .empty,
@@ -131,6 +133,10 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
             o.expect_frames = std.fmt.parseInt(u32, args[i], 10) catch 0;
         } else if (std.mem.eql(u8, a, "--verify")) {
             o.verify_checksums = true;
+        } else if (std.mem.eql(u8, a, "--timestamps")) {
+            o.timestamps = true;
+        } else if (std.mem.eql(u8, a, "--word-timestamps")) {
+            o.word_timestamps = true;
         } else if (std.mem.eql(u8, a, "--no-gpu")) {
             o.no_gpu = true;
         } else if (std.mem.eql(u8, a, "--hotword") and i + 1 < args.len) {
@@ -216,6 +222,12 @@ fn transcribeFile(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, wav_p
     var pcm_arena = std.heap.ArenaAllocator.init(gpa);
     defer pcm_arena.deinit();
     const pcm = try zstt.wav.decodeWav(pcm_arena.allocator(), wav_bytes);
+    if (opts.timestamps or opts.word_timestamps) {
+        const t = try zstt.engine.transcribeTimedAlloc(&eng, alloc, pcm.samples, pcm.sample_rate_in, opts.lang, opts.word_timestamps);
+        for (t.segments) |sg| try out.print("[{d:.2} -> {d:.2}] {s}\n", .{ sg.start, sg.end, sg.text });
+        for (t.words) |w| try out.print("{d:.2}\t{d:.2}\t{s}\n", .{ w.start, w.end, w.text });
+        return;
+    }
     const text = try zstt.engine.transcribe(&eng, pcm.samples, pcm.sample_rate_in, opts.lang);
     try out.print("{s}\n", .{text});
 }
