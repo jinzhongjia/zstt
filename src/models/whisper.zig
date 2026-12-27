@@ -360,16 +360,16 @@ const Capture = struct {
 
 /// Heads used when generation_config has no `alignment_heads`: all heads of
 /// the last half of the decoder layers (openai/whisper default), capped at
-/// 64 heads (taken from the last layers) to bound memory.
+/// 16 heads (taken from the last layers) to bound memory.
 fn defaultAlignmentHeads(alloc: std.mem.Allocator, cfg: Cfg) LoadError![]const [2]u32 {
     var list: std.ArrayList([2]u32) = .empty;
     errdefer list.deinit(alloc);
     const first_layer = cfg.decoder_layers / 2;
     var l: u32 = cfg.decoder_layers;
-    while (l > first_layer and list.items.len < 64) {
+    while (l > first_layer and list.items.len < 16) {
         l -= 1;
         var h: u32 = 0;
-        while (h < cfg.decoder_heads and list.items.len < 64) : (h += 1) {
+        while (h < cfg.decoder_heads and list.items.len < 16) : (h += 1) {
             list.append(alloc, .{ l, h }) catch return error.OutOfMemory;
         }
     }
@@ -611,7 +611,14 @@ pub fn transcribeAligned(
     lang: []const u8,
     params: common.DecodeParams,
 ) LoadError!Aligned {
-    const heads = if (self.cfg.alignment_heads.len > 0) self.cfg.alignment_heads else try defaultAlignmentHeads(alloc, self.cfg);
+    var heads: []const [2]u32 = if (self.cfg.alignment_heads.len > 0) self.cfg.alignment_heads else try defaultAlignmentHeads(alloc, self.cfg);
+    // Ignore heads that do not exist in this decoder (a stale or foreign
+    // generation_config); unrecorded rows would otherwise stay uninitialised.
+    var valid: std.ArrayList([2]u32) = .empty;
+    for (heads) |h| {
+        if (h[0] < self.cfg.decoder_layers and h[1] < self.cfg.decoder_heads) valid.append(alloc, h) catch return error.OutOfMemory;
+    }
+    heads = valid.items;
     const cols = @max(@as(usize, 1), @min(valid_frames / 2, mel.frames / 2));
     var cap = Capture{ .heads = heads, .cols = cols };
     const ids = try transcribeImpl(self, alloc, mel, tok, lang, params, &cap);
