@@ -148,6 +148,38 @@ fn buildToyWhisper(alloc: std.mem.Allocator) !ToyBundle {
     };
 }
 
+/// Returns `entries` without the tensor named `drop` (all of them when null).
+fn withoutTensor(alloc: std.mem.Allocator, entries: []const zstt.safetensors.TestEntry, drop: ?[]const u8) ![]const zstt.safetensors.TestEntry {
+    var out: std.ArrayList(zstt.safetensors.TestEntry) = .empty;
+    for (entries) |e| {
+        if (drop) |d| if (std.mem.eql(u8, e.name, d)) continue;
+        try out.append(alloc, e);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// Shared checks for a toy model: it loads, decodes deterministically across
+/// thread counts, returns valid UTF-8, and loading fails with MissingTensor
+/// when `missing` is removed from the weights.
+fn expectToyModelBehaves(toy: ToyBundle, missing_toy: ToyBundle, lang: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const samples = try sineSamples(alloc);
+    var e1 = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1 });
+    const t1 = try zstt.engine.transcribe(&e1, samples, 16000, lang);
+    var e4 = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 4 });
+    const t4 = try zstt.engine.transcribe(&e4, samples, 16000, lang);
+    try std.testing.expectEqualStrings(t1, t4);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(t1));
+    // Silence must not crash and must also decode to valid text.
+    const silence = try alloc.alloc(f32, 16000);
+    @memset(silence, 0);
+    const ts = try zstt.engine.transcribe(&e1, silence, 16000, lang);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(ts));
+    try std.testing.expectError(error.MissingTensor, zstt.engine.loadFromMemory(alloc, missing_toy.config, missing_toy.weights, missing_toy.tokenizer, .{ .threads = 1 }));
+}
+
 fn sineSamples(alloc: std.mem.Allocator) ![]f32 {
     const s = try alloc.alloc(f32, 16000);
     for (s, 0..) |*v, i| v.* = 0.5 * @sin(2.0 * std.math.pi * 440.0 * @as(f32, @floatFromInt(i)) / 16000.0);
@@ -360,6 +392,10 @@ test "toy nemotron end-to-end + determinism" {
 }
 
 fn buildToyMoonshine(alloc: std.mem.Allocator) !ToyBundle {
+    return buildToyMoonshineDrop(alloc, null);
+}
+
+fn buildToyMoonshineDrop(alloc: std.mem.Allocator, drop: ?[]const u8) !ToyBundle {
     var entries: std.ArrayList(zstt.safetensors.TestEntry) = .empty;
     defer entries.deinit(alloc);
     var seed: u32 = 4321;
@@ -403,7 +439,7 @@ fn buildToyMoonshine(alloc: std.mem.Allocator) !ToyBundle {
         .config =
         \\{"model_type":"moonshine","hidden_size":16,"encoder_num_hidden_layers":1,"decoder_num_hidden_layers":1,"encoder_num_attention_heads":2,"decoder_num_attention_heads":2,"encoder_num_key_value_heads":2,"decoder_num_key_value_heads":2,"intermediate_size":32,"vocab_size":261,"max_position_embeddings":32,"partial_rotary_factor":0.5,"rope_theta":10000,"bos_token_id":1,"eos_token_id":2,"pad_token_id":2}
         ,
-        .weights = try zstt.safetensors.writeSafetensorsForTest(alloc, entries.items),
+        .weights = try zstt.safetensors.writeSafetensorsForTest(alloc, try withoutTensor(alloc, entries.items, drop)),
         .tokenizer = try toyTokenizer(alloc, 5),
     };
 }
@@ -719,6 +755,10 @@ test "toy moonshine stream partials do not grow memory" {
 }
 
 fn buildToyZipformer(alloc: std.mem.Allocator) !ToyBundle {
+    return buildToyZipformerDrop(alloc, null);
+}
+
+fn buildToyZipformerDrop(alloc: std.mem.Allocator, drop: ?[]const u8) !ToyBundle {
     var entries: std.ArrayList(zstt.safetensors.TestEntry) = .empty;
     defer entries.deinit(alloc);
     var seed: u32 = 7771;
@@ -798,7 +838,7 @@ fn buildToyZipformer(alloc: std.mem.Allocator) !ToyBundle {
         .config =
         \\{"model_type":"zipformer","encoder_dim":[8,8],"num_encoder_layers":[1,1],"downsampling_factor":[1,2],"num_heads":[2,2],"feedforward_dim":[16,16],"cnn_module_kernel":[3,3],"query_head_dim":4,"value_head_dim":2,"pos_head_dim":2,"pos_dim":8,"output_downsampling_factor":2,"feature_dim":80,"vocab_size":261,"blank_id":0,"chunk_frames":4,"left_context_frames":4,"is_ctc":true}
         ,
-        .weights = try zstt.safetensors.writeSafetensorsForTest(alloc, entries.items),
+        .weights = try zstt.safetensors.writeSafetensorsForTest(alloc, try withoutTensor(alloc, entries.items, drop)),
         .tokenizer = try toyTokenizer(alloc, 5),
     };
 }
@@ -1070,4 +1110,181 @@ test "zpack converts X-ASR ONNX graphs with external initializers" {
     // The complete artifact still parses as an executable X-ASR engine: the
     // slim graph blobs, config and external tensor table all bind at load time.
     _ = try zstt.engine.loadFromPath(io, alloc, out_path, .{ .threads = 1 });
+}
+
+// ---------------------------------------------------------------------------
+// Toy Parakeet-TDT / OmniASR-CTC / Moonshine / Zipformer: tiny synthetic
+// weights, no files. Each test checks load, decode determinism across thread
+// counts, valid UTF-8 output and a MissingTensor error on a dropped tensor.
+// ---------------------------------------------------------------------------
+
+fn buildToyParakeet(alloc: std.mem.Allocator, drop: ?[]const u8) !ToyBundle {
+    var entries: std.ArrayList(zstt.safetensors.TestEntry) = .empty;
+    defer entries.deinit(alloc);
+    var seed: u32 = 5150;
+    const d: usize = 32;
+    const ff: usize = 64;
+    const dh: usize = 16;
+    const ch: usize = 8;
+    const k: usize = 3;
+    // Subsampling: n_mels 16 -> 8 -> 4 -> 2 freq bins; flat = ch * 2.
+    try toyAdd(&entries, alloc, "encoder.subsampling.layers.0.weight", &.{ ch, 1, 3, 3 }, ch * 9, &seed, 0.05);
+    try toyVec(&entries, alloc, "encoder.subsampling.layers.0.bias", ch, &seed, false);
+    inline for (.{ 2, 5 }) |i| {
+        try toyAdd(&entries, alloc, std.fmt.comptimePrint("encoder.subsampling.layers.{d}.weight", .{i}), &.{ ch, 1, 3, 3 }, ch * 9, &seed, 0.05);
+        try toyVec(&entries, alloc, std.fmt.comptimePrint("encoder.subsampling.layers.{d}.bias", .{i}), ch, &seed, false);
+    }
+    inline for (.{ 3, 6 }) |i| {
+        try toyAdd(&entries, alloc, std.fmt.comptimePrint("encoder.subsampling.layers.{d}.weight", .{i}), &.{ ch, ch, 1, 1 }, ch * ch, &seed, 0.05);
+        try toyVec(&entries, alloc, std.fmt.comptimePrint("encoder.subsampling.layers.{d}.bias", .{i}), ch, &seed, false);
+    }
+    try toyLin(&entries, alloc, "encoder.subsampling.linear.weight", d, ch * 2, &seed);
+    try toyVec(&entries, alloc, "encoder.subsampling.linear.bias", d, &seed, false);
+    const p = "encoder.layers.0.";
+    inline for (.{ "norm_feed_forward1", "norm_self_att", "norm_conv", "norm_feed_forward2", "norm_out" }) |nm| {
+        try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}{s}.weight", .{ p, nm }), d, &seed, true);
+        try toyVec(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}{s}.bias", .{ p, nm }), d, &seed, false);
+    }
+    inline for (.{ "feed_forward1", "feed_forward2" }) |nm| {
+        try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}{s}.linear1.weight", .{ p, nm }), ff, d, &seed);
+        try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}{s}.linear2.weight", .{ p, nm }), d, ff, &seed);
+    }
+    inline for (.{ "q_proj", "k_proj", "v_proj", "o_proj", "relative_k_proj" }) |nm| {
+        try toyLin(&entries, alloc, try std.fmt.allocPrint(alloc, "{s}self_attn.{s}.weight", .{ p, nm }), d, d, &seed);
+    }
+    try toyAdd(&entries, alloc, "encoder.layers.0.self_attn.bias_u", &.{ 2, 16 }, 32, &seed, 0.01);
+    try toyAdd(&entries, alloc, "encoder.layers.0.self_attn.bias_v", &.{ 2, 16 }, 32, &seed, 0.01);
+    try toyAdd(&entries, alloc, "encoder.layers.0.conv.pointwise_conv1.weight", &.{ 2 * d, d, 1 }, 2 * d * d, &seed, 0.05);
+    try toyAdd(&entries, alloc, "encoder.layers.0.conv.depthwise_conv.weight", &.{ d, 1, k }, d * k, &seed, 0.05);
+    try toyAdd(&entries, alloc, "encoder.layers.0.conv.pointwise_conv2.weight", &.{ d, d, 1 }, d * d, &seed, 0.05);
+    try toyVec(&entries, alloc, "encoder.layers.0.conv.norm.weight", d, &seed, true);
+    try toyVec(&entries, alloc, "encoder.layers.0.conv.norm.bias", d, &seed, false);
+    try toyVec(&entries, alloc, "encoder.layers.0.conv.norm.running_mean", d, &seed, false);
+    try toyVec(&entries, alloc, "encoder.layers.0.conv.norm.running_var", d, &seed, true);
+    try toyLin(&entries, alloc, "encoder_projector.weight", dh, d, &seed);
+    try toyVec(&entries, alloc, "encoder_projector.bias", dh, &seed, false);
+    try toyLin(&entries, alloc, "decoder.embedding.weight", 18, dh, &seed);
+    try toyLin(&entries, alloc, "decoder.lstm.weight_ih_l0", 4 * dh, dh, &seed);
+    try toyLin(&entries, alloc, "decoder.lstm.weight_hh_l0", 4 * dh, dh, &seed);
+    try toyVec(&entries, alloc, "decoder.lstm.bias_ih_l0", 4 * dh, &seed, false);
+    try toyVec(&entries, alloc, "decoder.lstm.bias_hh_l0", 4 * dh, &seed, false);
+    try toyLin(&entries, alloc, "decoder.decoder_projector.weight", dh, dh, &seed);
+    try toyVec(&entries, alloc, "decoder.decoder_projector.bias", dh, &seed, false);
+    // Joint head: vocab (18, blank = 17) + 5 TDT durations.
+    try toyLin(&entries, alloc, "joint.head.weight", 18 + 5, dh, &seed);
+    try toyVec(&entries, alloc, "joint.head.bias", 18 + 5, &seed, false);
+    return .{
+        .config =
+        \\{"model_type":"parakeet_tdt","vocab_size":18,"blank_token_id":17,"decoder_hidden_size":16,"num_decoder_layers":1,"durations":[0,1,2,3,4],"encoder_config":{"hidden_size":32,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":64,"conv_kernel_size":3,"subsampling_conv_channels":8,"num_mel_bins":16}}
+        ,
+        .weights = try zstt.safetensors.writeSafetensorsForTest(alloc, try withoutTensor(alloc, entries.items, drop)),
+        .tokenizer = try toyTokenizer(alloc, 5),
+    };
+}
+
+fn buildToyOmniasr(alloc: std.mem.Allocator, drop: ?[]const u8) !ToyBundle {
+    var entries: std.ArrayList(zstt.safetensors.TestEntry) = .empty;
+    defer entries.deinit(alloc);
+    var seed: u32 = 8086;
+    const d: usize = 16;
+    const ff: usize = 32;
+    const vocab: usize = 261;
+    const groups: usize = 2;
+    const pk: usize = 4;
+    // Two conv stages (kernel 8 stride 4, kernel 4 stride 2) of 8 channels.
+    try toyAdd(&entries, alloc, "model.audio_tower.subsampling.conv_layers.0.conv.weight", &.{ 8, 1, 8 }, 64, &seed, 0.1);
+    try toyVec(&entries, alloc, "model.audio_tower.subsampling.conv_layers.0.conv.bias", 8, &seed, false);
+    try toyVec(&entries, alloc, "model.audio_tower.subsampling.conv_layers.0.layer_norm.weight", 8, &seed, true);
+    try toyVec(&entries, alloc, "model.audio_tower.subsampling.conv_layers.0.layer_norm.bias", 8, &seed, false);
+    try toyAdd(&entries, alloc, "model.audio_tower.subsampling.conv_layers.1.conv.weight", &.{ 8, 8, 4 }, 256, &seed, 0.05);
+    try toyVec(&entries, alloc, "model.audio_tower.subsampling.conv_layers.1.conv.bias", 8, &seed, false);
+    try toyVec(&entries, alloc, "model.audio_tower.subsampling.conv_layers.1.layer_norm.weight", 8, &seed, true);
+    try toyVec(&entries, alloc, "model.audio_tower.subsampling.conv_layers.1.layer_norm.bias", 8, &seed, false);
+    try toyVec(&entries, alloc, "model.audio_tower.subsampling.layer_norm.weight", 8, &seed, true);
+    try toyVec(&entries, alloc, "model.audio_tower.subsampling.layer_norm.bias", 8, &seed, false);
+    try toyLin(&entries, alloc, "model.audio_tower.subsampling.projection.weight", d, 8, &seed);
+    try toyVec(&entries, alloc, "model.audio_tower.subsampling.projection.bias", d, &seed, false);
+    try toyAdd(&entries, alloc, "model.audio_tower.encode_positions.conv.weight", &.{ d, d / groups, pk }, d * (d / groups) * pk, &seed, 0.02);
+    try toyVec(&entries, alloc, "model.audio_tower.encode_positions.conv.bias", d, &seed, false);
+    const lp = "model.audio_tower.layers.0.";
+    try toyVec(&entries, alloc, lp ++ "layer_norm.weight", d, &seed, true);
+    try toyVec(&entries, alloc, lp ++ "layer_norm.bias", d, &seed, false);
+    try toyVec(&entries, alloc, lp ++ "final_layer_norm.weight", d, &seed, true);
+    try toyVec(&entries, alloc, lp ++ "final_layer_norm.bias", d, &seed, false);
+    inline for (.{ "q_proj", "k_proj", "v_proj", "out_proj" }) |nm| {
+        try toyLin(&entries, alloc, lp ++ "attention." ++ nm ++ ".weight", d, d, &seed);
+        try toyVec(&entries, alloc, lp ++ "attention." ++ nm ++ ".bias", d, &seed, false);
+    }
+    try toyLin(&entries, alloc, lp ++ "feed_forward.intermediate_dense.weight", ff, d, &seed);
+    try toyVec(&entries, alloc, lp ++ "feed_forward.intermediate_dense.bias", ff, &seed, false);
+    try toyLin(&entries, alloc, lp ++ "feed_forward.output_dense.weight", d, ff, &seed);
+    try toyVec(&entries, alloc, lp ++ "feed_forward.output_dense.bias", d, &seed, false);
+    try toyVec(&entries, alloc, "model.audio_tower.layer_norm.weight", d, &seed, true);
+    try toyVec(&entries, alloc, "model.audio_tower.layer_norm.bias", d, &seed, false);
+    try toyLin(&entries, alloc, "ctc_head.weight", vocab, d, &seed);
+    try toyVec(&entries, alloc, "ctc_head.bias", vocab, &seed, false);
+    return .{
+        .config =
+        \\{"model_type":"omniasr_ctc","vocab_size":261,"pad_token_id":1,"audio_config":{"hidden_size":16,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":32,"num_conv_pos_embedding_groups":2,"num_conv_pos_embeddings":4,"conv_dim":[8,8],"conv_kernel":[8,4],"conv_stride":[4,2]}}
+        ,
+        .weights = try zstt.safetensors.writeSafetensorsForTest(alloc, try withoutTensor(alloc, entries.items, drop)),
+        .tokenizer = try toyTokenizer(alloc, 5),
+    };
+}
+
+test "toy parakeet loads, decodes deterministically and reports missing tensors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyParakeet(alloc, null);
+    const missing = try buildToyParakeet(alloc, "joint.head.weight");
+    const eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1 });
+    try std.testing.expect(eng.parakeet_model != null);
+    try std.testing.expectEqual(@as(usize, 1), eng.parakeet_model.?.layers.len);
+    try std.testing.expectEqual(@as(u32, 18), eng.config.parakeet.vocab_size);
+    try expectToyModelBehaves(toy, missing, "en");
+}
+
+test "toy omniasr loads, decodes deterministically and reports missing tensors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyOmniasr(alloc, null);
+    const missing = try buildToyOmniasr(alloc, "ctc_head.weight");
+    var eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1 });
+    try std.testing.expect(eng.omniasr_model != null);
+    try std.testing.expectEqual(@as(usize, 2), eng.omniasr_model.?.convs.len);
+    // Direct forward + CTC decode: every id is in-vocab, never blank, and no
+    // adjacent repeats survive the CTC collapse.
+    const samples = try sineSamples(alloc);
+    const ids = try zstt.omniasr_transcribe(&eng.omniasr_model.?, alloc, samples, 1);
+    var prev: u32 = std.math.maxInt(u32);
+    for (ids) |id| {
+        try std.testing.expect(id < 261 and id != 1);
+        try std.testing.expect(id != prev);
+        prev = id;
+    }
+    try expectToyModelBehaves(toy, missing, "auto");
+}
+
+test "toy moonshine loads, decodes deterministically and reports missing tensors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyMoonshine(alloc);
+    const missing = try buildToyMoonshineDrop(alloc, "model.decoder.embed_tokens.weight");
+    const eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1 });
+    try std.testing.expect(eng.moonshine_model != null);
+    try expectToyModelBehaves(toy, missing, "auto");
+}
+
+test "toy zipformer loads, decodes deterministically and reports missing tensors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const toy = try buildToyZipformer(alloc);
+    const missing = try buildToyZipformerDrop(alloc, "model.encoder_embed.out.weight");
+    const eng = try zstt.engine.loadFromMemory(alloc, toy.config, toy.weights, toy.tokenizer, .{ .threads = 1 });
+    try std.testing.expect(eng.zipformer_model != null);
+    try expectToyModelBehaves(toy, missing, "auto");
 }
